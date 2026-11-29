@@ -1,0 +1,61 @@
+diff --git a/spark-ext/ivm-compiler/src/main/scala/org/openivm/spark/compiler/LptsSparkDialect.scala b/spark-ext/ivm-compiler/src/main/scala/org/openivm/spark/compiler/LptsSparkDialect.scala
+index 450a61cb..247330dc 100644
+--- a/spark-ext/ivm-compiler/src/main/scala/org/openivm/spark/compiler/LptsSparkDialect.scala
++++ b/spark-ext/ivm-compiler/src/main/scala/org/openivm/spark/compiler/LptsSparkDialect.scala
+@@ -117,6 +117,7 @@ object LptsSparkDialect {
+     """(?i)\bANTI\s+JOIN\s+(t\d+_projection_materialized_for_join)\s+ON\b""".r
+
+   private val BareWhereParenRe = """(?i)WHERE\s+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)""".r
++  private val CteMaterializationRe = """(?i)\bAS\s+(?:NOT\s+)?MATERIALIZED\s*(?=\()""".r
+
+   // ── Public API ───────────────────────────────────────────────────────────────
+
+@@ -177,7 +178,19 @@ object LptsSparkDialect {
+         )
+       )
+     )
+-    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(translated))
++    val sparkCtes = rewriteCteMaterialization(translated)
++    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(sparkCtes))
++  }
++
++  /** Spark chooses CTE reuse itself. DuckDB's materialization hints are not Spark syntax. */
++  private def rewriteCteMaterialization(sql: String): String = {
++    val matcher = CteMaterializationRe.pattern.matcher(sql).useTransparentBounds(true)
++    if (!matcher.find()) return sql
++    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { index =>
++      if (sql.regionMatches(true, index, "AS", 0, 2) && matcher.region(index, sql.length).lookingAt())
++        Some((matcher.end(), "AS "))
++      else None
++    }
+   }
+
+   /** Spark analyzes `WHERE (flag)` as a row expression in generated CTEs,
+diff --git a/spark-ext/ivm-compiler/src/test/scala/org/openivm/spark/compiler/LptsSparkDialectSpec.scala b/spark-ext/ivm-compiler/src/test/scala/org/openivm/spark/compiler/LptsSparkDialectSpec.scala
+index d9ae66f3..42b0e53d 100644
+--- a/spark-ext/ivm-compiler/src/test/scala/org/openivm/spark/compiler/LptsSparkDialectSpec.scala
++++ b/spark-ext/ivm-compiler/src/test/scala/org/openivm/spark/compiler/LptsSparkDialectSpec.scala
+@@ -11,6 +11,23 @@ import org.scalatest.matchers.should.Matchers
+   */
+ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
+
++  describe("native CTE materialization hints") {
++    it("drops both hints while preserving the CTEs, literals, and comments") {
++      val sql =
++        """WITH first_cte(n) AS MATERIALIZED (SELECT 1),
++          |second_cte(text) AS NOT MATERIALIZED (SELECT 'AS MATERIALIZED (')
++          |SELECT n, text AS `AS MATERIALIZED (` FROM first_cte CROSS JOIN second_cte
++          |-- AS NOT MATERIALIZED (""".stripMargin
++      val translated = LptsSparkDialect.translate(sql)
++      translated should include("first_cte(n) AS (SELECT 1)")
++      translated should include("second_cte(text) AS (SELECT 'AS MATERIALIZED (')")
++      translated should include("AS `AS MATERIALIZED (`")
++      translated should endWith("-- AS NOT MATERIALIZED (")
++      LptsSparkDialect.translate(translated) shouldBe translated
++      noException should be thrownBy CatalystSqlParser.parsePlan(translated)
++    }
++  }
++
+   describe("quoted null cast types in native fallback queries") {
+     it("unquotes type names while preserving literals and quoted column aliases") {
+       val query    = "SELECT CAST(NULL AS \"DATE\"), CAST(NULL AS `TIMESTAMP`), 'CAST(NULL AS \"DATE\")' AS \"DATE\""
