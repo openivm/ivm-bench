@@ -24,4 +24,4 @@ INNER JOIN int_engagement_allocated_units AS ivc
   ON ac.entity_path = ivc.engagement_path_norm
 WHERE
   ac.rn = 1 AND ac.entity_type = 'engagements'
-AND ('__COHORT__' = 'all' OR ac.account_id IN (SELECT account_id FROM stg_account_profile WHERE household_type = '__COHORT__'))
+-- __COHORT_FILTER__

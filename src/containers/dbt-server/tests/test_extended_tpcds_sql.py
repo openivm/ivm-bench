@@ -409,11 +409,14 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
 
     def test_all_model_queries_translate_to_spark(self):
         import sqlglot
+        from services.extended_tpcds import pipeline
+
         root=Path(__file__).parents[3]/'workloads/extended-tpcds'
+        config = {'report_date': '2002-12-31', 'history_months': 12}
         count=0
         hinted=[]
         for p in (root/'models').glob('*.sql'):
-            sql=p.read_text().replace('__REPORT_DATE__','2002-12-31').replace('__history_months__','12').replace('__COHORT__','all')
+            sql = pipeline.render_model(p.stem, config)
             with self.subTest(model=p.stem):
                 translated=module.translate(sql)
                 sqlglot.parse_one(translated,read='spark')

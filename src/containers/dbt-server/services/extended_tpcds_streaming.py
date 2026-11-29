@@ -98,11 +98,6 @@ def render(sql, engine):
     if engine == 'feldera':
         lower_first_value_nulls(tree, 'Feldera')
     if engine == 'dbspnet':
-        from sqlglot.optimizer.simplify import simplify
-        # Cohort bindings are constants: prune their inactive OR branch before
-        # DBSP.NET resolves nested membership predicates.
-        for predicate in tree.find_all(exp.Where):
-            predicate.set('this', simplify(predicate.this))
         for kind, unit in ((exp.Year, 'YEAR'), (exp.Month, 'MONTH'), (exp.Day, 'DAY')):
             for part in list(tree.find_all(kind)):
                 part.replace(exp.Extract(this=exp.Var(this=unit), expression=part.this.copy()))

@@ -81,7 +81,7 @@ class PostgresWorkloadTests(unittest.TestCase):
             if engine == 'risingwave':
                 self.assertTrue(all('TRY_CAST(' not in sql for sql in queries.values()))
             else:
-                self.assertIn('TRY_CAST(',queries['meta_ingestion'])
+                self.assertIn('TRY_CAST(',queries['stg_calendar'])
             self.assertTrue(all('INTERVAL DAY' not in sql and 'INTERVAL MONTH' not in sql
                                 for sql in queries.values()))
             self.assertTrue(all('TO_TIMESTAMP(' not in sql.upper() for sql in queries.values()))
@@ -120,15 +120,20 @@ class PostgresWorkloadTests(unittest.TestCase):
                         self.assertEqual([row[1] for row in fields],
                                          ['VARCHAR', 'VARCHAR', 'BIGINT', 'BIGINT', 'INTEGER'])
 
-    def test_risingwave_prunes_only_the_inactive_cohort_membership(self):
+    def test_shared_cohort_binding_only_emits_membership_for_restricted_queries(self):
         from services.extended_tpcds import pipeline
+        from services.extended_tpcds_sql import translate
+
         config = {'report_date': '2002-12-31', 'history_months': 12}
         for cohort in ('all', 'hot', 'cold'):
             query = pipeline.render_model('int_target_engagements', config, cohort)
-            sql = pg.render(query, 'risingwave')
-            membership = [expr for expr in pg.sqlglot.parse_one(sql, read='postgres').find_all(pg.exp.In)
-                          if expr.args.get('query')]
-            self.assertEqual(len(membership), 0 if cohort == 'all' else 1)
+            for sql, dialect in ((query, 'duckdb'), (translate(query), 'spark'),
+                                 (pg.render(query, 'risingwave'), 'postgres')):
+                with self.subTest(cohort=cohort, dialect=dialect):
+                    tree = pg.sqlglot.parse_one(sql, read=dialect)
+                    membership = [expr for expr in tree.find_all(pg.exp.In) if expr.args.get('query')]
+                    self.assertEqual(len(membership), 0 if cohort == 'all' else 1)
+                    self.assertIsNone(tree.find(pg.exp.Or))
 
     def test_window_rewrite_preserves_nulls_duplicates_and_whole_partition_results(self):
         source='SELECT k,t,v,FIRST_VALUE(v IGNORE NULLS) OVER (PARTITION BY k ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS first FROM input'
