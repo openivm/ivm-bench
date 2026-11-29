@@ -1,7 +1,7 @@
 SELECT
   TRY_CAST(0 AS INT) AS disabled,
   TRY_CAST(1 AS INT) AS schemaversion,
-  TRY_CAST(TRY_CAST('__REPORT_DATE__ 00:00:00' AS TIMESTAMPTZ) AS TIMESTAMPTZ) AS processeddatetime,
+  CAST('__REPORT_DATE__ 00:00:00' AS TIMESTAMPTZ) AS processeddatetime,
   c.report_as_of_date AS date,
   'Retail' AS product,
   'Engagement Units' AS feature,

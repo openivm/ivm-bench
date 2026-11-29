@@ -1,7 +1,7 @@
 SELECT
   ds.report_as_of_date,
   lag.n AS window_lag_days,
-  TRY_CAST(ds.report_as_of_date AS DATE) + INTERVAL (-lag.n) DAY AS effective_date
+  TRY_CAST(ds.report_as_of_date AS DATE) - INTERVAL (lag.n) DAY AS effective_date
 FROM int_hist_date_spine AS ds
 -- Both parity keys carry the complete lag list, so every date row matches
 -- exactly 28 rows. NULL dates use key 0 and retain all 28 rows as well.

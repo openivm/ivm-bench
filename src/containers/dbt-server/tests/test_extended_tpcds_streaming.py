@@ -23,10 +23,13 @@ class ExtendedTPCDSStreamingTest(unittest.TestCase):
     def test_feldera_report_clock_uses_supported_timestamp_cast(self):
         from services.extended_tpcds import pipeline
 
-        query = pipeline.render_model('meta_ingestion', {'report_date': '2002-12-31', 'history_months': 12})
-        rendered = module.render(query, 'feldera')
-        self.assertIn("CAST('2002-12-31 00:00:00' AS TIMESTAMP)", rendered)
-        self.assertNotIn('SAFE_CAST', rendered)
+        config = {'report_date': '2002-12-31', 'history_months': 12}
+        for name in pipeline.selected_models():
+            with self.subTest(model=name):
+                rendered = module.render(pipeline.render_model(name, config), 'feldera')
+                self.assertNotIn("SAFE_CAST('2002-12-31 00:00:00' AS TIMESTAMP)", rendered)
+                if name in ('meta_ingestion', 'fact_channel_eligible_units_hist_12m'):
+                    self.assertIn("CAST('2002-12-31 00:00:00' AS TIMESTAMP)", rendered)
 
     def test_feldera_round_uses_explicit_precision_and_preserves_signed_half_ties(self):
         query = 'SELECT ROUND(value), ROUND(value, 1), ROUND(value, -1) FROM amounts'
