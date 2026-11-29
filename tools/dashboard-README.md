@@ -4,7 +4,7 @@ The [dashboard](https://openivm.org/benchmark/) is maintained in the openivm-sit
 
 ## Parquet v1
 
-[`dashboard-contract.json`](dashboard-contract.json) defines the producer's column catalog and must remain compatible with the site's reader. A file can contain one published commit or a retained history. Publication is independent of the site: only structurally complete benchmark runs with a passing engine coverage verdict enter the dataset. On pull requests `commit_sha` is the head commit, not the merge commit. Manual GCI runs and pushes to `main` record the executed default-branch commit.
+[`dashboard-contract.json`](dashboard-contract.json) defines the producer's column catalog and must remain compatible with the site's reader. A file can contain one published commit or a retained history. Publication is independent of the site: only structurally complete benchmark runs with a passing engine coverage verdict enter the dataset. On pull requests `commit_sha` is the head commit, not the merge commit. Manual GCI runs and pushes to `main` record the executed branch commit.
 
 - Use Snappy compression and dictionary encoding where it reduces size. Store `ivmbench.schema_version` (`1.0`), `dataset` (`synthetic` or `ci`), `generated_at` (ISO 8601 UTC), `retention_days` (integer), `workload` (stable workload ID), and `section_rows` (JSON map from section to row count) as file key/value metadata.
 - Put exactly one section in each row group. Emit min/max statistics for `section`, `committed_at`, and `commit_sha` (untruncated). Put eager sections first, with newer engine-batch groups first, and cluster detail sections by commit time. The reader skips groups when statistics exclude them, then checks decoded rows. A group can hold multiple commits to limit footer size.
@@ -33,9 +33,9 @@ A remote Parquet source needs `HEAD`, `GET`, byte ranges, and a strong ETag. Cro
 ## Publishing
 
 Full same-repository GCI runs with passing coverage invoke `tools/dashboard-ci.sh`.
-Ordinary PRs retain strict SF10 coverage. Main pushes and manual GCI dispatches run
+Ordinary PRs retain affected-engine SF10 selection. Main pushes and manual GCI dispatches run
 the same eight engines and knobs independently at SF10 and SF100, accepting recorded
-engine crashes at both scales. Missing engines, setup/build failures, validation
+engine crashes at both scales; PRs use the same recorded-failure policy. Missing engines, setup/build failures, validation
 failures, missing/invalid output and publication errors still fail the run.
 
 SF10 keeps `parquet/_server.parquet` and `parquet/<sha>.parquet`. SF100 uses
@@ -46,7 +46,9 @@ The publisher never merges or deletes another scale's snapshots.
 
 The optional UTF8 `engine_batch.error_message` contains a bounded (300-character)
 allowlisted cause and execution stage. No raw logs, SQL, URLs or arbitrary error
-payloads enter it. An unrecognized cause rejects publication for diagnostic review.
+payloads enter it. Unrecognized or unsafe diagnostics produce an explicit
+`diagnostic withheld (unclassified cause)` message, preserving healthy-engine data.
+Missing or corrupt diagnostic records remain invalid.
 Legacy v1 files without this column remain readable. Successful batches remain
 `status=succeeded`; a crash is `status=failed`, `duration_s=null`, with its error.
 Completed batches before a crash keep their timings. A startup/health failure marks

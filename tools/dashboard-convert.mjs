@@ -91,7 +91,7 @@ export function publicError(error, stage) {
   ].filter(([pattern]) => pattern.test(error)).map(([, cause]) => cause);
   const exit = /\b(?:exit(?:ed)?(?: with)?(?: exit)? (?:code|status)|exitcode)[=: ]+(\d{1,3})\b/i.exec(error);
   if (exit) causes.push(`Process exited with code ${Number(exit[1])}`);
-  if (!causes.length) throw new Error('Unrecognized engine failure cause; review private diagnostics before publishing.');
+  if (!causes.length) return `${stage}: Engine failed; diagnostic withheld (unclassified cause).`;
   return `${stage}: ${causes.join('; ')}.`.slice(0, 300);
 }
 

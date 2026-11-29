@@ -5,7 +5,7 @@
 #     gh workflow run ci.yaml --ref <branch> -f experiments_file=<path>
 # - Every engine, local and cloud. Tunable through the inputs below.
 # - Active main runs are not cancelled.
-# - Fails unless every requested engine completes every batch.
+# - Strict by default; GCI accepts explicitly recorded engine failures.
 # - Also the engine behind gci.yaml (workflow_call): keep both entry points working.
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================

@@ -8,7 +8,7 @@
 
 | Workflow | When | What | Knobs |
 |---|---|---|---|
-| [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR, every push to `main`, or trusted manual dispatch | Strict affected-engine SF10 on PRs; independent full SF10 and SF100 publishing runs on main/dispatch | `gci-full` PR label; `trusted_branch` dispatch opt-in |
+| [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR, every push to `main`, or trusted manual dispatch | Affected-engine SF10 on PRs; independent full SF10 and SF100 publishing runs on main/dispatch | `gci-full` PR label; `trusted_branch` dispatch opt-in |
 | [`ci.yaml`](../.github/workflows/ci.yaml) | Ad hoc only | Every engine ([`ci-sf10-all-engines.json`](../src/containers/benchmark-server/experiments/ci-sf10-all-engines.json)), or any experiments file | All dispatch inputs |
 
 ### Affected engines
@@ -58,8 +58,8 @@ unit tests pass.
 - Every tracked file must match a rule; the test lists any that do not.
   Unclassified files run the full suite.
 
-Ordinary PR GCI and configurable CI fail unless every requested engine completes
-every batch. Main/dispatch GCI accepts explicitly recorded engine crashes at both
+Configurable CI fails unless every requested engine completes every batch.
+GCI (including PR runs) accepts explicitly recorded engine crashes at both
 scales, but requires every requested engine to be accounted for. Setup, build,
 correctness validation, missing/invalid outputs and publication failures remain
 fatal. The two scale jobs use independent runners/mounts, concurrency keys and

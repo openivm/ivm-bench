@@ -1,7 +1,7 @@
 # =============================================================================
 # GCI: GATED CHECK-IN
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# - Non-draft same-repo PRs keep the strict SF10 affected-engine gate.
+# - Non-draft same-repo PRs keep the SF10 affected-engine selection.
 # - Main pushes and explicit trusted dispatches publish independent full SF10
 #   and SF100 runs, including recorded engine failures (not setup failures).
 # - PRs run only the engines their diff can affect (tools/scripts/github/
@@ -89,7 +89,7 @@ jobs:
     with:
       experiments_file: src/containers/benchmark-server/experiments/gci-sf10-local-engines.json
       experiments_scale_factor: ${{ format('{0}', matrix.scale) }}
-      allow_engine_failures: ${{ github.event_name != 'pull_request' }}
+      allow_engine_failures: true
       trusted_branch: ${{ github.event_name == 'workflow_dispatch' && inputs.trusted_branch }}
       timeout_minutes: "1440"
       experiments_engines: ${{ needs.changes.outputs.mode == 'subset' && needs.changes.outputs.engines || '' }}

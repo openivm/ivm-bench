@@ -72,11 +72,18 @@ test('exports real failure causes without secrets, and keeps prior successful ba
     ]);
     assert.equal(rows.engine_batch[1].error_message, 'batch: Out of memory; Process exited with code 137.');
     assert.ok(!JSON.stringify(rows).includes('SECRET'));
+    experiment.engines.duckdb.batches[1].error = 'Catalog epoch advanced while committing; SQL SECRET https://private/?token=SECRET';
+    write(output, experiment);
+    const uncommon = convert(root, identity).rows;
+    assert.equal(uncommon.engine_batch[1].error_message, 'batch: Engine failed; diagnostic withheld (unclassified cause).');
+    assert.equal(uncommon.engine_batch.filter(row => row.engine === 'spark' && row.status === 'succeeded').length, 3);
+    assert.ok(!JSON.stringify(uncommon).includes('SECRET'));
     delete experiment.engines.spark;
     write(output, experiment);
     assert.throws(() => convert(root, identity), /match coverage/);
   }
-  assert.throws(() => publicError('unknown SECRET', 'batch'), /Unrecognized/);
+  assert.equal(publicError('unknown SECRET', 'batch'), 'batch: Engine failed; diagnostic withheld (unclassified cause).');
+  assert.throws(() => publicError('', 'batch'), /execution-stage/);
   assert.throws(() => publicError('out of memory', 'build'), /execution-stage/);
   assert.equal(publicError('Connection refused https://private/?sig=SECRET', 'startup'), 'startup: Connection refused.');
 });

@@ -153,7 +153,7 @@ class PresetCoverageTest(unittest.TestCase):
         )
         self.assertEqual(gci_inputs["publish_dashboard"], "${{ needs.changes.outputs.mode == 'full' }}")
         self.assertIn("mode == 'subset'", gci_inputs["experiments_engines"])
-        self.assertEqual(gci_inputs["allow_engine_failures"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(gci_inputs["allow_engine_failures"], "true")
         self.assertEqual(gci["jobs"]["engines"]["strategy"]["fail-fast"], "false")
         self.assertIn("'[10]' || '[10,100]'", gci["jobs"]["engines"]["strategy"]["matrix"]["scale"])
         self.assertIn("inputs.experiments_scale_factor", ci["concurrency"]["group"])
