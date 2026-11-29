@@ -95,11 +95,11 @@ class PresetCoverageTest(unittest.TestCase):
                     self.assertFalse(experiment.feature_flags.compiler_bench)
                     self.assertFalse(experiment.feature_flags.cost_model_bench)
 
-    def test_gci_is_pinned_to_its_preset_with_no_dispatch_knobs(self):
+    def test_gci_is_pinned_to_its_preset_with_explicit_trusted_dispatch(self):
         gci = (WORKFLOWS / "gci.yaml").read_text(encoding="utf-8")
         self.assertIn("uses: ./.github/workflows/ci.yaml", gci)
         self.assertIn(f"experiments_file: {GCI_PRESET}", gci)
-        self.assertNotIn("inputs.", gci)
+        self.assertIn("inputs.trusted_branch", gci)
 
     def test_ci_inline_default_engines_cover_every_engine(self):
         ci = (WORKFLOWS / "ci.yaml").read_text(encoding="utf-8")
@@ -140,7 +140,7 @@ class PresetCoverageTest(unittest.TestCase):
         ci = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(gci["on"]), {"pull_request", "push", "workflow_dispatch"})
         self.assertEqual(gci["on"]["push"], {"branches": ["main"]})
-        self.assertEqual(gci["on"]["workflow_dispatch"], "")
+        self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["trusted_branch"]["default"], "false")
         self.assertIn("synchronize", gci["on"]["pull_request"]["types"])
         self.assertIn("ready_for_review", gci["on"]["pull_request"]["types"])
         self.assertEqual(set(ci["on"]), {"workflow_dispatch", "workflow_call"})
@@ -148,10 +148,18 @@ class PresetCoverageTest(unittest.TestCase):
         self.assertIn("experiments_engines", ci["on"]["workflow_call"]["inputs"])
         gci_inputs = gci["jobs"]["engines"]["with"]
         self.assertEqual(
-            set(gci_inputs), {"experiments_file", "experiments_engines", "pr_number", "publish_dashboard"}
+            set(gci_inputs), {"experiments_file", "experiments_engines", "pr_number", "publish_dashboard",
+                              "experiments_scale_factor", "allow_engine_failures", "trusted_branch", "timeout_minutes"}
         )
         self.assertEqual(gci_inputs["publish_dashboard"], "${{ needs.changes.outputs.mode == 'full' }}")
         self.assertIn("mode == 'subset'", gci_inputs["experiments_engines"])
+        self.assertEqual(gci_inputs["allow_engine_failures"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(gci["jobs"]["engines"]["strategy"]["fail-fast"], "false")
+        self.assertIn("'[10]' || '[10,100]'", gci["jobs"]["engines"]["strategy"]["matrix"]["scale"])
+        self.assertIn("inputs.experiments_scale_factor", ci["concurrency"]["group"])
+        publish = next(step for step in ci["jobs"]["benchmark"]["steps"] if step.get("name") == "Publish dashboard snapshot")
+        self.assertNotIn("continue-on-error", publish)
+        self.assertIn("inputs.trusted_branch", publish["if"])
 
     def test_required_check_is_an_always_running_gate(self):
         gate = yaml.load((WORKFLOWS / "gci.yaml").read_text(), Loader=yaml.BaseLoader)["jobs"]["gate"]

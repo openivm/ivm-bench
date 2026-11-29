@@ -9,7 +9,7 @@ class BatchResult:
     """Result of a single batch run for an engine."""
     batch_num: int
     duration_s: float = 0.0
-    status: str = "pending"  # pending, running, completed, failed
+    status: str = "pending"  # pending, running, completed, failed, not_run
     error: Optional[str] = None
     # Forensics-only extras (e.g. diagnostic pipeline-flow metrics).
     # Chart consumers ignore this; it is serialized into benchmark-results.json.
@@ -42,7 +42,7 @@ class EngineResult:
             "batches": [
                 {
                     "batch_num": b.batch_num,
-                    "duration_s": b.duration_s,
+                    "duration_s": b.duration_s if b.status == "completed" else None,
                     "status": b.status,
                     "error": b.error,
                     **({"extra": b.extra} if b.extra else {}),
@@ -90,6 +90,8 @@ class BenchmarkResult:
             return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
 
         title = "=== All benchmarks completed successfully ==="
+        if any(er.status != "completed" for er in self.engines.values()):
+            title = "=== Benchmark outcomes (includes failed or unattempted batches) ==="
         if self.repetition_count > 1:
             title = f"=== Average benchmark results over {self.repetition_count} runs ==="
 
@@ -107,7 +109,10 @@ class BenchmarkResult:
         total = 0.0
         for name, er in self.engines.items():
             label = f"{name.capitalize()}:"
-            durations = " -> ".join(fmt(b.duration_s) for b in er.batches)
+            durations = " -> ".join(
+                fmt(b.duration_s) if b.status == "completed" else b.status.upper()
+                for b in er.batches
+            )
             lines.append(f"{label:{label_width}s}{durations}")
             total += er.total_duration_s
         lines.append("")

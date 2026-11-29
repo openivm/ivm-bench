@@ -65,7 +65,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
             result = runner.run()
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.batches[0].status, "failed")
-        self.assertEqual([batch.status for batch in result.batches[1:]], ["pending", "pending"])
+        self.assertEqual([batch.status for batch in result.batches[1:]], ["not_run", "not_run"])
         runner._run_materialize_emulator.assert_called_once_with(1)
         runner._engine_mgr.down.assert_called_once_with(volumes=True)
 
@@ -78,6 +78,71 @@ class EngineFailureIsolationTest(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertIn("2 workers, expected 1", result.error)
         runner._run_materialize_emulator.assert_not_called()
+
+    def test_crashes_preserve_completed_batches_and_run_siblings_at_both_scales(self):
+        import os
+
+        def runner(name, scale):
+            value = EngineRunner.__new__(EngineRunner)
+            value._engine = SimpleNamespace(name=name)
+            value._config = BenchmarkConfig(scale_factor=scale)
+            value._result = EngineResult(engine=name)
+            value._parallel = False
+            value._storage_barrier = None
+            value._override_file = value._batch_override_file = None
+            value._engine_mgr = Mock()
+            value._compiler_bench_enabled = Mock(return_value=False)
+            for method in (
+                "_emit", "_batch_loader_init", "_batch_loader_append", "_up_with_retry",
+                "_resolve_dbt_server_port", "_wait_for_dbt_health", "_start_stats",
+                "_capture_delta_stats", "_start_cpu_measurement", "_finish_cpu_measurement",
+                "_ensure_cpu_measurement_status", "_persist_batch_result", "_stop_stats",
+                "_collect_feldera_debug", "_capture_logs", "_databricks_enzyme_drop_mvs",
+                "_export_fabric_spark_history", "_fabric_cleanup", "_cleanup_staging",
+                "_save_openivm_ops_chart", "_capture_storage_metrics", "_fetch_sql_analysis", "_fetch_lineage",
+            ):
+                setattr(value, method, Mock())
+            value._run_duckdb_ducklake = Mock(return_value=None)
+            value._run_duckdb_openivm = Mock(return_value=None)
+            return value
+
+        for scale in (10, 100):
+            for crash_at in ("startup", "batch2"):
+                with self.subTest(scale=scale, crash_at=crash_at), patch.dict(
+                    os.environ, {"ALLOW_ENGINE_FAILURES": "1"}
+                ):
+                    crashed, sibling = runner("duckdb", scale), runner("duckdb-openivm", scale)
+                    failure = RuntimeError("process exited with code 137: out of memory")
+                    if crash_at == "startup":
+                        crashed._up_with_retry.side_effect = failure
+                    else:
+                        crashed._run_duckdb_ducklake.side_effect = [None, failure]
+                    orchestrator = Orchestrator.__new__(Orchestrator)
+                    orchestrator._config = BenchmarkConfig(
+                        scale_factor=scale, engines=["duckdb", "duckdb-openivm"],
+                    )
+                    orchestrator._result = BenchmarkResult()
+                    orchestrator._benchmark_id = "test"
+                    orchestrator.emit = Mock()
+                    with patch("services.orchestrator.EngineRunner", side_effect=[crashed, sibling]):
+                        failed = orchestrator._run_engines_serial({"duckdb": Mock(), "duckdb-openivm": Mock()})
+                    orchestrator._require_engine_outcomes(failed)
+                    result = crashed.result.to_dict()
+                    expected = ["failed", "not_run", "not_run"] if crash_at == "startup" else ["completed", "failed", "not_run"]
+                    self.assertEqual([b["status"] for b in result["batches"]], expected)
+                    for batch in result["batches"]:
+                        if batch["status"] != "completed":
+                            self.assertIsNone(batch["duration_s"])
+                    self.assertIn(crash_at.replace("batch2", "batch"), result["error"])
+                    self.assertEqual(sibling.result.status, "completed")
+                    sibling._run_duckdb_openivm.assert_any_call(3)
+                    crashed._engine_mgr.down.assert_called_once()
+                    with patch.dict(os.environ, {"ALLOW_ENGINE_FAILURES": "0"}):
+                        with self.assertRaisesRegex(RuntimeError, "Engines failed"):
+                            orchestrator._require_engine_outcomes(failed)
+                    crashed.result.extra["failure_kind"] = "infrastructure"
+                    with self.assertRaisesRegex(RuntimeError, "Engines failed"):
+                        orchestrator._require_engine_outcomes(failed)
 
     def test_broken_storage_barrier_does_not_fail_surviving_engine(self):
         barrier = Barrier(2)

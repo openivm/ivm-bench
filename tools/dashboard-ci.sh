@@ -2,8 +2,8 @@
 set -euo pipefail
 
 if ! jq -e '.passed == true' ci-results/engine-coverage.json >/dev/null; then
-  echo 'Dashboard publication skipped: engine coverage did not pass.'
-  exit 0
+  echo 'Dashboard publication rejected: engine coverage did not pass.' >&2
+  exit 1
 fi
 
 : "${GH_TOKEN:?GitHub token required}"

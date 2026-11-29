@@ -1,9 +1,9 @@
 # =============================================================================
 # GCI: GATED CHECK-IN
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# - Runs on non-draft same-repo PRs, every push to main, and manual dispatch
-#   from the default branch.
-# - SF10 TPC-DI on local engines only. No cloud engines, so no cloud flakes.
+# - Non-draft same-repo PRs keep the strict SF10 affected-engine gate.
+# - Main pushes and explicit trusted dispatches publish independent full SF10
+#   and SF100 runs, including recorded engine failures (not setup failures).
 # - PRs run only the engines their diff can affect (tools/scripts/github/
 #   select-engines.py + engine-impact.json). Shared/framework or unclassified
 #   paths, or most local engines affected, run every local engine. Label a PR
@@ -22,6 +22,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      trusted_branch:
+        description: "Explicitly trust this same-repository branch and publish both scales before merge"
+        type: boolean
+        default: false
 
 concurrency:
   group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('push-{0}', github.run_id) || format('manual-{0}', github.ref) }}
@@ -39,7 +44,9 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository) ||
       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
        github.repository == 'openivm/ivm-bench' &&
-       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+        (github.event_name == 'workflow_dispatch' && inputs.trusted_branch &&
+         startsWith(github.ref, 'refs/heads/'))))
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.select.outputs.mode }}
@@ -74,9 +81,17 @@ jobs:
   engines:
     needs: changes
     if: needs.changes.outputs.mode != 'none'
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: ${{ fromJSON(github.event_name == 'pull_request' && '[10]' || '[10,100]') }}
     uses: ./.github/workflows/ci.yaml
     with:
       experiments_file: src/containers/benchmark-server/experiments/gci-sf10-local-engines.json
+      experiments_scale_factor: ${{ format('{0}', matrix.scale) }}
+      allow_engine_failures: ${{ github.event_name != 'pull_request' }}
+      trusted_branch: ${{ github.event_name == 'workflow_dispatch' && inputs.trusted_branch }}
+      timeout_minutes: "1440"
       experiments_engines: ${{ needs.changes.outputs.mode == 'subset' && needs.changes.outputs.engines || '' }}
       pr_number: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || '' }}
       publish_dashboard: ${{ needs.changes.outputs.mode == 'full' }}

@@ -23,12 +23,27 @@ on:
         default: ""
         type: string
       publish_dashboard:
-        description: "Publish this successful GCI run to the dashboard"
+        description: "Publish this coverage-accounted GCI run to the dashboard"
         default: false
         type: boolean
       experiments_engines:
         description: "Optional comma-separated engine override for experiments_file"
         default: ""
+        type: string
+      experiments_scale_factor:
+        description: "Scale override for the independent GCI matrix run"
+        default: ""
+        type: string
+      allow_engine_failures:
+        description: "Accept explicitly recorded engine crashes, never missing or setup results"
+        default: false
+        type: boolean
+      trusted_branch:
+        description: "Explicit same-repository pre-merge publication opt-in from GCI"
+        default: false
+        type: boolean
+      timeout_minutes:
+        default: "500"
         type: string
   workflow_dispatch:
     inputs:
@@ -130,7 +145,7 @@ on:
         type: string
 
 concurrency:
-  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || github.ref }}-${{ inputs.experiments_file || 'inline' }}-${{ inputs.experiments_engines || 'default' }}-${{ inputs.scale_factor }}-${{ inputs.engines }}
+  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || github.ref }}-${{ inputs.experiments_file || 'inline' }}-${{ inputs.experiments_engines || 'default' }}-${{ inputs.experiments_scale_factor || inputs.scale_factor }}-${{ inputs.engines }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -146,7 +161,7 @@ jobs:
 
     env:
       DBT_SERVER_DYNAMIC_PORT: "1"
-      SCALE_FACTOR: ${{ inputs.scale_factor || '10' }}
+      SCALE_FACTOR: ${{ inputs.experiments_scale_factor || inputs.scale_factor || '10' }}
       BENCHMARK_RUNS: ${{ inputs.benchmark_runs || '1' }}
       BATCH_1_INSERT_PCT: ${{ inputs.batch_1_insert_pct || inputs.batch_1_pct || '100' }}
       BATCH_2_INSERT_PCT: ${{ inputs.batch_2_insert_pct || inputs.batch_2_pct || '1' }}
@@ -185,6 +200,8 @@ jobs:
           INPUT_EXPERIMENTS_FILE: ${{ inputs.experiments_file || '' }}
           INPUT_EXPERIMENTS_ENGINES: ${{ inputs.experiments_engines || '' }}
           SPARK_DBT_THREADS_INPUT: ${{ inputs.spark_dbt_threads || '' }}
+          EXPERIMENTS_SCALE_FACTOR: ${{ inputs.experiments_scale_factor || '' }}
+          ALLOW_ENGINE_FAILURES: ${{ inputs.allow_engine_failures && 'true' || 'false' }}
         run: |
           set -euo pipefail
           REPO_ROOT="$(pwd)"
@@ -204,6 +221,14 @@ jobs:
                 "$EXP_FILE" > "$RESOLVED_EXP_FILE"
               EXP_FILE="$RESOLVED_EXP_FILE"
               echo "Overrode pre-built experiment engines: $INPUT_EXPERIMENTS_ENGINES"
+            fi
+            if [[ -n "$EXPERIMENTS_SCALE_FACTOR" ]]; then
+              [[ "$EXPERIMENTS_SCALE_FACTOR" =~ ^(10|100)$ ]] || { echo "Invalid dashboard scale"; exit 1; }
+              jq --argjson sf "$EXPERIMENTS_SCALE_FACTOR" --argjson allow "$ALLOW_ENGINE_FAILURES" \
+                '.baseline.scale_factor = $sf | .baseline.feature_flags.allow_engine_failures = $allow |
+                 .experiments |= map(.scale_factor = $sf | .label = "GCI SF\($sf) standard TPC-DI: local engines")' \
+                "$EXP_FILE" > "$REPO_ROOT/ci-experiments-scale.json"
+              EXP_FILE="$REPO_ROOT/ci-experiments-scale.json"
             fi
           else
             EXP_FILE="$REPO_ROOT/ci-experiments.json"
@@ -334,6 +359,7 @@ jobs:
             # everything it finished.
             mount/cost-model-bench/**
             ci-experiments.json
+            ci-experiments-scale.json
             ci-results/
           if-no-files-found: warn
           retention-days: 30
@@ -345,17 +371,12 @@ jobs:
             github.event.pull_request.head.repo.full_name == github.repository) ||
            ((github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
             github.repository == 'openivm/ivm-bench' &&
-            github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-        continue-on-error: true
+            (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+             (github.event_name == 'workflow_dispatch' && inputs.trusted_branch &&
+              startsWith(github.ref, 'refs/heads/')))))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          status=0
-          bash tools/dashboard-ci.sh || status=$?
-          if (( status != 0 )); then
-            echo "::warning::Dashboard publication failed (exit $status). See this step's log for details."
-            exit "$status"
-          fi
+        run: bash tools/dashboard-ci.sh
 
       - name: "🧹 Docker cleanup"
         if: always()

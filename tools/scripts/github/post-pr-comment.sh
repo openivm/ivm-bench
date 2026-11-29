@@ -74,6 +74,9 @@ else
     STATUS_LINE="❌ **Benchmark failed: benchmark step ${BENCHMARK_OUTCOME}**"
   elif jq -e '.passed == true' "$COVERAGE_FILE" > /dev/null 2>&1; then
     STATUS_LINE="✅ **Every engine completed every batch**"
+    if jq -e '.engine_summary | any(. == false)' "$COVERAGE_FILE" > /dev/null 2>&1; then
+      STATUS_LINE="⚠️ **Every engine accounted for; recorded failures included below**"
+    fi
   else
     STATUS_LINE="❌ **Benchmark failed: not every engine completed every batch**"
   fi

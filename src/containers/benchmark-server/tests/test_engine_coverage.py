@@ -69,6 +69,39 @@ class EngineCoverageTest(unittest.TestCase):
         self.assertTrue(verdict["passed"], verdict["problems"])
         self.assertEqual(verdict["engine_summary"], {"spark": True, "duckdb": True})
 
+    def test_recorded_failure_policy_requires_every_requested_outcome_at_both_scales(self):
+        from copy import deepcopy
+
+        for scale in (10, 100):
+            text = experiments_text(scale_factor=scale, feature_flags={"allow_engine_failures": True})
+            duckdb = engine_result(status="failed", failed_batch=2)
+            duckdb["extra"] = {"failure_kind": "engine"}
+            duckdb["batches"][1]["duration_s"] = None
+            duckdb["batches"][2].update(status="not_run", duration_s=None, error=None)
+            state = run_state({"spark": engine_result(), "duckdb": duckdb})
+            verdict = self.verdict(state, text)
+            self.assertTrue(verdict["passed"], verdict["problems"])
+            self.assertFalse(verdict["engine_summary"]["duckdb"])
+            self.assertEqual(verdict["experiments"][0]["engines"]["duckdb"]["durations_s"], [61, None, None])
+            for mutation in ("missing", "timing", "error", "setup", "unfinished", "extra"):
+                invalid = deepcopy(state)
+                failed = invalid["experiments"][0]["engines"]["duckdb"]
+                if mutation == "missing":
+                    del invalid["experiments"][0]["engines"]["spark"]
+                elif mutation == "timing":
+                    failed["batches"][1]["duration_s"] = 12
+                elif mutation == "error":
+                    failed["batches"][1]["error"] = ""
+                elif mutation == "setup":
+                    failed["extra"]["failure_kind"] = "infrastructure"
+                elif mutation == "unfinished":
+                    invalid["status"] = "failed"
+                else:
+                    invalid["experiments"][0]["engines"]["unexpected"] = engine_result()
+                with self.subTest(scale=scale, mutation=mutation):
+                    self.assertFalse(self.verdict(invalid, text)["passed"])
+            self.assertFalse(self.verdict(state)["passed"])
+
     def test_engine_without_a_result_fails(self):
         verdict = self.verdict(run_state({"spark": engine_result()}))
         self.assertFalse(verdict["passed"])

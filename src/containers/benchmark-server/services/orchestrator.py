@@ -921,6 +921,8 @@ class Orchestrator:
     def _run_benchmark_repetitions(self) -> None:
         """Run the full engine benchmark one or more times and average results."""
         run_count = max(1, self._config.benchmark_runs)
+        if run_count != 1 and os.environ.get("ALLOW_ENGINE_FAILURES", "0") == "1":
+            raise ValueError("Recorded engine failures require one benchmark repetition; rerun via a new workflow attempt")
         self._config.benchmark_runs = run_count
         self._result.repetition_count = run_count
 
@@ -1077,8 +1079,7 @@ class Orchestrator:
             else:
                 self.emit(f"  Running {len(engines)} engines SERIALLY")
                 failed = self._run_engines_serial(engine_configs)
-                if failed:
-                    raise RuntimeError(f"Engines failed: {', '.join(failed)}")
+                self._require_engine_outcomes(failed)
 
         self.emit("=== Phase 2: Complete ===")
 
@@ -1119,8 +1120,19 @@ class Orchestrator:
                 )
         finally:
             self._config = orig
-        if failed:
-            raise RuntimeError(f"Engines failed: {', '.join(failed)}")
+        self._require_engine_outcomes(failed)
+
+    def _require_engine_outcomes(self, failed: List[str]) -> None:
+        if not failed:
+            return
+        if os.environ.get("ALLOW_ENGINE_FAILURES", "0") == "1" and all(
+            self._result.engines.get(name)
+            and self._result.engines[name].extra.get("failure_kind") == "engine"
+            for name in failed
+        ):
+            self.emit(f"Recorded engine failures (not successful timings): {', '.join(failed)}")
+            return
+        raise RuntimeError(f"Engines failed: {', '.join(failed)}")
 
     def _build_engine_images(self) -> None:
         """Build Docker images for all selected engines."""
@@ -1216,8 +1228,7 @@ class Orchestrator:
 
         # Check if any failed
         failed = [n for n, r in self._result.engines.items() if r.status == "failed"]
-        if failed:
-            raise RuntimeError(f"Engines failed: {', '.join(failed)}")
+        self._require_engine_outcomes(failed)
 
     def _run_engine_wave(self, engines: List[str], engine_configs: Dict) -> None:
         """Run a wave of engines in parallel.
@@ -1266,6 +1277,7 @@ class Orchestrator:
                     er = runner.result
                     er.status = "failed"
                     er.error = str(e)
+                    er.extra["failure_kind"] = "infrastructure"
                     self._result.engines[name] = er
                     self.emit(f"[{name}] FAILED: {e}")
 

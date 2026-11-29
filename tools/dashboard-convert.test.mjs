@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { convert } from './dashboard-convert.mjs';
+import { convert, publicError } from './dashboard-convert.mjs';
 
 test('emits one sanitized row per engine and log fingerprint across a multi-engine run', t => {
   const root = mkdtempSync(join(tmpdir(), 'dashboard-convert-'));
@@ -18,6 +18,7 @@ test('emits one sanitized row per engine and log fingerprint across a multi-engi
     batches: [{ batch_num: 1, duration_s: 2, status: 'completed' }],
   }]));
   write('ci-results/engine-coverage.json', { passed: true, experiments: [{
+    batch_count: 1,
     engines: Object.fromEntries(localEngines.map(engine => [engine, { passed: true }])),
   }] });
   const oat = 'mount/oat-state/latest';
@@ -31,4 +32,51 @@ test('emits one sanitized row per engine and log fingerprint across a multi-engi
     ['spark', 'lineage-fetch', 'Failed to fetch lineage.', 2],
     ['duckdb', 'lineage-fetch', 'Failed to fetch lineage.', 1],
   ]);
+});
+
+test('exports real failure causes without secrets, and keeps prior successful batches at both scales', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dashboard-failure-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (name, value) => {
+    const path = join(root, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  };
+  const identity = { commit_sha: 'b'.repeat(40), committed_at: '2026-11-01T08:00:00Z' };
+  for (const scale of [10, 100]) {
+    const experiment = {
+      status: 'completed', scale_factor: scale,
+      inputs: { workload: 'standard', feature_flags: { allow_engine_failures: true } },
+      engines: {
+        duckdb: { status: 'failed', extra: { failure_kind: 'engine', failure_stage: 'batch' }, batches: [
+          { batch_num: 1, status: 'completed', duration_s: 2 },
+          { batch_num: 2, status: 'failed', duration_s: null,
+            error: 'out of memory; exited with code 137; https://private/?sig=SECRET password=SECRET\nSQL: SECRET' },
+          { batch_num: 3, status: 'not_run', duration_s: null },
+        ] },
+        spark: { status: 'completed', batches: [1, 2, 3].map(batch_num => ({ batch_num, status: 'completed', duration_s: 5 })) },
+      },
+    };
+    write('ci-results/engine-coverage.json', { passed: true, experiments: [{
+      batch_count: 3, allow_engine_failures: true, engines: {
+        duckdb: { passed: false, accepted: true }, spark: { passed: true, accepted: true },
+      },
+    }] });
+    write('mount/oat-state/latest/outputs.json', {});
+    const output = 'mount/oat-state/latest/exp-000/outputs.json';
+    write(output, experiment);
+    const { rows } = convert(root, identity);
+    assert.equal(rows.run[0].scale_factor, scale);
+    assert.deepEqual(rows.engine_batch.slice(0, 3).map(row => [row.status, row.duration_s]), [
+      ['succeeded', 2], ['failed', null], ['not_run', null],
+    ]);
+    assert.equal(rows.engine_batch[1].error_message, 'batch: Out of memory; Process exited with code 137.');
+    assert.ok(!JSON.stringify(rows).includes('SECRET'));
+    delete experiment.engines.spark;
+    write(output, experiment);
+    assert.throws(() => convert(root, identity), /match coverage/);
+  }
+  assert.throws(() => publicError('unknown SECRET', 'batch'), /Unrecognized/);
+  assert.throws(() => publicError('out of memory', 'build'), /execution-stage/);
+  assert.equal(publicError('Connection refused https://private/?sig=SECRET', 'startup'), 'startup: Connection refused.');
 });

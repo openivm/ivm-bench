@@ -41,6 +41,7 @@ def expected_experiments(experiments_text: str) -> List[Dict[str, Any]]:
             "label": inputs.label,
             "engines": list(dict.fromkeys(inputs.engines)),
             "batch_count": inputs.batch_count,
+            "allow_engine_failures": flags.allow_engine_failures,
             # compiler-bench and cost-model-bench replace the timed batches.
             "timed": not (flags.compiler_bench or flags.cost_model_bench),
             "params": {
@@ -61,10 +62,10 @@ def expected_experiments(experiments_text: str) -> List[Dict[str, Any]]:
     return expected
 
 
-def check_engine(reported: Any, batch_count: int) -> Dict[str, Any]:
+def check_engine(reported: Any, batch_count: int, allow_engine_failures: bool = False) -> Dict[str, Any]:
     """One engine passes only if it and each of its batches completed."""
     if not isinstance(reported, dict):
-        return {"passed": False, "status": "missing", "durations_s": [],
+        return {"passed": False, "accepted": False, "status": "missing", "durations_s": [],
                 "problem": "no result reported"}
     issues = []
     by_num: Dict[int, Dict[str, Any]] = {}
@@ -89,13 +90,30 @@ def check_engine(reported: Any, batch_count: int) -> Dict[str, Any]:
     durations = []
     for num in range(1, batch_count + 1):
         batch = by_num.get(num, {})
-        durations.append(_number(batch.get("duration_s")))
         batch_status = batch.get("status") or "missing"
+        durations.append(_number(batch.get("duration_s")) if batch_status == COMPLETED else None)
         if batch_status != COMPLETED:
             issues.append(_with_detail(f"batch {num} {batch_status}", batch.get("error")))
         elif durations[-1] is None or durations[-1] < 0:
             issues.append(f"batch {num} has no valid duration")
-    return {"passed": not issues, "status": status, "durations_s": durations,
+    recorded_failure = False
+    if allow_engine_failures and status == "failed" and len(by_num) == batch_count and len(batches) == batch_count:
+        sequence = [by_num.get(num, {}) for num in range(1, batch_count + 1)]
+        failed = [i for i, batch in enumerate(sequence) if batch.get("status") == "failed"]
+        if len(failed) == 1:
+            pivot = failed[0]
+            recorded_failure = (
+                reported.get("extra", {}).get("failure_kind") == "engine"
+                and isinstance(sequence[pivot].get("error"), str)
+                and bool(sequence[pivot]["error"].strip())
+                and sequence[pivot].get("duration_s") is None
+                and all(b.get("status") == COMPLETED and _number(b.get("duration_s")) is not None
+                        and b["duration_s"] >= 0 for b in sequence[:pivot])
+                and all(b.get("status") == "not_run" and b.get("duration_s") is None
+                        and not b.get("error") for b in sequence[pivot + 1:])
+            )
+    return {"passed": not issues, "accepted": not issues or recorded_failure,
+            "status": status, "durations_s": durations,
             "problem": "; ".join(issues) or None}
 
 
@@ -136,8 +154,8 @@ def check(expected: List[Dict[str, Any]], state: Dict[str, Any],
         engines = {}
         for engine in want["engines"]:
             if want["timed"]:
-                result = check_engine(reported.get(engine), want["batch_count"])
-                if not result["passed"]:
+                result = check_engine(reported.get(engine), want["batch_count"], want["allow_engine_failures"])
+                if not result["accepted"]:
                     engine_problems.append(f"{label}: {engine}: {result['problem']}")
             else:
                 ok = status == COMPLETED
@@ -151,10 +169,13 @@ def check(expected: List[Dict[str, Any]], state: Dict[str, Any],
             "status": status,
             "timed": want["timed"],
             "batch_count": want["batch_count"],
+            "allow_engine_failures": want["allow_engine_failures"],
             "params": want["params"],
             "engines": engines,
             "unexpected_engines": sorted(set(reported) - set(want["engines"])),
         })
+        if set(reported) - set(want["engines"]):
+            run_problems.append(f"{label}: outputs contain unrequested engines")
 
     extra = sorted(set(reported_by_idx) - set(range(len(expected))))
     if extra:

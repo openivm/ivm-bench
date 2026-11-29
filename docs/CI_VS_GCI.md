@@ -8,7 +8,7 @@
 
 | Workflow | When | What | Knobs |
 |---|---|---|---|
-| [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR, every push to `main`, or manual dispatch on the default branch | SF10 TPC-DI ([`gci-sf10-local-engines.json`](../src/containers/benchmark-server/experiments/gci-sf10-local-engines.json)) on the local engines a PR affects; every local engine on `main` | `gci-full` PR label |
+| [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR, every push to `main`, or trusted manual dispatch | Strict affected-engine SF10 on PRs; independent full SF10 and SF100 publishing runs on main/dispatch | `gci-full` PR label; `trusted_branch` dispatch opt-in |
 | [`ci.yaml`](../.github/workflows/ci.yaml) | Ad hoc only | Every engine ([`ci-sf10-all-engines.json`](../src/containers/benchmark-server/experiments/ci-sf10-all-engines.json)), or any experiments file | All dispatch inputs |
 
 ### Affected engines
@@ -58,7 +58,13 @@ unit tests pass.
 - Every tracked file must match a rule; the test lists any that do not.
   Unclassified files run the full suite.
 
-Both fail unless every requested engine completes every batch. Run anything
+Ordinary PR GCI and configurable CI fail unless every requested engine completes
+every batch. Main/dispatch GCI accepts explicitly recorded engine crashes at both
+scales, but requires every requested engine to be accounted for. Setup, build,
+correctness validation, missing/invalid outputs and publication failures remain
+fatal. The two scale jobs use independent runners/mounts, concurrency keys and
+artifact names, a 24-hour timeout each, and `fail-fast: false`.
+Run anything
 else, such as cloud engines or the cost-model sweep, through CI. For cloud
 credentials and dispatch commands, see [manual CI](CI.md):
 
@@ -106,7 +112,13 @@ on their respective cloud services; the local Docker containers orchestrate
 those runs.
 
 GCI is the SF10 gate for the eight local engines listed above. PRs run the
-affected subset; pushes to `main` run all eight. Use `gh workflow run gci.yaml` to run the full preset on the default branch without a PR. Successful coverage-passing full GCI runs publish to the benchmark dashboard; subset PR runs and configurable manual CI runs do not.
+affected subset; pushes to `main` run all eight at both SF10 and SF100. Use
+`gh workflow run gci.yaml` on the default branch for both full runs, or
+`gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true`
+to publish both scales before merge. Coverage-accounted full runs publish to the
+benchmark dashboard; subset PR runs and configurable manual CI runs do not.
+SF10 retains its existing root Parquet history; SF100 has an isolated `sf100/`
+prefix. See [the failure and publication contract](../tools/dashboard-README.md#publishing).
 CI is the configurable workflow used by manual dispatch; its
 default SF10 preset adds Databricks and Fabric for twelve engines total. CI can
 also run other experiment files, including cloud-engine and cost-model sweeps.
