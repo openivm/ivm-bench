@@ -72,7 +72,7 @@ class ExperimentSelectionTest(unittest.TestCase):
 
 
 class PresetCoverageTest(unittest.TestCase):
-    def scale_matrix(self, event, sf100_only=False, selected_engines=""):
+    def scale_matrix(self, event, sf100_only=False, selected_engines="", sf100_validate=False):
         workflow = yaml.load((WORKFLOWS / "gci.yaml").read_text(), Loader=yaml.BaseLoader)
         step = next(step for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "scales")
         with tempfile.TemporaryDirectory() as directory:
@@ -81,54 +81,68 @@ class PresetCoverageTest(unittest.TestCase):
                 ["bash", "-euo", "pipefail", "-c", step["run"]],
                 text=True, capture_output=True,
                 env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output),
-                     "SF100_ONLY": str(sf100_only).lower(), "SELECTED_ENGINES": selected_engines},
+                     "SF100_ONLY": str(sf100_only).lower(), "SELECTED_ENGINES": selected_engines,
+                     "SF100_VALIDATE": str(sf100_validate).lower()},
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(output.read_text().strip().split("=", 1)[1])["include"]
 
+    def resolve(self, root, preset, row):
+        workflow = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
+        step = next(step for step in workflow["jobs"]["benchmark"]["steps"]
+                    if step.get("id") == "experiments")
+        if not (root / "tools").exists():
+            (root / "tools").symlink_to(REPO / "tools", target_is_directory=True)
+            python = root / ".runtime/ci-tests/bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", step["run"]], cwd=root,
+            text=True, capture_output=True,
+            env={**os.environ, "GITHUB_EVENT_NAME": "push",
+                 "GITHUB_ENV": str(root / "env"), "GITHUB_OUTPUT": str(root / "output"),
+                 "INPUT_EXPERIMENTS_FILE": str(preset),
+                 "INPUT_EXPERIMENTS_ENGINES": row["engines"],
+                 "INPUT_EXPERIMENTS_OPENIVM_VALIDATE": row["openivm_validate"],
+                 "EXPERIMENTS_SCALE_FACTOR": str(row["scale"]), "ALLOW_ENGINE_FAILURES": "true"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads((root / "ci-experiments-scale.json").read_text())
+
     def test_scale_matrix_preserves_pr_selection_and_supports_sf100_only_dispatch(self):
-        for event, only, engines, scales in (
-            ("push", False, "", [10, 100]),
-            ("push", True, "feldera", [10, 100]),
-            ("workflow_dispatch", False, "", [10, 100]),
-            ("workflow_dispatch", True, "", [100]),
-            ("pull_request", False, "", [10]),
-            ("pull_request", True, "duckdb,duckdb-openivm", [10]),
+        for event, only, engines, validate, scales in (
+            ("push", False, "", False, [10, 100]),
+            ("push", True, "feldera", True, [10, 100]),
+            ("workflow_dispatch", False, "", False, [10, 100]),
+            ("workflow_dispatch", True, "", False, [100]),
+            ("workflow_dispatch", True, "", True, [100]),
+            ("pull_request", False, "", False, [10]),
+            ("pull_request", True, "duckdb,duckdb-openivm", True, [10]),
         ):
-            with self.subTest(event=event, only=only, engines=engines):
-                rows = self.scale_matrix(event, only, engines)
+            with self.subTest(event=event, only=only, engines=engines, validate=validate):
+                rows = self.scale_matrix(event, only, engines, validate)
                 self.assertEqual([row["scale"] for row in rows], scales)
                 for row in rows:
                     if row["scale"] == 100:
                         self.assertEqual(set(row["engines"].split(",")), SF100_ENGINES)
+                        opted_in = event == "workflow_dispatch" and validate
+                        self.assertEqual(row["openivm_validate"], "true" if opted_in else "false")
                     else:
                         self.assertEqual(row["engines"], engines if event == "pull_request" else "")
+                        self.assertEqual(row["openivm_validate"], "true")
 
     def test_ci_resolves_the_scale_matrix_without_changing_other_preset_knobs(self):
-        workflow = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
-        step = next(step for step in workflow["jobs"]["benchmark"]["steps"]
-                    if step.get("id") == "experiments")
-        for row in self.scale_matrix("push"):
-            with self.subTest(scale=row["scale"]), tempfile.TemporaryDirectory() as directory:
+        rows = self.scale_matrix("push") + self.scale_matrix("workflow_dispatch", True, sf100_validate=True)
+        for row in rows:
+            with self.subTest(scale=row["scale"], validate=row["openivm_validate"]), \
+                    tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "tools").symlink_to(REPO / "tools", target_is_directory=True)
-                python = root / ".runtime/ci-tests/bin/python"
-                python.parent.mkdir(parents=True)
-                python.symlink_to(sys.executable)
-                result = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", step["run"]], cwd=root,
-                    text=True, capture_output=True,
-                    env={**os.environ, "GITHUB_EVENT_NAME": "push",
-                         "GITHUB_ENV": str(root / "env"), "GITHUB_OUTPUT": str(root / "output"),
-                         "INPUT_EXPERIMENTS_FILE": str(REPO / GCI_PRESET),
-                         "INPUT_EXPERIMENTS_ENGINES": row["engines"],
-                         "EXPERIMENTS_SCALE_FACTOR": str(row["scale"]), "ALLOW_ENGINE_FAILURES": "true"},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                resolved = json.loads((root / "ci-experiments-scale.json").read_text())
+                resolved = self.resolve(root, REPO / GCI_PRESET, row)
+                validate = row["openivm_validate"] == "true"
                 expected = json.loads((REPO / GCI_PRESET).read_text())
                 expected["baseline"]["scale_factor"] = row["scale"]
                 expected["baseline"]["feature_flags"]["allow_engine_failures"] = True
+                expected["baseline"]["feature_flags"]["openivm_validate"] = validate
                 if row["engines"]:
                     expected["baseline"]["engines"] = row["engines"].split(",")
                 for experiment in expected["experiments"]:
@@ -139,8 +153,23 @@ class PresetCoverageTest(unittest.TestCase):
                     self.assertEqual(set(experiment.engines),
                                      SF100_ENGINES if row["scale"] == 100 else LOCAL_ENGINES)
                     self.assertTrue(experiment.feature_flags.allow_engine_failures)
+                    self.assertEqual(experiment.feature_flags.openivm_validate, validate)
+                    self.assertEqual(experiment.feature_flags.to_compose_env()["OPENIVM_VALIDATE"],
+                                     "1" if validate else "0")
                 self.assertEqual((root / "output").read_text().strip(),
                                  f"needs_risingwave={'false' if row['scale'] == 100 else 'true'}")
+
+    def test_validation_override_replaces_experiment_level_pins(self):
+        sf100 = self.scale_matrix("workflow_dispatch", True)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            preset = json.loads((REPO / GCI_PRESET).read_text())
+            preset["experiments"].append({"label": "pinned", "feature_flags": {"openivm_validate": True}})
+            (root / "preset.json").write_text(json.dumps(preset))
+            resolved = self.resolve(root, root / "preset.json", sf100)
+        self.assertEqual(resolved["experiments"][1]["feature_flags"], {"openivm_validate": False})
+        self.assertEqual([e.feature_flags.openivm_validate for e in parse_experiments_json(json.dumps(resolved))],
+                         [False, False])
 
     def engines(self, preset):
         experiments = parse_experiments_json((REPO / preset).read_text(encoding="utf-8"))
@@ -213,6 +242,7 @@ class PresetCoverageTest(unittest.TestCase):
         self.assertEqual(gci["on"]["push"], {"branches": ["main"]})
         self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["trusted_branch"]["default"], "false")
         self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["sf100_only"]["default"], "false")
+        self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["sf100_openivm_validate"]["default"], "false")
         self.assertIn("synchronize", gci["on"]["pull_request"]["types"])
         self.assertIn("ready_for_review", gci["on"]["pull_request"]["types"])
         self.assertEqual(set(ci["on"]), {"workflow_dispatch", "workflow_call"})
@@ -221,10 +251,12 @@ class PresetCoverageTest(unittest.TestCase):
         gci_inputs = gci["jobs"]["engines"]["with"]
         self.assertEqual(
             set(gci_inputs), {"experiments_file", "experiments_engines", "pr_number", "publish_dashboard",
-                              "experiments_scale_factor", "allow_engine_failures", "trusted_branch", "timeout_minutes"}
+                              "experiments_scale_factor", "experiments_openivm_validate",
+                              "allow_engine_failures", "trusted_branch", "timeout_minutes"}
         )
         self.assertEqual(gci_inputs["publish_dashboard"], "${{ needs.changes.outputs.mode == 'full' }}")
         self.assertEqual(gci_inputs["experiments_engines"], "${{ matrix.engines }}")
+        self.assertEqual(gci_inputs["experiments_openivm_validate"], "${{ matrix.openivm_validate }}")
         self.assertEqual(gci_inputs["allow_engine_failures"], "true")
         self.assertEqual(gci["jobs"]["engines"]["strategy"]["fail-fast"], "false")
         self.assertEqual(gci["jobs"]["engines"]["strategy"]["matrix"],

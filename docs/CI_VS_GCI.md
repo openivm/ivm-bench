@@ -33,6 +33,8 @@ full suite. Cloud engines are never benchmarked by GCI; a cloud-only change
 selects no engine, and GCI then runs only the SQL catalog checks and unit
 tests. Pushes to `main` and default dispatches run all eight local engines at
 SF10, and Spark, Spark OpenIVM, DuckDB, DuckDB OpenIVM and Feldera at SF100.
+OpenIVM correctness validation stays on at SF10. It is off at SF100 by default,
+including main pushes; a dispatch can opt in with `-f sf100_openivm_validate=true`.
 
 To force the full suite on a PR, add the `gci-full` label and re-run GCI.
 The selected engines and the reason for each path appear in the `changes`
@@ -62,7 +64,7 @@ was selected and the unit tests pass.
 Configurable CI fails unless every requested engine completes every batch.
 GCI (including PR runs) accepts explicitly recorded engine crashes at both
 scales, but requires every requested engine to be accounted for. Setup, build,
-correctness validation, missing/invalid outputs and publication failures remain
+correctness validation (when enabled), missing/invalid outputs and publication failures remain
 fatal. The two scale jobs use independent runners/mounts, concurrency keys and
 artifact names, a 24-hour timeout each, and `fail-fast: false`.
 Run anything
@@ -116,7 +118,9 @@ GCI is the SF10 gate for the eight local engines listed above. PRs run the
 affected subset; pushes to `main` run all eight at SF10 and exactly
 `spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100. The other three engines
 are excluded from SF100, not recorded as failed or given fictitious timings.
-The selected engines retain the preset's existing knobs and failure policy.
+The selected engines retain the preset's existing knobs and failure policy,
+except that SF100 skips OpenIVM validation unless dispatched with
+`-f sf100_openivm_validate=true`; SF10 always validates.
 Use `gh workflow run gci.yaml` on the default branch for both runs, or
 `gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true`
 to publish both scales before merge. Add `-f sf100_only=true` to run and publish

@@ -36,10 +36,11 @@ Full same-repository GCI runs with passing coverage invoke `tools/dashboard-ci.s
 Ordinary PRs retain affected-engine SF10 selection. Main pushes and default manual
 GCI dispatches run eight engines at SF10 and exactly
 `spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100, independently with the
-existing preset knobs. The other three engines are excluded from SF100, not
+existing preset knobs. SF100 skips OpenIVM correctness validation unless a dispatch
+opts in with `-f sf100_openivm_validate=true`; SF10 always validates. The other three engines are excluded from SF100, not
 exported as failures. Recorded crashes in the selected engines are accepted at
 both scales; PRs use the same recorded-failure policy. Missing requested engines,
-setup/build failures, validation failures, missing/invalid output and publication
+setup/build failures, enabled validation failures, missing/invalid output and publication
 errors still fail the run.
 
 SF10 keeps `parquet/_server.parquet` and `parquet/<sha>.parquet`. SF100 uses
@@ -67,7 +68,7 @@ gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true
 ```
 
 Add `-f sf100_only=true` to run and publish only the five SF100 engines without
-rerunning or changing SF10.
+rerunning or changing SF10, and `-f sf100_openivm_validate=true` to validate SF100.
 
 The run records the executed checkout SHA, even when the branch later advances.
 Unrecorded engine versions and incrementalization measurements remain null; an

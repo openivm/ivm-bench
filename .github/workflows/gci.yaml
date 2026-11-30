@@ -10,6 +10,8 @@
 #   `gci-full` and re-run to force the full suite.
 # - Main pushes and dispatches run the full set for each scale and publish the
 #   dashboard; dispatch can select SF100 alone. Each main push queues.
+# - OpenIVM validation always runs at SF10; SF100 skips it unless dispatched
+#   with sf100_openivm_validate.
 # - Affected-engine PR subsets never publish the dashboard.
 # - `benchmark / benchmark` is the required check: it is the gate job below.
 # - Need cloud engines or custom settings? Run ci.yaml instead.
@@ -29,6 +31,10 @@ on:
         default: false
       sf100_only:
         description: "Run only the five SF100 engines, leaving SF10 history unchanged"
+        type: boolean
+        default: false
+      sf100_openivm_validate:
+        description: "Opt in to post-batch OpenIVM validation for the SF100 run (SF10 always validates)"
         type: boolean
         default: false
 
@@ -87,13 +93,17 @@ jobs:
         id: scales
         env:
           SF100_ONLY: ${{ inputs.sf100_only }}
+          SF100_VALIDATE: ${{ inputs.sf100_openivm_validate }}
           SELECTED_ENGINES: ${{ steps.select.outputs.mode == 'subset' && steps.select.outputs.engines || '' }}
         run: |
           matrix="$(jq -cn --arg event "$GITHUB_EVENT_NAME" --arg only "$SF100_ONLY" \
-            --arg engines "$SELECTED_ENGINES" '
+            --arg validate "$SF100_VALIDATE" --arg engines "$SELECTED_ENGINES" '
             [
-              {scale: 10, engines: (if $event == "pull_request" then $engines else "" end)},
-              {scale: 100, engines: "spark,spark-openivm,duckdb,duckdb-openivm,feldera"}
+              {scale: 10, engines: (if $event == "pull_request" then $engines else "" end),
+               openivm_validate: "true"},
+              {scale: 100, engines: "spark,spark-openivm,duckdb,duckdb-openivm,feldera",
+               openivm_validate: (if $event == "workflow_dispatch" and $validate == "true"
+                                  then "true" else "false" end)}
             ] | map(select(
               if $event == "pull_request" then .scale == 10
               elif $event == "workflow_dispatch" and $only == "true" then .scale == 100
@@ -115,6 +125,7 @@ jobs:
       trusted_branch: ${{ github.event_name == 'workflow_dispatch' && inputs.trusted_branch }}
       timeout_minutes: "1440"
       experiments_engines: ${{ matrix.engines }}
+      experiments_openivm_validate: ${{ matrix.openivm_validate }}
       pr_number: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || '' }}
       publish_dashboard: ${{ needs.changes.outputs.mode == 'full' }}
     secrets: inherit
