@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -76,6 +77,83 @@ class DatagenEntrypointTest(unittest.TestCase):
             self.assertEqual(sorted(manifest["batches"]), ["1", "2", "3"])
             self.assertNotIn("incomplete", (root / "output/Batch1/Date.txt").read_text())
             self.assertTrue((root / "output/horizon-53/.generation-complete").exists())
+
+    def test_restart_regenerates_truncation_hidden_by_sampling(self):
+        for repeated in (False, True):
+            with self.subTest(repeated=repeated), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result = self.run_generator(root, repeated=repeated)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = root / ("output/horizon-53" if repeated else "output")
+                cash = output / "Batch2/CashTransaction.txt"
+                original = cash.read_bytes()
+                self.assertEqual(len(original.splitlines()), 199)
+                cash.write_bytes(b"".join(original.splitlines(keepends=True)[:-1]))
+                self.assertEqual(len(cash.read_bytes().splitlines()), 198)
+                # applyLimit keeps two rows in either case: Delta cannot detect this.
+                self.assertEqual(math.ceil(199 * 0.01), math.ceil(198 * 0.01))
+
+                result = self.run_generator(root, repeated=repeated)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Discarding", result.stdout)
+                self.assertNotIn("Skipping", result.stdout)
+                self.assertEqual(cash.read_bytes(), original)
+                cached = self.run_generator(root, repeated=repeated)
+                self.assertEqual(cached.returncode, 0, cached.stdout + cached.stderr)
+                self.assertIn("Skipping", cached.stdout)
+
+    def test_restart_regenerates_changed_bytes_with_same_row_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.run_generator(root, repeated=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            customer = root / "output/Batch1/CustomerMgmt.xml"
+            original = customer.read_bytes()
+            customer.write_bytes(original.replace(b"</TPCDI:Actions>", b""))
+
+            result = self.run_generator(root, repeated=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Discarding", result.stdout)
+            self.assertEqual(customer.read_bytes(), original)
+
+    def test_joint_raw_and_audit_truncation_cannot_survive_failed_regeneration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.run_generator(root, repeated=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = root / "output"
+            manifest = json.loads((output / ".generation-complete").read_text())
+            cash = output / "Batch2/CashTransaction.txt"
+            cash.write_bytes(b"".join(cash.read_bytes().splitlines(keepends=True)[:-1]))
+            audit = output / "Batch2/Batch_audit.csv"
+            audit.write_text(audit.read_text().replace("CT_RECORDS, 199,", "CT_RECORDS, 198,"))
+            log = output / "generator.log"
+            total = manifest["batches"]["2"]["total_records"]
+            log.write_text(log.read_text().replace(
+                f"TotalRecords for Batch2: {total}", f"TotalRecords for Batch2: {total - 1}",
+            ))
+
+            result = self.run_generator(root, repeated=False, crash=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Discarding", result.stdout)
+            self.assertIn("PDGF failed", result.stdout)
+            self.assertFalse((output / ".generation-complete").exists())
+
+    def test_restart_regenerates_manifest_without_integrity_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.run_generator(root, repeated=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            sentinel = root / "output/.generation-complete"
+            manifest = json.loads(sentinel.read_text())
+            for batch in manifest["batches"].values():
+                batch.pop("content_sha256", None)
+            sentinel.write_text(json.dumps(manifest))
+
+            result = self.run_generator(root, repeated=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Discarding", result.stdout)
+            self.assertIn("content_sha256", json.loads(sentinel.read_text())["batches"]["1"])
 
     def test_worker_crash_fails_promptly_and_keeps_log(self):
         with tempfile.TemporaryDirectory() as tmp:

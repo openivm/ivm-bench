@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export LC_ALL=C
 # Ignore SIGPIPE — stopping PDGF can trigger broken pipe on the FIFO
 trap '' PIPE
 
@@ -26,12 +27,92 @@ SENTINEL="$DIGEN_PATH/.generation-complete"
 LOG="$DIGEN_PATH/generator.log"
 FAILURE_PATTERN='Exception in thread|pdgf\.common\.util\.xml\.XmlException'
 
-# Only a manifest written after a verified run is a cache hit. Anything else
-# in the cache (an interrupted run, or a pre-manifest Date.txt-only cache) is
-# discarded so partial output can never be reused.
-if [[ -f "$SENTINEL" ]] && grep -q "\"format\": \"$FORMAT\"" "$SENTINEL"; then
-  echo "=== DIGen: Skipping — verified generation manifest $SENTINEL already exists ==="
-  exit 0
+fail() {
+  echo "ERROR: $*"
+  exit 1
+}
+
+audit_value() {
+  local audits=("$1"/*_audit.csv)
+  [[ -f "${audits[0]}" ]] || return 0
+  awk -F, -v want="$2" 'FNR > 1 {
+    attr = toupper($4); gsub(/[ \t\r]/, "", attr)
+    if (attr == want) { value = $5; gsub(/[ \t\r]/, "", value); print value; exit }
+  }' "${audits[@]}"
+}
+
+# Use the same verification for new output and cache reuse. Reconstructing the
+# manifest also checks SF/horizon and rejects older manifests without hashes.
+write_verified_manifest() {
+  local -A EXPECTED ROWS
+  local -a BATCH_JSON=() files entries
+  local b dir path total finwire rows name check attr file audited content_sha256
+  [[ -f "$LOG" ]] || fail "missing PDGF completion log $LOG"
+  ! grep -Eq "$FAILURE_PATTERN" "$LOG" || fail "PDGF failed (worker crash or invalid configuration); see $LOG"
+  grep -q 'Data generation finished successfully' "$LOG" || fail "PDGF did not report successful completion; see $LOG"
+  for ((b = 1; b <= BATCHES; b++)); do
+    EXPECTED[$b]=$(grep -Eo "TotalRecords for Batch$b: [0-9]+" "$LOG" | tail -1 | grep -Eo '[0-9]+$') \
+      || fail "PDGF did not report TotalRecords for Batch$b; see $LOG"
+    dir="$DIGEN_PATH/Batch$b"
+    [[ -d "$dir" ]] || fail "missing generated directory $dir"
+    shopt -s nullglob
+    files=()
+    for path in "$dir"/*; do
+      case "$path" in *_audit.csv) ;; *) files+=("$(basename "$path")") ;; esac
+    done
+    shopt -u nullglob
+    [[ ${#files[@]} -gt 0 ]] || fail "no generated files in $dir"
+    ROWS=()
+    total=0
+    finwire=0
+    while read -r rows name; do
+      [[ "$name" == total ]] && continue
+      case "$name" in
+        FINWIRE*) finwire=$((finwire + rows)) ;;
+        *.xml) rows=$({ grep -o '<TPCDI:Action ' "$dir/$name" || true; } | wc -l); ROWS[$name]=$rows ;;
+        *) ROWS[$name]=$rows ;;
+      esac
+      [[ "$name" == BatchDate.txt ]] || total=$((total + rows))
+    done < <(cd "$dir" && wc -l -- "${files[@]}")
+    [[ $finwire -eq 0 ]] || ROWS[FINWIRE]=$finwire
+    [[ $total -eq ${EXPECTED[$b]} ]] \
+      || fail "Batch$b has $total generated records, but PDGF reported ${EXPECTED[$b]}"
+    for check in T_RECORDS:Trade.txt TH_RECORDS:TradeHistory.txt HH_RECORDS:HoldingHistory.txt \
+        CT_RECORDS:CashTransaction.txt DM_RECORDS:DailyMarket.txt WH_RECORDS:WatchHistory.txt \
+        P_RECORDS:Prospect.csv; do
+      attr=${check%%:*}
+      file=${check#*:}
+      [[ "$file" != TradeHistory.txt || $b -eq 1 ]] || continue
+      audited=$(audit_value "$dir" "$attr")
+      [[ -n "$audited" && "${ROWS[$file]:-missing}" == "$audited" ]] \
+        || fail "Batch$b/$file has ${ROWS[$file]:-no} rows, but its audit $attr is ${audited:-missing}"
+    done
+    # Hash names and contents, including audits, XML markup and empty files:
+    # percentage-limited Delta row counts cannot prove raw cache integrity.
+    content_sha256=$(cd "$dir" && sha256sum -- * | sha256sum | cut -d ' ' -f1) \
+      || fail "could not fingerprint $dir"
+    entries=()
+    for name in $(printf '%s\n' "${!ROWS[@]}" | sort); do
+      entries+=("\"$name\": ${ROWS[$name]}")
+    done
+    BATCH_JSON+=("\"$b\": {\"total_records\": ${EXPECTED[$b]}, \"content_sha256\": \"$content_sha256\", \"files\": {$(IFS=,; echo "${entries[*]}" | sed 's/,"/, "/g')}}")
+  done
+
+  {
+    printf '{"format": "%s", "scale_factor": %s, "incremental_batches": %s, "workers": 1, "batches": {' \
+      "$FORMAT" "$SCALE_FACTOR" "$HORIZON"
+    (IFS=,; printf '%s' "${BATCH_JSON[*]}" | sed 's/},"/}, "/g')
+    printf '}}\n'
+  } > "$SENTINEL.tmp"
+}
+
+if [[ -f "$SENTINEL" ]]; then
+  if (write_verified_manifest) && cmp -s "$SENTINEL" "$SENTINEL.tmp"; then
+    rm -f "$SENTINEL.tmp"
+    echo "=== DIGen: Skipping — revalidated raw files against $SENTINEL ==="
+    exit 0
+  fi
+  echo "=== DIGen: Cache verification failed; regenerating $DIGEN_PATH ==="
 fi
 mkdir -p "$DIGEN_PATH"
 shopt -s nullglob dotglob
@@ -93,11 +174,6 @@ stop_pdgf() {
   wait "$TEE_PID" 2>/dev/null || true
 }
 
-fail() {
-  echo "ERROR: $*"
-  exit 1
-}
-
 # Worker failures, stalled writes and the hard deadline all fail the run
 # instead of accepting partial data.
 DIGEN_TIMEOUT="${DIGEN_TIMEOUT:-7200}"
@@ -130,78 +206,12 @@ exec 3>&-
 rm -f "$FIFO" "$LOG_FIFO"
 
 [[ "$PDGF_EXIT" -eq 0 ]] || fail "PDGF exited with status $PDGF_EXIT; see $LOG"
-! grep -Eq "$FAILURE_PATTERN" "$LOG" || fail "PDGF failed (worker crash or invalid configuration); see $LOG"
-grep -q 'Data generation finished successfully' "$LOG" || fail "PDGF did not report successful completion; see $LOG"
-declare -A EXPECTED
-for ((b = 1; b <= BATCHES; b++)); do
-  EXPECTED[$b]=$(grep -Eo "TotalRecords for Batch$b: [0-9]+" "$LOG" | tail -1 | grep -Eo '[0-9]+$') \
-    || fail "PDGF did not report TotalRecords for Batch$b; see $LOG"
-done
 
 echo "=== DIGen: Copying generated data to $DIGEN_PATH ==="
 cp -a "$LOCAL_GEN"/. "$DIGEN_PATH"/
 rm -rf "$LOCAL_GEN"
 
-# Verify the copied files against PDGF's own audit counters, then record the
-# verified row counts as the cache manifest.
-audit_value() {
-  local audits=("$1"/*_audit.csv)
-  [[ -f "${audits[0]}" ]] || return 0
-  awk -F, -v want="$2" 'FNR > 1 {
-    attr = toupper($4); gsub(/[ \t\r]/, "", attr)
-    if (attr == want) { value = $5; gsub(/[ \t\r]/, "", value); print value; exit }
-  }' "${audits[@]}"
-}
-BATCH_JSON=()
-for ((b = 1; b <= BATCHES; b++)); do
-  dir="$DIGEN_PATH/Batch$b"
-  [[ -d "$dir" ]] || fail "missing generated directory $dir"
-  shopt -s nullglob
-  files=()
-  for path in "$dir"/*; do
-    case "$path" in *_audit.csv) ;; *) files+=("$(basename "$path")") ;; esac
-  done
-  shopt -u nullglob
-  [[ ${#files[@]} -gt 0 ]] || fail "no generated files in $dir"
-  declare -A ROWS=()
-  total=0
-  finwire=0
-  while read -r rows name; do
-    [[ "$name" == total ]] && continue
-    case "$name" in
-      FINWIRE*) finwire=$((finwire + rows)) ;;
-      *.xml) rows=$({ grep -o '<TPCDI:Action ' "$dir/$name" || true; } | wc -l); ROWS[$name]=$rows ;;
-      *) ROWS[$name]=$rows ;;
-    esac
-    [[ "$name" == BatchDate.txt ]] || total=$((total + rows))
-  done < <(cd "$dir" && wc -l -- "${files[@]}")
-  [[ $finwire -eq 0 ]] || ROWS[FINWIRE]=$finwire
-  [[ $total -eq ${EXPECTED[$b]} ]] \
-    || fail "Batch$b has $total generated records, but PDGF reported ${EXPECTED[$b]}"
-  for check in T_RECORDS:Trade.txt TH_RECORDS:TradeHistory.txt HH_RECORDS:HoldingHistory.txt \
-      CT_RECORDS:CashTransaction.txt DM_RECORDS:DailyMarket.txt WH_RECORDS:WatchHistory.txt \
-      P_RECORDS:Prospect.csv; do
-    attr=${check%%:*}
-    file=${check#*:}
-    [[ "$file" != TradeHistory.txt || $b -eq 1 ]] || continue
-    audited=$(audit_value "$dir" "$attr")
-    [[ -n "$audited" && "${ROWS[$file]:-missing}" == "$audited" ]] \
-      || fail "Batch$b/$file has ${ROWS[$file]:-no} rows, but its audit $attr is ${audited:-missing}"
-  done
-  entries=()
-  for name in $(printf '%s\n' "${!ROWS[@]}" | sort); do
-    entries+=("\"$name\": ${ROWS[$name]}")
-  done
-  BATCH_JSON+=("\"$b\": {\"total_records\": ${EXPECTED[$b]}, \"files\": {$(IFS=,; echo "${entries[*]}" | sed 's/,"/, "/g')}}")
-  unset ROWS
-done
-
-{
-  printf '{"format": "%s", "scale_factor": %s, "incremental_batches": %s, "workers": 1, "batches": {' \
-    "$FORMAT" "$SCALE_FACTOR" "$HORIZON"
-  (IFS=,; printf '%s' "${BATCH_JSON[*]}" | sed 's/},"/}, "/g')
-  printf '}}\n'
-} > "$SENTINEL.tmp"
+write_verified_manifest
 mv "$SENTINEL.tmp" "$SENTINEL"
 echo "=== DIGen: Verified ${BATCHES} batches against PDGF audit counts ==="
 echo "=== DIGen: Data generation complete ==="
