@@ -145,6 +145,7 @@ jobs:
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '500') }}
 
     env:
+      BENCHMARK_SERVER_HOST_PORT: "0"
       DBT_SERVER_DYNAMIC_PORT: "1"
       SCALE_FACTOR: ${{ inputs.scale_factor || '10' }}
       BENCHMARK_RUNS: ${{ inputs.benchmark_runs || '1' }}
