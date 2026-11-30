@@ -1,6 +1,5 @@
 #!/bin/bash
 set -euo pipefail
-export LC_ALL=C
 # Ignore SIGPIPE — stopping PDGF can trigger broken pipe on the FIFO
 trap '' PIPE
 
@@ -44,6 +43,7 @@ audit_value() {
 # Use the same verification for new output and cache reuse. Reconstructing the
 # manifest also checks SF/horizon and rejects older manifests without hashes.
 write_verified_manifest() {
+  local -x LC_ALL=C
   local -A EXPECTED ROWS
   local -a BATCH_JSON=() files entries
   local b dir path total finwire rows name check attr file audited content_sha256

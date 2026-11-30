@@ -23,6 +23,7 @@ class DatagenEntrypointTest(unittest.TestCase):
         env = {
             **{key: value for key, value in os.environ.items() if not key.startswith("FAKE_")},
             "PATH": os.pathsep.join((str(tools), os.environ["PATH"])),
+            "LC_ALL": "C.UTF-8",
             "DIGEN_PATH": str(root / "output"),
             "DIGEN_DIR": str(root / "digen"),
             "DIGEN_SETTLE_LIMIT": "1",

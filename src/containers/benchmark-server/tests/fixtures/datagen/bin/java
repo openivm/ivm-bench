@@ -10,6 +10,7 @@ sys.stdin.readline()
 sys.stdin.readline()
 args = sys.argv
 assert args[args.index("-workers") + 1] == "1"
+assert os.environ["LC_ALL"] == "C.UTF-8"
 horizon = 2
 if "-sp" in args:
     assert args[args.index("-sp") + 1] == "NUMBER_OF_INCREMENTAL_BATCHES"
