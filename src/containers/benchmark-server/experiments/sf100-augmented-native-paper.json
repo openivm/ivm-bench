@@ -1,0 +1,41 @@
+{
+  "_design_notes": [
+    "Native full-refresh baselines for the SF100 augmented TPC-DI paper sweep.",
+    "Run all five DuckDB points before all five Spark points on one worker."
+  ],
+  "baseline": {
+    "scale_factor": 100,
+    "batch_1_pct": "100",
+    "batch_2_pct": "100",
+    "batch_3_pct": "100",
+    "batch_2_update_pct": "0",
+    "batch_2_delete_pct": "0",
+    "batch_3_update_pct": "0",
+    "batch_3_delete_pct": "0",
+    "engines": ["duckdb", "spark"],
+    "schedule": "serial",
+    "feature_flags": {
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "storage_metrics": true,
+      "preserve_raw": false,
+      "spark_metrics_capture": true
+    },
+    "spark_tunables": {
+      "dbt_threads": 4
+    }
+  },
+  "experiments": [
+    { "label": "sf100-augmented-duckdb-5pct-18days", "engines": ["duckdb"], "batch_2_days": 18 },
+    { "label": "sf100-augmented-duckdb-15pct-55days", "engines": ["duckdb"], "batch_2_days": 55 },
+    { "label": "sf100-augmented-duckdb-25pct-91days", "engines": ["duckdb"], "batch_2_days": 91 },
+    { "label": "sf100-augmented-duckdb-35pct-128days", "engines": ["duckdb"], "batch_2_days": 128 },
+    { "label": "sf100-augmented-duckdb-45pct-164days", "engines": ["duckdb"], "batch_2_days": 164 },
+    { "label": "sf100-augmented-spark-5pct-18days", "engines": ["spark"], "batch_2_days": 18 },
+    { "label": "sf100-augmented-spark-15pct-55days", "engines": ["spark"], "batch_2_days": 55 },
+    { "label": "sf100-augmented-spark-25pct-91days", "engines": ["spark"], "batch_2_days": 91 },
+    { "label": "sf100-augmented-spark-35pct-128days", "engines": ["spark"], "batch_2_days": 128 },
+    { "label": "sf100-augmented-spark-45pct-164days", "engines": ["spark"], "batch_2_days": 164 }
+  ]
+}
