@@ -33,10 +33,14 @@ A remote Parquet source needs `HEAD`, `GET`, byte ranges, and a strong ETag. Cro
 ## Publishing
 
 Full same-repository GCI runs with passing coverage invoke `tools/dashboard-ci.sh`.
-Ordinary PRs retain affected-engine SF10 selection. Main pushes and manual GCI dispatches run
-the same eight engines and knobs independently at SF10 and SF100, accepting recorded
-engine crashes at both scales; PRs use the same recorded-failure policy. Missing engines, setup/build failures, validation
-failures, missing/invalid output and publication errors still fail the run.
+Ordinary PRs retain affected-engine SF10 selection. Main pushes and default manual
+GCI dispatches run eight engines at SF10 and exactly
+`spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100, independently with the
+existing preset knobs. The other three engines are excluded from SF100, not
+exported as failures. Recorded crashes in the selected engines are accepted at
+both scales; PRs use the same recorded-failure policy. Missing requested engines,
+setup/build failures, validation failures, missing/invalid output and publication
+errors still fail the run.
 
 SF10 keeps `parquet/_server.parquet` and `parquet/<sha>.parquet`. SF100 uses
 `parquet/sf100/_server.parquet` and `parquet/sf100/<sha>.parquet`. Each prefix has its
@@ -61,6 +65,9 @@ Pre-merge publication requires an explicit trusted same-repository branch dispat
 ```bash
 gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true
 ```
+
+Add `-f sf100_only=true` to run and publish only the five SF100 engines without
+rerunning or changing SF10.
 
 The run records the executed checkout SHA, even when the branch later advances.
 Unrecorded engine versions and incrementalization measurements remain null; an

@@ -2,15 +2,15 @@
 # GCI: GATED CHECK-IN
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 # - Non-draft same-repo PRs keep the SF10 affected-engine selection.
-# - Main pushes and explicit trusted dispatches publish independent full SF10
-#   and SF100 runs, including recorded engine failures (not setup failures).
+# - Main pushes and explicit trusted dispatches publish independent SF10
+#   (eight engines) and SF100 (five engines) runs, including recorded failures.
 # - PRs run only the engines their diff can affect (tools/scripts/github/
 #   select-engines.py + engine-impact.json). Shared/framework or unclassified
 #   paths, or most local engines affected, run every local engine. Label a PR
 #   `gci-full` and re-run to force the full suite.
-# - Main pushes and dispatches always run every local engine and publish the
-#   dashboard; each main push queues in its own concurrency group.
-# - Only full runs publish the dashboard; subset runs never do.
+# - Main pushes and dispatches run the full set for each scale and publish the
+#   dashboard; dispatch can select SF100 alone. Each main push queues.
+# - Affected-engine PR subsets never publish the dashboard.
 # - `benchmark / benchmark` is the required check: it is the gate job below.
 # - Need cloud engines or custom settings? Run ci.yaml instead.
 # =============================================================================
@@ -24,7 +24,11 @@ on:
   workflow_dispatch:
     inputs:
       trusted_branch:
-        description: "Explicitly trust this same-repository branch and publish both scales before merge"
+        description: "Explicitly trust this same-repository branch and publish before merge"
+        type: boolean
+        default: false
+      sf100_only:
+        description: "Run only the five SF100 engines, leaving SF10 history unchanged"
         type: boolean
         default: false
 
@@ -51,6 +55,7 @@ jobs:
     outputs:
       mode: ${{ steps.select.outputs.mode }}
       engines: ${{ steps.select.outputs.engines }}
+      matrix: ${{ steps.scales.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,13 +83,30 @@ jobs:
           fi
           python tools/scripts/github/select-engines.py "${args[@]}"
 
+      - name: Select scale runs
+        id: scales
+        env:
+          SF100_ONLY: ${{ inputs.sf100_only }}
+          SELECTED_ENGINES: ${{ steps.select.outputs.mode == 'subset' && steps.select.outputs.engines || '' }}
+        run: |
+          matrix="$(jq -cn --arg event "$GITHUB_EVENT_NAME" --arg only "$SF100_ONLY" \
+            --arg engines "$SELECTED_ENGINES" '
+            [
+              {scale: 10, engines: (if $event == "pull_request" then $engines else "" end)},
+              {scale: 100, engines: "spark,spark-openivm,duckdb,duckdb-openivm,feldera"}
+            ] | map(select(
+              if $event == "pull_request" then .scale == 10
+              elif $event == "workflow_dispatch" and $only == "true" then .scale == 100
+              else true end
+            )) | {include: .}')"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   engines:
     needs: changes
     if: needs.changes.outputs.mode != 'none'
     strategy:
       fail-fast: false
-      matrix:
-        scale: ${{ fromJSON(github.event_name == 'pull_request' && '[10]' || '[10,100]') }}
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     uses: ./.github/workflows/ci.yaml
     with:
       experiments_file: src/containers/benchmark-server/experiments/gci-sf10-local-engines.json
@@ -92,7 +114,7 @@ jobs:
       allow_engine_failures: true
       trusted_branch: ${{ github.event_name == 'workflow_dispatch' && inputs.trusted_branch }}
       timeout_minutes: "1440"
-      experiments_engines: ${{ needs.changes.outputs.mode == 'subset' && needs.changes.outputs.engines || '' }}
+      experiments_engines: ${{ matrix.engines }}
       pr_number: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || '' }}
       publish_dashboard: ${{ needs.changes.outputs.mode == 'full' }}
     secrets: inherit

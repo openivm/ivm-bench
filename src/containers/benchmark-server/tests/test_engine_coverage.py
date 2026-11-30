@@ -108,6 +108,28 @@ class EngineCoverageTest(unittest.TestCase):
         self.assertEqual(verdict["engine_summary"], {"spark": True, "duckdb": False})
         self.assertIn("sf10: duckdb: no result reported", verdict["problems"])
 
+    def test_sf100_requires_exactly_its_five_selected_engine_outcomes(self):
+        selected = ["spark", "spark-openivm", "duckdb", "duckdb-openivm", "feldera"]
+        text = experiments_text(engines=selected, scale_factor=100,
+                                feature_flags={"allow_engine_failures": True})
+        results = {name: engine_result() for name in selected}
+        self.assertTrue(self.verdict(run_state(results), text)["passed"])
+        results["feldera"].update(status="failed", extra={"failure_kind": "engine"})
+        results["feldera"]["batches"][1].update(status="failed", duration_s=None, error="engine stopped")
+        results["feldera"]["batches"][2].update(status="not_run", duration_s=None, error=None)
+        verdict = self.verdict(run_state(results), text)
+        self.assertTrue(verdict["passed"], verdict["problems"])
+        self.assertEqual(set(verdict["engine_summary"]), set(selected))
+        self.assertFalse(verdict["engine_summary"]["feldera"])
+        for missing in selected:
+            with self.subTest(missing=missing):
+                incomplete = {name: result for name, result in results.items() if name != missing}
+                self.assertFalse(self.verdict(run_state(incomplete), text)["passed"])
+        for excluded in ("dbspnet", "risingwave", "materialize-emulator"):
+            with self.subTest(excluded=excluded):
+                unexpected = {**results, excluded: engine_result(status="failed")}
+                self.assertFalse(self.verdict(run_state(unexpected), text)["passed"])
+
     def test_failed_missing_or_unfinished_batch_fails(self):
         cases = {
             "failed batch": engine_result(failed_batch=2),

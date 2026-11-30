@@ -8,7 +8,7 @@
 
 | Workflow | When | What | Knobs |
 |---|---|---|---|
-| [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR, every push to `main`, or trusted manual dispatch | Affected-engine SF10 on PRs; independent full SF10 and SF100 publishing runs on main/dispatch | `gci-full` PR label; `trusted_branch` dispatch opt-in |
+| [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR, every push to `main`, or trusted manual dispatch | Affected-engine SF10 on PRs; SF10 eight-engine and SF100 five-engine publishing runs on main/dispatch | `gci-full` PR label; `trusted_branch` opt-in; optional `sf100_only` dispatch |
 | [`ci.yaml`](../.github/workflows/ci.yaml) | Ad hoc only | Every engine ([`ci-sf10-all-engines.json`](../src/containers/benchmark-server/experiments/ci-sf10-all-engines.json)), or any experiments file | All dispatch inputs |
 
 ### Affected engines
@@ -31,20 +31,21 @@ A rename counts as a change to both its old and new path.
 More than `full_suite_fraction` (half) of the local engines also runs the
 full suite. Cloud engines are never benchmarked by GCI; a cloud-only change
 selects no engine, and GCI then runs only the SQL catalog checks and unit
-tests. Pushes to `main` and dispatches always run every local engine.
+tests. Pushes to `main` and default dispatches run all eight local engines at
+SF10, and Spark, Spark OpenIVM, DuckDB, DuckDB OpenIVM and Feldera at SF100.
 
 To force the full suite on a PR, add the `gci-full` label and re-run GCI.
 The selected engines and the reason for each path appear in the `changes`
 job summary.
 
-Only full runs, including every push to `main`, publish the dashboard;
+Only runs covering the full engine set for their scale publish the dashboard;
 subset runs never publish a partial snapshot. Each push to `main` runs in its
 own concurrency group, so merges queue rather than cancel each other. PR runs
 still cancel superseded runs.
 
 The required check `benchmark / benchmark` is the always-running `gate` job.
-It passes when the selected engines pass, or when no engine was selected and the
-unit tests pass.
+It passes when every selected engine has an accepted outcome, or when no engine
+was selected and the unit tests pass.
 
 #### Maintaining the manifest
 
@@ -112,10 +113,16 @@ on their respective cloud services; the local Docker containers orchestrate
 those runs.
 
 GCI is the SF10 gate for the eight local engines listed above. PRs run the
-affected subset; pushes to `main` run all eight at both SF10 and SF100. Use
-`gh workflow run gci.yaml` on the default branch for both full runs, or
+affected subset; pushes to `main` run all eight at SF10 and exactly
+`spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100. The other three engines
+are excluded from SF100, not recorded as failed or given fictitious timings.
+The selected engines retain the preset's existing knobs and failure policy.
+Use `gh workflow run gci.yaml` on the default branch for both runs, or
 `gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true`
-to publish both scales before merge. Coverage-accounted full runs publish to the
+to publish both scales before merge. Add `-f sf100_only=true` to run and publish
+only SF100 without rerunning SF10. Coverage checks the resolved per-scale
+experiment, so all five SF100 engines must have outcomes but excluded engines
+must not appear. Coverage-accounted full runs publish to the
 benchmark dashboard; subset PR runs and configurable manual CI runs do not.
 SF10 retains its existing root Parquet history; SF100 has an isolated `sf100/`
 prefix. See [the failure and publication contract](../tools/dashboard-README.md#publishing).
