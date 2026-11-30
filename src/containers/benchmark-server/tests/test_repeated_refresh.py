@@ -3,6 +3,7 @@ import gzip
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,42 @@ from services.resource_calc import compute_engine_configs
 
 
 class RepeatedRefreshTest(unittest.TestCase):
+    def test_sql_command_spans_map_spark_events_without_a_write_target(self):
+        from services.spark_metrics import _model_command_windows, build_engine_rows, read_batch_windows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events = root / 'events'
+            events.mkdir()
+            with (events / 'events_1_app').open('w') as log:
+                for execution_id, time_ms in enumerate((15, 25, 35, 55), start=1):
+                    log.write(json.dumps({'Event': 'SparkListenerSQLExecutionStart', 'executionId': execution_id,
+                                          'time': time_ms, 'physicalPlanDescription': 'scan only'}) + '\n')
+                log.write(json.dumps({'Event': 'SparkListenerJobStart', 'Job ID': 3, 'Stage IDs': [4],
+                                      'Properties': {'spark.sql.execution.id': '2'}}) + '\n')
+                log.write(json.dumps({'Event': 'SparkListenerTaskEnd', 'Stage ID': 4,
+                                      'Task Info': {'Task ID': 5, 'Finish Time': 28},
+                                      'Task Metrics': {'Input Metrics': {'Bytes Read': 4096}}}) + '\n')
+            db_path = str(root / 'benchmark.db')
+            with sqlite3.connect(db_path) as db:
+                db.execute('CREATE TABLE engine_batches(benchmark_id, engine, batch_num, result_json)')
+                extra = {'wall_window_start_ms': 10, 'wall_window_end_ms': 40,
+                         'engine_result': {'sql_statements': [
+                             {'phase': phase, 'model_id': model, 'started_at_ms': start, 'duration_s': 0.01}
+                             for phase, model, start in [('source', 'source', 10), ('maintenance', 'm', 20),
+                                                         ('maintenance', 'n', 30), ('observer', 'validation', 50)]
+                         ]}}
+                db.execute('INSERT INTO engine_batches VALUES (?, ?, ?, ?)',
+                           ('bench', 'spark', 2, json.dumps({'extra': extra})))
+            windows = read_batch_windows(db_path, 'bench', 'spark')
+            model_windows = _model_command_windows(db_path, 'bench', 'spark')
+            long_rows, _, executions, _, _ = build_engine_rows('spark', '1', 'bench', str(events), windows, model_windows)
+            self.assertEqual([(row['batch'], row['dbt_model']) for row in executions],
+                             [(2, None), (2, 'm'), (2, 'n'), (None, None)])
+            (input_bytes,) = [row for row in long_rows if row['metric_name'] == 'input_bytes']
+            self.assertEqual((input_bytes['batch'], input_bytes['dbt_model'], input_bytes['metric_value']),
+                             (2, 'm', 4096))
+
     def test_extended_spark_profile_includes_post_batch_without_widening_timed_window(self):
         from services.spark_metrics import _write_extended_profile
 

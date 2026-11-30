@@ -21,9 +21,12 @@ batch and profiles from other schemas are excluded. Photon query-history exports
 retain exact statement IDs and separate source/observer queries from maintenance;
 Enzyme also exports updates for the isolated workload schema and current batch.
 Feldera and DBSP.NET retain cumulative pipeline-statistics snapshots, and Feldera
-support bundles are saved separately per batch. These pipeline metrics do not
-claim per-model SQL or refresh-step timing. Plain DuckDB, Spark and Fabric keep
-per-model command times and explicitly report native refresh steps as unsupported.
+support bundles are saved separately per batch. Plain Spark reports complete
+recompute command times and command counts per model. With the existing
+`feature_flags.spark_metrics_capture` flag enabled, the Spark event-log export
+also attributes task input, shuffle, spill and other execution metrics to the
+measured model commands and batches. Validation executions stay outside those
+windows. Plain DuckDB and Fabric retain per-model command times.
 
 Artifacts are saved before validation, including when validation fails. Disabled,
 partial, unsupported and failed profiling are distinguished. Enabled profiling

@@ -380,6 +380,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         state['dirty'] = True
         checkpoint.write_text(json.dumps(state))
         connection.phase = 'source'
+        timed_window_start_ms = int(time.time() * 1000)
         started = time.monotonic()
         replay(connection, manifest, manifest_path.parent, batch_num)
         source_s = time.monotonic() - started
@@ -387,6 +388,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         started = time.monotonic()
         durations = (build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1) if engine=='databricks-openivm' else build(connection, model_queries, state, initial=batch_num==1, fallback_policy=options.get('fallback_policy','table')))
         model_s = time.monotonic() - started
+        timed_window_end_ms = int(time.time() * 1000)
         connection.phase = 'observer'
         incremental_models = {name for name, meta in state['materializations'].items()
                               if meta['classification'] == 'incremental'} if options.get('fallback_policy') == 'strict' else set()
@@ -396,6 +398,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         checkpoint.write_text(json.dumps(state, indent=2))
         result = {'status':'completed', 'engine':engine, 'batch_num':batch_num, 'plan_id':manifest['plan_id'],
                   'duration_s':source_s+model_s, 'model_concurrency':1, 'source_replay_wall_s_including_guards':source_s,
+                  'wall_window_start_ms':timed_window_start_ms, 'wall_window_end_ms':timed_window_end_ms,
                   'model_wall_s_including_cli':model_s, 'model_sql_duration_s':durations, 'model_rows':counts,
                   'profiling':profiling,
                   'compute':connection.compute,

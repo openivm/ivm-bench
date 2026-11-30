@@ -1062,6 +1062,9 @@ class EngineRunner:
         batch = self._result.batches[batch_num-1]
         batch.status = "running"
         self._persist_batch_result(batch_num, batch)
+        extended_profile = os.environ.get("EXTENDED_SPARK_PROFILE") == "1" and name in ("spark", "spark-openivm")
+        if extended_profile:
+            batch.extra["profile_window_start_ms"] = int(time.time() * 1000)
         try:
             self._start_cpu_measurement(batch_num)
             response = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{name}/batch/{batch_num}", timeout=86400)
@@ -1074,6 +1077,9 @@ class EngineRunner:
                                 "classification_counts":data["classification_counts"],
                                 "engine_result":data, "source_storage":data.get("source_storage", "duckdb_native"),
                                 "storage_metrics":{"status":"not_supported", "errors":["Extended TPC-DS native storage accounting is not integrated"]}})
+            for key in ("wall_window_start_ms", "wall_window_end_ms"):
+                if key in data:
+                    batch.extra[key] = data[key]
             results_dir = os.path.join(self._config.repo_dir,"mount","results",str(self._config.scale_factor),"dbt-server")
             os.makedirs(results_dir,exist_ok=True)
             path = os.path.join(results_dir,f"run-{name}-batch{batch_num}.json")
@@ -1117,6 +1123,8 @@ class EngineRunner:
             raise
         finally:
             self._ensure_cpu_measurement_status(batch_num)
+            if extended_profile:
+                batch.extra["profile_window_end_ms"] = int(time.time() * 1000)
             self._persist_batch_result(batch_num,batch)
 
     def _save_openivm_ops_chart(self, name: str, batch_num: int) -> None:

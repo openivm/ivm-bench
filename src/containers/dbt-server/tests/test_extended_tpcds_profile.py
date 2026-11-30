@@ -128,10 +128,26 @@ class BatchProfileTest(unittest.TestCase):
                 c.execute.assert_not_called()
 
     def test_plain_baselines_explicitly_retain_command_times_without_claiming_step_profiles(self):
-        for engine in ('duckdb','spark','fabric-jvm-35'):
+        for engine in ('duckdb','fabric-jvm-35'):
             result=BatchProfile(engine,1,['m'],Mock()).finish({'m':1.25})
             self.assertEqual(result['status'],'not_supported')
             self.assertEqual(result['model_command_s'],{'m':1.25})
+
+    def test_plain_spark_profiles_completed_model_commands_without_observer_queries(self):
+        connection = Mock()
+        profile = BatchProfile('spark', 2, ['m'], connection)
+        statements = [
+            {'phase': 'source', 'status': 'completed', 'model_id': None},
+            {'phase': 'maintenance', 'status': 'completed', 'model_id': 'm'},
+            {'phase': 'maintenance', 'status': 'failed', 'model_id': 'm'},
+            {'phase': 'observer', 'status': 'completed', 'model_id': 'm'},
+        ]
+        result = profile.finish({'m': 1.25}, statements=statements)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['model_command_counts'], {'m': 1})
+        self.assertEqual(result['model_command_s'], {'m': 1.25})
+        self.assertEqual(profile.finish({'m': 1.25})['models_without_commands'], ['m'])
+        connection.execute.assert_not_called()
 
     def test_databricks_collects_exact_query_ids_and_scopes_enzyme_to_workload_schema(self):
         for engine in ('databricks-openivm','databricks-enzyme'):

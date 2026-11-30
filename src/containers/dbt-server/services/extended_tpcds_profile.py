@@ -1,4 +1,5 @@
 """Batch-scoped telemetry collected on the workload's own sessions, before validation."""
+from collections import Counter
 import logging
 import os
 import time
@@ -92,6 +93,14 @@ class BatchProfile:
                                    or not p['updates'] or p['updates_without_timestamp'] or p.get('events_truncated')
                                    or p.get('updates_truncated') for p in events['pipelines'])):
                         payload['status'] = 'partial'
+            elif self.engine == 'spark':
+                counts = Counter(record['model_id'] for record in statements
+                                 if record.get('phase') == 'maintenance' and record.get('status') == 'completed'
+                                 and record.get('model_id') in self.models)
+                missing = sorted(self.models - counts.keys())
+                payload.update(status='partial' if missing else 'ok', kind='model_commands',
+                               model_command_counts=dict(counts), models_without_commands=missing,
+                               step_profile_status='not_supported')
             elif self.engine in ('feldera', 'dbspnet'):
                 if self.engine == 'feldera':
                     from services.feldera_client import get_stats

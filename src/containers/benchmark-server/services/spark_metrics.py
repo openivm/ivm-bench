@@ -31,6 +31,7 @@ import re
 import shutil
 import sqlite3
 import zipfile
+from bisect import bisect_right
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sql_catalog import load_sql
@@ -315,17 +316,9 @@ def parse_app_events(files: List[str]) -> Dict[str, Any]:
 # Batch attribution
 # ---------------------------------------------------------------------------
 
-def read_batch_windows(
-    db_path: str, benchmark_id: str, engine: str, *, extended: bool = False
-) -> Dict[int, Tuple[float, float]]:
-    """Read per-batch wall-clock windows from benchmark-server's SQLite.
-
-    The engine runner stamps ``wall_window_{start,end}_ms`` into the
-    ``engine_batches.result_json`` ``extra`` blob (engine_runner.py ~L471).
-    """
-    windows: Dict[int, Tuple[float, float]] = {}
+def _batch_extras(db_path: str, benchmark_id: str, engine: str):
     if not benchmark_id or not os.path.exists(db_path):
-        return windows
+        return
     try:
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
@@ -338,18 +331,40 @@ def read_batch_windows(
         conn.close()
     except sqlite3.Error as e:
         logger.warning("[spark-metrics] batch-window read failed: %s", e)
-        return windows
-    prefix = "profile" if extended else "wall"
+        return
     for r in rows:
         try:
             extra = (json.loads(r["result_json"]) or {}).get("extra", {})
         except (TypeError, json.JSONDecodeError):
             extra = {}
+        yield int(r["batch_num"]), extra
+
+
+def read_batch_windows(
+    db_path: str, benchmark_id: str, engine: str, *, extended: bool = False
+) -> Dict[int, Tuple[float, float]]:
+    """Read the measured or extended wall-clock windows from SQLite."""
+    windows: Dict[int, Tuple[float, float]] = {}
+    prefix = "profile" if extended else "wall"
+    for batch, extra in _batch_extras(db_path, benchmark_id, engine):
         start = extra.get(f"{prefix}_window_start_ms")
         end = extra.get(f"{prefix}_window_end_ms")
         if start is not None and end is not None:
-            windows[int(r["batch_num"])] = (float(start), float(end))
+            windows[batch] = (float(start), float(end))
     return windows
+
+
+def _model_command_windows(db_path: str, benchmark_id: str, engine: str):
+    """Read serial model command spans when the workload records them."""
+    windows = []
+    for _, extra in _batch_extras(db_path, benchmark_id, engine):
+        for record in extra.get("engine_result", {}).get("sql_statements", ()):
+            model = record.get("model_id")
+            start = record.get("started_at_ms")
+            duration = record.get("duration_s")
+            if model and record.get("phase") == "maintenance" and start is not None and duration is not None:
+                windows.append((int(start), start + duration * 1000, model))
+    return sorted(windows)
 
 
 def _batch_for_ts(ts_ms: float, windows: Dict[int, Tuple[float, float]]) -> Optional[int]:
@@ -369,6 +384,7 @@ def build_engine_rows(
     run_id: str,
     events_root: str,
     windows: Dict[int, Tuple[float, float]],
+    model_windows: Optional[List[Tuple[int, float, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], int, int]:
     """Return (long_rows, ts_rows, exec_rows, n_apps, n_execs) for one engine.
 
@@ -380,6 +396,7 @@ def build_engine_rows(
     exec_rows: List[Dict[str, Any]] = []
     n_apps = 0
     n_execs = 0
+    model_starts = [start for start, _, _ in (model_windows or ())]
 
     _TS_METRICS = (
         "input_bytes", "shuffle_read_bytes", "shuffle_write_bytes",
@@ -389,6 +406,14 @@ def build_engine_rows(
     for app_id, files in _iter_app_groups(events_root):
         parsed = parse_app_events(files)
         executions = parsed["executions"]
+        if model_windows:
+            # Fabric-DS submits model commands serially. Attribute every SQL
+            # execution in the command, including plans with no write target.
+            for meta in executions.values():
+                ts = meta["start_ms"]
+                index = bisect_right(model_starts, ts) - 1
+                meta["model"] = (model_windows[index][2]
+                                 if index >= 0 and ts < model_windows[index][1] else None)
         stage_to_exec = parsed["stage_to_exec"]
         stage_to_job = parsed["stage_to_job"]
         n_apps += 1
@@ -826,8 +851,9 @@ def process(
             emit(f"[spark-metrics] {engine}: no event-log files under {events_root}")
             continue
         windows = read_batch_windows(db_path, benchmark_id, engine)
+        model_windows = _model_command_windows(db_path, benchmark_id, engine)
         long_rows, ts_rows, exec_rows, n_apps, n_execs = build_engine_rows(
-            engine, str(sf), run_id, events_root, windows
+            engine, str(sf), run_id, events_root, windows, model_windows
         )
         all_long.extend(long_rows)
         all_ts.extend(ts_rows)
