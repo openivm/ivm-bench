@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 HEALTH_TIMEOUT = 300
 HEALTH_INTERVAL = 5
 
+class EngineExecutionError(RuntimeError):
+    """A failed engine operation or container exit observed at its source."""
+
 _RETRY_DELAYS = [30, 60, 120]
 _COMPILER_BENCH_SUMMARY_LOCK = Lock()
 _FABRIC_CACHE_LOCK = Lock()
@@ -346,6 +349,7 @@ class EngineRunner:
         """Execute the full 3-batch benchmark."""
         name = self._engine.name
         self._result.status = "running"
+        self._stage = "prepare"
         try:
             self._emit(f"[{name}] Starting benchmark")
 
@@ -374,15 +378,19 @@ class EngineRunner:
 
             # Start engine stack
             self._emit(f"[{name}] Building and starting compose stack")
+            self._stage = "build"
             self._engine_mgr.build()
+            self._stage = "startup"
             self._up_with_retry()
             self._resolve_dbt_server_port()
 
             # Wait for dbt-server health
             self._emit(f"[{name}] Waiting for dbt-server health")
+            self._stage = "health"
             self._wait_for_dbt_health()
 
             if name == "materialize-emulator":
+                self._stage = "configuration"
                 response = requests.post(f"{self._dbt_url}/status/{name}", timeout=30)
                 response.raise_for_status()
                 replica = response.json()
@@ -395,6 +403,7 @@ class EngineRunner:
                 self._result.extra["materialize_emulator"]["actual_replica"] = replica
 
             # Start container stats
+            self._stage = "telemetry"
             self._start_stats()
             if not compiler_bench:
                 # Also TPC-DI-only: nothing to measure when those tables are
@@ -412,15 +421,17 @@ class EngineRunner:
 
             # Initialize in batch 1, then refresh the same engine state.
             for batch_num in range(1, self._config.batch_count + 1):
+                self._stage = "batch"
                 self._run_batch(batch_num)
                 if self._result.batches[batch_num - 1].status == "failed":
-                    raise RuntimeError(
+                    raise EngineExecutionError(
                         f"{name} batch {batch_num} failed: "
                         f"{self._result.batches[batch_num - 1].error}"
                     )
 
             # Post-run: lineage and sql analysis. Stats are stopped in finally
             # so completed batch telemetry survives later failures.
+            self._stage = "diagnostics"
             self._fetch_sql_analysis()
             self._fetch_lineage()
 
@@ -441,7 +452,22 @@ class EngineRunner:
             raise
         except Exception as e:
             self._result.status = "failed"
-            self._result.error = str(e)
+            self._result.error = f"{self._stage}: {e}"
+            # Only execution failures can be tolerated. Bad configuration, builds,
+            # artifact I/O, validation and telemetry remain run failures.
+            execution_error = isinstance(e, EngineExecutionError)
+            self._result.extra["failure_kind"] = "engine" if execution_error else "infrastructure"
+            self._result.extra["failure_stage"] = self._stage
+            affected = next((b for b in self._result.batches if b.status != "completed"), None)
+            if affected is not None:
+                affected.status = "failed"
+                affected.error = f"{self._stage}: {affected.error or str(e)}"
+                affected.duration_s = 0.0
+                for batch in self._result.batches:
+                    if batch.status == "pending":
+                        batch.status = "not_run"
+            for batch in self._result.batches:
+                self._persist_batch_result(batch.batch_num, batch)
             self._emit(f"[{name}] FAILED: {e}")
             logger.exception("Engine %s failed", name)
             if self._storage_barrier is not None:
@@ -869,6 +895,12 @@ class EngineRunner:
                     "failed to start" in msg or "is unhealthy" in msg
                 )
                 if not transient or attempt == max_attempts:
+                    for service in ENGINE_COMPUTE_SERVICES.get(name, []):
+                        code = self._engine_mgr.get_exit_code(service)
+                        if isinstance(code, str) and code.isdigit() and int(code) != 0:
+                            raise EngineExecutionError(
+                                f"{service} exited with code {code}: {msg}"
+                            ) from exc
                     raise
                 last_exc = exc
                 self._emit(
@@ -903,6 +935,7 @@ class EngineRunner:
             batch.extra["profile_window_start_ms"] = int(time.time() * 1000)
 
         try:
+            self._stage = "prepare"
             # Append data for batches 2/3. DuckDB and DuckDB-OpenIVM manage
             # DuckLake source appends inside their measured batch path; Feldera
             # batches 2/3 append while the pipeline is paused inside _run_feldera_wait.
@@ -928,6 +961,7 @@ class EngineRunner:
             # None means fall back to wall-clock below.
             self._measured_duration_s = None
             run_id = None
+            self._stage = "batch"
             if name == "feldera":
                 if batch_num == 1:
                     self._run_feldera_batch1()
@@ -972,6 +1006,7 @@ class EngineRunner:
             batch.extra["duration_s_wallclock"] = wall_s
             batch.extra["wall_window_start_ms"] = t0_ms
             batch.extra["wall_window_end_ms"] = t1_ms
+            self._stage = "telemetry"
             if not is_cloud_engine(name) and name not in ("feldera", "dbspnet"):
                 self._finish_cpu_measurement(batch_num)
 
@@ -983,6 +1018,7 @@ class EngineRunner:
                 batch.extra["correctness_validation"] = response.json()
 
             if run_id and batch.status != "failed":
+                self._stage = "validation"
                 # Fabric's retained Spark history rolls forward. Validation adds
                 # enough SQL and stages to displace the timed refreshes.
                 self._export_fabric_spark_history(batch_num)
@@ -1022,6 +1058,7 @@ class EngineRunner:
 
             if name == "databricks-enzyme":
                 if batch.status != "failed":
+                    self._stage = "telemetry"
                     if batch_num == 1:
                         observer_started = time.monotonic()
                         self._export_databricks_enzyme_explain(self._config.scale_factor)
@@ -1040,6 +1077,8 @@ class EngineRunner:
                 self._emit(
                     f"[{name}] Batch {batch_num} completed in {batch.duration_s:.1f}s"
                 )
+            else:
+                self._stage = "batch"
         except Exception as e:
             batch.status = "failed"
             batch.error = str(e)
@@ -1171,7 +1210,7 @@ class EngineRunner:
             self._check_run_result(run_id, batch_num)
             batch = self._result.batches[batch_num - 1]
             if batch.status == "failed":
-                raise RuntimeError(batch.error or "Materialize Emulator dbt build failed")
+                raise EngineExecutionError(batch.error or "Materialize Emulator dbt build failed")
         response = requests.post(f"{self._dbt_url}/sources/{name}/fence", timeout=7260)
         response.raise_for_status()
         self._result.batches[batch_num - 1].extra["completion_fence"] = response.json()
@@ -1231,7 +1270,7 @@ class EngineRunner:
         self._finish_cpu_measurement(1)
 
         if wait_resp.status_code != 200:
-            raise RuntimeError(f"Feldera batch 1 wait failed: {wait_data.get('error', 'unknown')}")
+            raise EngineExecutionError(f"Feldera batch 1 wait failed: {wait_data.get('error', 'unknown')}")
 
         duration = wait_data.get("duration_s", "?")
         if isinstance(duration, (int, float)):
@@ -1289,7 +1328,7 @@ class EngineRunner:
         wait_data = wait_resp.json()
         self._finish_cpu_measurement(1)
         if wait_resp.status_code != 200:
-            raise RuntimeError(f"DbspNet batch 1 wait failed: {wait_data.get('error', 'unknown')}")
+            raise EngineExecutionError(f"DbspNet batch 1 wait failed: {wait_data.get('error', 'unknown')}")
 
         self._record_dbspnet_duration(wait_data)
         self._emit(f"[dbspnet] Batch 1 processing time: {wait_data.get('duration_s', '?')}s")
@@ -1320,7 +1359,7 @@ class EngineRunner:
         wait_data = wait_resp.json()
         self._finish_cpu_measurement(batch_num)
         if wait_resp.status_code != 200:
-            raise RuntimeError(f"DbspNet batch {batch_num} wait failed: {wait_data.get('error', 'unknown')}")
+            raise EngineExecutionError(f"DbspNet batch {batch_num} wait failed: {wait_data.get('error', 'unknown')}")
 
         self._record_dbspnet_duration(wait_data)
         self._emit(f"[dbspnet] Batch {batch_num} processing time: {wait_data.get('duration_s', '?')}s")
@@ -1426,7 +1465,7 @@ class EngineRunner:
                 if status == "completed":
                     return
                 if status == "failed":
-                    raise RuntimeError("Feldera dbt run failed during compilation")
+                    raise EngineExecutionError("Feldera dbt run failed during compilation")
                 if stale_s > max_stale_s:
                     raise TimeoutError(
                         f"Feldera compilation stalled for {stale_s:.0f}s"
@@ -2857,12 +2896,14 @@ class EngineRunner:
         pause_resp.raise_for_status()
 
         # Append data while pipeline is paused
+        self._stage = "prepare"
         self._batch_loader_append(batch_num)
         self._capture_delta_stats(batch_num)
 
         # Resume pipeline — this is the start of measurement
         self._emit(f"[feldera] Resuming pipeline for batch {batch_num}")
         self._start_cpu_measurement(batch_num)
+        self._stage = "batch"
         resume_resp = requests.post(f"{self._dbt_url}/resume/feldera", timeout=60)
         resume_resp.raise_for_status()
         start_epoch = resume_resp.json().get("resumed_at_epoch_s", time.time())
@@ -2881,7 +2922,7 @@ class EngineRunner:
         self._finish_cpu_measurement(batch_num)
 
         if wait_resp.status_code != 200:
-            raise RuntimeError(
+            raise EngineExecutionError(
                 f"Feldera batch {batch_num} wait failed: {wait_data.get('error', 'unknown')}"
             )
 
@@ -2936,18 +2977,22 @@ class EngineRunner:
                 if status in ("completed", "failed"):
                     if status == "failed":
                         batch.status = "failed"
-                        batch.error = error or "dbt run failed"
+                        node_errors = [
+                            node.get("message") for node in data.get("nodes", [])
+                            if node.get("status") in ("error", "fail") and node.get("message")
+                        ]
+                        batch.error = error or "; ".join(node_errors) or "dbt run failed"
                     return
 
                 # Still running — wait and poll again
                 time.sleep(5)
-            except Exception as e:
+            except (requests.RequestException, ValueError) as e:
                 logger.warning("Failed to check run result for %s (poll): %s", name, e)
                 time.sleep(5)
 
-        # Exhausted polls — mark as failed
-        batch.status = "failed"
-        batch.error = f"dbt run {run_id} did not reach terminal status after {max_polls * 5}s"
+        raise RuntimeError(
+            f"Could not collect a terminal result for dbt run {run_id} after {max_polls * 5}s"
+        )
 
     # ----- Batch loading -----
 
@@ -3454,7 +3499,7 @@ class EngineRunner:
         try:
             payload: Dict[str, Any] = {
                 "batch_num": batch_num,
-                "duration_s": batch.duration_s,
+                "duration_s": batch.duration_s if batch.status == "completed" else None,
                 "status": batch.status,
                 "error": batch.error,
             }
@@ -3467,7 +3512,7 @@ class EngineRunner:
                     """UPDATE engine_batches
                        SET status=?, duration_s=?, result_json=?, error=?
                        WHERE benchmark_id=? AND engine=? AND batch_num=?""",
-                    (batch.status, batch.duration_s, result_json, batch.error,
+                    (batch.status, payload["duration_s"], result_json, batch.error,
                      self._benchmark_id, self._engine.name, batch_num),
                 )
                 conn.commit()
@@ -3512,6 +3557,6 @@ class EngineRunner:
                 f"({i}/{HEALTH_TIMEOUT // HEALTH_INTERVAL})"
             )
             time.sleep(HEALTH_INTERVAL)
-        raise TimeoutError(
+        raise EngineExecutionError(
             f"dbt-server for {self._engine.name} not healthy within {HEALTH_TIMEOUT}s"
         )

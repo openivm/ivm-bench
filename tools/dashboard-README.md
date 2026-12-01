@@ -4,7 +4,7 @@ The [dashboard](https://openivm.org/benchmark/) is maintained in the openivm-sit
 
 ## Parquet v1
 
-[`dashboard-contract.json`](dashboard-contract.json) defines the producer's column catalog and must remain compatible with the site's reader. A file can contain one published commit or a retained history. Publication is independent of the site: only successful benchmark runs with a passing engine coverage verdict enter the dataset. On pull requests `commit_sha` is the head commit, not the merge commit. Manual GCI runs and pushes to `main` record the executed default-branch commit.
+[`dashboard-contract.json`](dashboard-contract.json) defines the producer's column catalog and must remain compatible with the site's reader. A file can contain one published commit or a retained history. Publication is independent of the site: only structurally complete benchmark runs with a passing engine coverage verdict enter the dataset. On pull requests `commit_sha` is the head commit, not the merge commit. Manual GCI runs and pushes to `main` record the executed branch commit.
 
 - Use Snappy compression and dictionary encoding where it reduces size. Store `ivmbench.schema_version` (`1.0`), `dataset` (`synthetic` or `ci`), `generated_at` (ISO 8601 UTC), `retention_days` (integer), `workload` (stable workload ID), and `section_rows` (JSON map from section to row count) as file key/value metadata.
 - Put exactly one section in each row group. Emit min/max statistics for `section`, `committed_at`, and `commit_sha` (untruncated). Put eager sections first, with newer engine-batch groups first, and cluster detail sections by commit time. The reader skips groups when statistics exclude them, then checks decoded rows. A group can hold multiple commits to limit footer size.
@@ -32,6 +32,47 @@ A remote Parquet source needs `HEAD`, `GET`, byte ranges, and a strong ETag. Cro
 
 ## Publishing
 
-Successful same-repository GCI runs that cover every local engine (full-suite PR runs, pushes to `main`, and default-branch dispatches) with passing coverage invoke `tools/dashboard-ci.sh`. The publisher reads the runner's storage settings from its environment, writes the per-commit snapshot first, and conditionally replaces `_server.parquet` with a 365-day window. An ETag conflict triggers a fresh list and merge, up to four attempts. Old snapshots are deleted after the merged file is published. Unrecorded engine versions and incrementalization measurements remain null; an empty log section means no matching, safe messages were captured.
+Full same-repository GCI runs with passing coverage invoke `tools/dashboard-ci.sh`.
+Ordinary PRs retain affected-engine SF10 selection. Main pushes and default manual
+GCI dispatches run eight engines at SF10 and exactly
+`spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100, independently with the
+existing preset knobs. SF100 skips OpenIVM correctness validation unless a dispatch
+opts in with `-f sf100_openivm_validate=true`; SF10 always validates. The other three engines are excluded from SF100, not
+exported as failures. Recorded crashes in the selected engines are accepted at
+both scales; PRs use the same recorded-failure policy. Missing requested engines,
+setup/build failures, enabled validation failures, missing/invalid output and publication
+errors still fail the run.
+
+SF10 keeps `parquet/_server.parquet` and `parquet/<sha>.parquet`. SF100 uses
+`parquet/sf100/_server.parquet` and `parquet/sf100/<sha>.parquet`. Each prefix has its
+own 365-day history and ETag-guarded publication/retention. Retries replace the same
+SHA snapshot without duplicating history; an older run/attempt cannot overwrite a newer one.
+The publisher never merges or deletes another scale's snapshots.
+
+The optional UTF8 `engine_batch.error_message` contains a bounded (300-character)
+allowlisted cause and execution stage. No raw logs, SQL, URLs or arbitrary error
+payloads enter it. Unrecognized or unsafe diagnostics produce an explicit
+`diagnostic withheld (unclassified cause)` message, preserving healthy-engine data.
+Missing or corrupt diagnostic records remain invalid.
+Legacy v1 files without this column remain readable. Successful batches remain
+`status=succeeded`; a crash is `status=failed`, `duration_s=null`, with its error.
+Completed batches before a crash keep their timings. A startup/health failure marks
+the first batch failed; later unattempted batches are `status=not_run`, null duration
+and null error, not additional failures. Single-repetition runs are required for
+this policy so failed attempts cannot be averaged into fictitious measurements.
+
+Full same-repository PR runs publish SF10 before merge; affected-engine subsets
+do not publish. Manual pre-merge branch dispatches require the explicit trust flag:
+
+```bash
+gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true
+```
+
+Add `-f sf100_only=true` to run and publish only the five SF100 engines without
+rerunning or changing SF10, and `-f sf100_openivm_validate=true` to validate SF100.
+
+The run records the executed checkout SHA, even when the branch later advances.
+Unrecorded engine versions and incrementalization measurements remain null; an
+empty log section means no matching safe messages were captured.
 
 The dashboard producer workflow checks fixtures and tests on pull requests. `tools/dashboard-storage.sh cors` requires Azure CLI, jq, and benchmark storage settings; it adds explicit site and loopback origins without clearing unrelated rules.

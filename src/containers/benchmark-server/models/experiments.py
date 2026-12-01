@@ -46,6 +46,7 @@ from models.refresh import refresh_batch_count, refresh_env, validate_refresh
 
 @dataclass
 class FeatureFlags:
+    allow_engine_failures: bool = False
     openivm_validate: bool = False
     openivm_profile_refresh: bool = True
     openivm_capture_sql: bool = False
@@ -78,6 +79,7 @@ class FeatureFlags:
             return value.strip().lower() in ("1", "true", "yes", "on")
 
         return cls(
+            allow_engine_failures=flag("ALLOW_ENGINE_FAILURES", defaults.allow_engine_failures),
             openivm_validate=flag("OPENIVM_VALIDATE", defaults.openivm_validate),
             openivm_profile_refresh=flag(
                 "OPENIVM_PROFILE_REFRESH", defaults.openivm_profile_refresh
@@ -99,6 +101,7 @@ class FeatureFlags:
 
     def to_compose_env(self) -> Dict[str, str]:
         return {
+            "ALLOW_ENGINE_FAILURES": "1" if self.allow_engine_failures else "0",
             "OPENIVM_VALIDATE": "1" if self.openivm_validate else "0",
             "OPENIVM_PROFILE_REFRESH": "1" if self.openivm_profile_refresh else "0",
             "OPENIVM_CAPTURE_SQL": "1" if self.openivm_capture_sql else "0",
@@ -466,6 +469,7 @@ class ExperimentInputs:
 
         ff_d = d.get("feature_flags") or {}
         ff = FeatureFlags(
+            allow_engine_failures=_flag(ff_d.get("allow_engine_failures"), base.feature_flags.allow_engine_failures),
             openivm_validate=_flag(ff_d.get("openivm_validate"), base.feature_flags.openivm_validate),
             openivm_profile_refresh=_flag(ff_d.get("openivm_profile_refresh"), base.feature_flags.openivm_profile_refresh),
             openivm_capture_sql=_flag(ff_d.get("openivm_capture_sql"), base.feature_flags.openivm_capture_sql),

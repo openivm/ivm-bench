@@ -5,7 +5,8 @@
     "engine": "STRING", "batch": "INT32"
   },
   "optional": {
-    "run": { "batch_insert_pct_json": "STRING" }
+    "run": { "batch_insert_pct_json": "STRING" },
+    "engine_batch": { "error_message": "STRING" }
   },
   "sections": {
     "run": {

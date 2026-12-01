@@ -9,6 +9,7 @@
     "schedule": "serial",
     "spark_tunables": {"dbt_threads": 4},
     "feature_flags": {
+      "allow_engine_failures": false,
       "compiler_bench": false,
       "cost_model_bench": false,
       "openivm_validate": true,

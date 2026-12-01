@@ -69,11 +69,73 @@ class EngineCoverageTest(unittest.TestCase):
         self.assertTrue(verdict["passed"], verdict["problems"])
         self.assertEqual(verdict["engine_summary"], {"spark": True, "duckdb": True})
 
+    def test_recorded_failure_policy_requires_every_requested_outcome_at_both_scales(self):
+        from copy import deepcopy
+
+        for scale in (10, 100):
+            text = experiments_text(scale_factor=scale, feature_flags={"allow_engine_failures": True})
+            duckdb = engine_result(status="failed", failed_batch=2)
+            duckdb["extra"] = {"failure_kind": "engine", "failure_stage": "batch"}
+            duckdb["batches"][1]["duration_s"] = None
+            duckdb["batches"][2].update(status="not_run", duration_s=None, error=None)
+            state = run_state({"spark": engine_result(), "duckdb": duckdb})
+            verdict = self.verdict(state, text)
+            self.assertTrue(verdict["passed"], verdict["problems"])
+            self.assertFalse(verdict["engine_summary"]["duckdb"])
+            self.assertEqual(verdict["experiments"][0]["engines"]["duckdb"]["durations_s"], [61, None, None])
+            for mutation in ("missing", "timing", "error", "setup", "unfinished", "extra",
+                             "stage", "failed_duration_key", "unattempted_duration_key"):
+                invalid = deepcopy(state)
+                failed = invalid["experiments"][0]["engines"]["duckdb"]
+                if mutation == "missing":
+                    del invalid["experiments"][0]["engines"]["spark"]
+                elif mutation == "timing":
+                    failed["batches"][1]["duration_s"] = 12
+                elif mutation == "error":
+                    failed["batches"][1]["error"] = ""
+                elif mutation == "setup":
+                    failed["extra"]["failure_kind"] = "infrastructure"
+                elif mutation == "unfinished":
+                    invalid["status"] = "failed"
+                elif mutation == "stage":
+                    del failed["extra"]["failure_stage"]
+                elif mutation == "failed_duration_key":
+                    del failed["batches"][1]["duration_s"]
+                elif mutation == "unattempted_duration_key":
+                    del failed["batches"][2]["duration_s"]
+                else:
+                    invalid["experiments"][0]["engines"]["unexpected"] = engine_result()
+                with self.subTest(scale=scale, mutation=mutation):
+                    self.assertFalse(self.verdict(invalid, text)["passed"])
+            self.assertFalse(self.verdict(state)["passed"])
+
     def test_engine_without_a_result_fails(self):
         verdict = self.verdict(run_state({"spark": engine_result()}))
         self.assertFalse(verdict["passed"])
         self.assertEqual(verdict["engine_summary"], {"spark": True, "duckdb": False})
         self.assertIn("sf10: duckdb: no result reported", verdict["problems"])
+
+    def test_sf100_requires_exactly_its_five_selected_engine_outcomes(self):
+        selected = ["spark", "spark-openivm", "duckdb", "duckdb-openivm", "feldera"]
+        text = experiments_text(engines=selected, scale_factor=100,
+                                feature_flags={"allow_engine_failures": True})
+        results = {name: engine_result() for name in selected}
+        self.assertTrue(self.verdict(run_state(results), text)["passed"])
+        results["feldera"].update(status="failed", extra={"failure_kind": "engine", "failure_stage": "batch"})
+        results["feldera"]["batches"][1].update(status="failed", duration_s=None, error="engine stopped")
+        results["feldera"]["batches"][2].update(status="not_run", duration_s=None, error=None)
+        verdict = self.verdict(run_state(results), text)
+        self.assertTrue(verdict["passed"], verdict["problems"])
+        self.assertEqual(set(verdict["engine_summary"]), set(selected))
+        self.assertFalse(verdict["engine_summary"]["feldera"])
+        for missing in selected:
+            with self.subTest(missing=missing):
+                incomplete = {name: result for name, result in results.items() if name != missing}
+                self.assertFalse(self.verdict(run_state(incomplete), text)["passed"])
+        for excluded in ("dbspnet", "risingwave", "materialize-emulator"):
+            with self.subTest(excluded=excluded):
+                unexpected = {**results, excluded: engine_result(status="failed")}
+                self.assertFalse(self.verdict(run_state(unexpected), text)["passed"])
 
     def test_failed_missing_or_unfinished_batch_fails(self):
         cases = {
@@ -164,12 +226,14 @@ class EngineCoverageTest(unittest.TestCase):
         self.assertFalse(self.verdict(run_state({}, experiment_status="failed"), text)["passed"])
 
     def test_markdown_shows_each_engine_and_escapes_errors(self):
-        duckdb = engine_result(failed_batch=3, error="a | b\nc")
+        duckdb = engine_result(failed_batch=3, error="SELECT SECRET; https://private/?sig=SECRET password=SECRET")
         verdict = self.verdict(run_state({"spark": engine_result(), "duckdb": duckdb}))
         markdown = coverage.render_markdown(verdict)
         self.assertIn("✅ `spark`, ❌ `duckdb`", markdown)
         self.assertIn("| `spark` | ✅ | 00:01:01 → 00:02:02 → 00:03:03 |", markdown)
-        self.assertIn("batch 3 failed (a \\| b c)", markdown)
+        self.assertIn("batch 3 failed (diagnostic withheld; see run artifacts)", markdown)
+        self.assertNotIn("SECRET", markdown)
+        self.assertNotIn("https://private", markdown)
 
 
 class EngineChartTest(unittest.TestCase):

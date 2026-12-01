@@ -16,7 +16,7 @@ export function writeDashboard(filename, snapshots, { dataset, generatedAt, work
   });
   const rows = groups.flat();
   const counts = Object.fromEntries(sections.map(section => [section, sorted.reduce((n, snapshot) => n + snapshot[section].length, 0)]));
-  const fields = legacy ? requiredFields : { ...requiredFields, ...contract.optional.run };
+  const fields = legacy ? requiredFields : Object.assign({}, requiredFields, ...Object.values(contract.optional));
   parquetWriteFile({
     filename, codec: 'SNAPPY', rowGroupSize: groups.map(group => group.length), statisticsTruncateLength: 64,
     kvMetadata: Object.entries({
