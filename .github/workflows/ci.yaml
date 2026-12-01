@@ -225,7 +225,7 @@ jobs:
               exit 1
             fi
             echo "Using pre-built experiments file: $EXP_FILE"
-            if [[ -n "${INPUT_EXPERIMENTS_LABEL_PREFIX}" ]]; then
+            if [[ -n "${INPUT_EXPERIMENTS_LABEL_PREFIX:-}" ]]; then
               jq -e --arg prefix "$INPUT_EXPERIMENTS_LABEL_PREFIX" '
                 .experiments |= map(select(.label | startswith($prefix))) |
                 if (.experiments | length) == 0 then error("no matching experiment labels") else . end' \
