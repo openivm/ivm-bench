@@ -89,7 +89,11 @@ class QueryResult:
     submitted_sql_sha256: str = ""
     planner_classification: str = CLASSIFICATION_UNKNOWN
     observed_refresh: str = CLASSIFICATION_UNKNOWN
-    maintenance_sql: str = ""
+    maintenance_plan: str = ""
+    planner_output: str = ""
+    view_name: str = ""
+    refresh_started_ms: Optional[int] = None
+    refresh_finished_ms: Optional[int] = None
     is_likely_nondeterministic: Optional[bool] = None
     nondeterminism_reason: str = ""
     # Recorded when the phase actually succeeded, not inferred from
@@ -108,7 +112,8 @@ class QueryResult:
 CSV_COLUMNS = [
     "query_name", "engine", "dialect", "phase_reached", "phase_name",
     "classification", "meta_is_incremental", "actual_is_incremental",
-    "planner_classification", "observed_refresh", "maintenance_sql",
+    "planner_classification", "observed_refresh", "planner_output", "maintenance_plan",
+    "view_name", "refresh_started_ms", "refresh_finished_ms",
     "pair_id", "pair_variant", "query_family", "submitted_sql_sha256",
     "is_correct", "is_likely_nondeterministic", "nondeterminism_reason",
     "in_common",
@@ -154,7 +159,11 @@ def result_to_row(result: QueryResult) -> Dict[str, object]:
         "classification": result.classification,
         "planner_classification": result.planner_classification,
         "observed_refresh": result.observed_refresh,
-        "maintenance_sql": result.maintenance_sql,
+        "maintenance_plan": result.maintenance_plan,
+        "planner_output": result.planner_output,
+        "view_name": result.view_name,
+        "refresh_started_ms": result.refresh_started_ms,
+        "refresh_finished_ms": result.refresh_finished_ms,
         "pair_id": result.pair_id,
         "pair_variant": result.pair_variant,
         "query_family": result.query_family,
@@ -246,6 +255,7 @@ class CompilerBenchRunner:
         self._progress = progress
         self._delta_idx = 0
         self.results: List[QueryResult] = []
+        self.plan_artifacts: dict = {}
 
     # ----- delta pool ------------------------------------------------------
 
@@ -285,8 +295,12 @@ class CompilerBenchRunner:
             self._adapter.apply_deltas(self._next_delta_batch(), timeout_s=self._timeout_s)
         except Exception as exc:
             error = exc
-        return [self._advance(stage, error)[0] if ready else result
-                for stage, (result, ready) in zip(stages, prepared)]
+        order = (0, 1) if pair[0][0] % 4 == 1 else (1, 0)
+        results = [result for result, _ in prepared]
+        for offset in order:
+            if prepared[offset][1]:
+                results[offset] = self._advance(stages[offset], error)[0]
+        return results
 
     def _query_stages(self, query: Query, mv_name: str, *, shared_delta: bool = False):
         result = QueryResult(
@@ -299,6 +313,7 @@ class CompilerBenchRunner:
             meta_is_incremental=query.meta_is_incremental,
             is_correct=None,
             in_common=query.in_common,
+            view_name=mv_name,
             pair_id=query.pair_id,
             pair_variant=query.pair_variant,
             query_family=query.query_family,
@@ -358,6 +373,8 @@ class CompilerBenchRunner:
                 )
 
             result.planner_classification = result.classification
+            if shared_delta:
+                result.planner_output = self._adapter.planner_output()
             result.phase_reached = PHASE_DELTA_FAILED
             if shared_delta:
                 paused_at = time.monotonic()
@@ -369,7 +386,9 @@ class CompilerBenchRunner:
             # Phase 4 — refresh.
             result.phase_reached = PHASE_REFRESH_FAILED
             start = time.monotonic()
+            result.refresh_started_ms = time.time_ns() // 1_000_000
             self._adapter.refresh(mv_name, query.sql, timeout_s=remaining())
+            result.refresh_finished_ms = time.time_ns() // 1_000_000
             result.time_refresh_ms = (time.monotonic() - start) * 1000.0
             result.refresh_ok = True
 
@@ -388,7 +407,7 @@ class CompilerBenchRunner:
             if shared_delta:
                 statements = self._adapter.maintenance_statements()
                 if statements:
-                    result.maintenance_sql = json.dumps(statements, separators=(",", ":"), default=str)
+                    result.maintenance_plan = json.dumps(statements, separators=(",", ":"), default=str)
 
             # Phase 5 — verification. Only claim correctness when it really ran.
             if self._verify and self._adapter.supports_verify:
@@ -451,6 +470,8 @@ class CompilerBenchRunner:
             )
             result.time_classify_ms = (time.monotonic() - start) * 1000.0
             result.planner_classification = result.classification
+            if query.pair_id:
+                result.planner_output = self._adapter.planner_output()
             if result.classification == CLASSIFICATION_UNKNOWN:
                 raise QueryFailed("engine returned no classification verdict")
             result.phase_reached = PHASE_OK
@@ -536,6 +557,12 @@ class CompilerBenchRunner:
                         "[compiler-bench] %s: %d/%d queries", self._corpus.engine, index, total
                     )
 
+        if paired:
+            try:
+                self.plan_artifacts = adapter.plan_artifacts()
+            except Exception as exc:
+                logger.warning("[compiler-bench] %s: plan export failed: %s", adapter.name, exc)
+                self.plan_artifacts = {"error": str(exc)}
         try:
             adapter.teardown()
         except Exception:

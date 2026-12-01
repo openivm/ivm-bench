@@ -523,7 +523,8 @@ class EngineRunner:
 
         name = self._engine.name
         options = CompilerBenchOptions.from_env()
-        run_timeout_s = float(os.environ.get("COMPILER_BENCH_RUN_TIMEOUT_S", "86400"))
+        default_timeout = "172800" if name == "databricks-enzyme" and options.query_suite == "pairs" else "86400"
+        run_timeout_s = float(os.environ.get("COMPILER_BENCH_RUN_TIMEOUT_S", default_timeout))
 
         self._emit(
             f"[{name}] compiler-bench: sf={options.scale_factor} "
@@ -621,6 +622,18 @@ class EngineRunner:
                 writer = csv.DictWriter(fh, fieldnames=columns)
                 writer.writeheader()
                 writer.writerows(rows)
+        if plans := final.get("plan_artifacts"):
+            with open(os.path.join(out_dir, "plans.json"), "w", encoding="utf-8") as fh:
+                json.dump(plans, fh)
+        if options.query_suite == "pairs" and self._engine.name == "spark-openivm":
+            from services.spark_metrics import write_plan_events
+
+            events_root = os.path.join(
+                self._config.repo_dir, "mount", "metrics", str(self._config.scale_factor),
+                self._engine.name, "spark-events",
+            )
+            write_plan_events(os.path.join(out_dir, "spark-plan-events.jsonl.gz"),
+                              events_root, sql_only=True)
         with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as fh:
             json.dump(final.get("summary") or {}, fh, indent=2)
         summary_columns = final.get("summary_columns") or []

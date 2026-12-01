@@ -100,6 +100,12 @@ class EngineAdapter:
     def maintenance_statements(self) -> Sequence[dict]:
         return ()
 
+    def planner_output(self) -> str:
+        return ""
+
+    def plan_artifacts(self) -> dict:
+        return {}
+
     def apply_deltas(self, statements: Sequence[str], *, timeout_s: float) -> None:
         raise NotImplementedError
 
@@ -538,6 +544,26 @@ def _tpcc_data_dir(corpus: Corpus) -> str:
 
 class DuckDBOpenIVMAdapter(_DuckDBCliAdapter):
     name = "duckdb-openivm"
+
+    def _preamble(self) -> List[str]:
+        statements = super()._preamble()
+        if self._corpus and self._corpus.meta.get("query_suite") == "pairs":
+            statements.append(_sql(self.name, "duckdb_openivm_archive_plans"))
+        return statements
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        self._maintenance_statements = []
+        if not self._corpus or self._corpus.meta.get("query_suite") != "pairs":
+            return UNKNOWN
+        out = self._run(
+            [_sql(self.name, "duckdb_openivm_read_plan", mv_name=mv_name)],
+            timeout_s=timeout_s, json_out=True,
+        )
+        self._maintenance_statements = json.loads(out) if out.strip() else []
+        return UNKNOWN
+
+    def maintenance_statements(self) -> Sequence[dict]:
+        return getattr(self, "_maintenance_statements", ())
 
     def create_mv(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
         try:

@@ -46,17 +46,7 @@ _NOT_INCREMENTALIZABLE = "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
 
 
 class DatabricksEnzymeAdapter(EngineAdapter):
-    """Databricks SQL materialized views with REFRESH POLICY INCREMENTAL STRICT.
-
-    Every MV here is backed by its own Lakeflow pipeline, so a full corpus run
-    creates one pipeline per query. That is the dominant cost and the reason
-    `drop_mv` is not best-effort optional — the runner drops after each query.
-
-    The up-front verdict comes from EXPLAIN against a throwaway name, which is
-    planner-only and creates nothing; the observed verdict would require reading
-    pipeline events per update, which costs an API round trip per query, so it is
-    only consulted when EXPLAIN was inconclusive.
-    """
+    """Run strict eligibility probes and collect observed AUTO refresh outcomes."""
 
     name = "databricks-enzyme"
 
@@ -187,6 +177,7 @@ _sql(self.name, "databricks_drop_schema", catalog=self._src.CATALOG, schema=self
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
         from services.databricks_enzyme_plan import classify_incrementalization_plan
 
+        self._planner_output = ""
         probe = self._fq(f"{mv_name}_explain")
         try:
             frame = self._execute(
@@ -194,16 +185,21 @@ _sql(self.name, "databricks_explain_mv", probe=probe, sql=sql),
                 timeout_s=timeout_s,
             )
         except QueryFailed as exc:
+            self._planner_output = str(exc)
             if _NOT_INCREMENTALIZABLE in str(exc):
                 return FULL
             raise
         plan = "" if frame is None or frame.empty else "\n".join(
             str(value) for value in frame.iloc[:, 0].tolist()
         ).rstrip()
+        self._planner_output = plan
         classification, error = classify_incrementalization_plan(plan)
         if classification == UNKNOWN:
             raise QueryFailed(f"{self.name}: {error}")
         return classification
+
+    def planner_output(self) -> str:
+        return getattr(self, "_planner_output", "")
 
     def create_mv(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
         self._execute(
@@ -218,9 +214,38 @@ _sql(self.name, "databricks_explain_mv", probe=probe, sql=sql),
                 continue
 
     def refresh(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
+        self._refresh_started_ms = time.time_ns() // 1_000_000
         self._execute(
             _sql(self.name, "databricks_refresh_mv", mv_name=self._fq(mv_name)), timeout_s=timeout_s
         )
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        self._refresh_plan = []
+        if not self._corpus or self._corpus.meta.get("query_suite") != "pairs":
+            return UNKNOWN
+        frame = self._execute(
+            _sql(self.name, "databricks_refresh_plan", mv_name=self._fq(mv_name),
+                 started_ms=self._refresh_started_ms), timeout_s=timeout_s,
+        )
+        if frame is None or frame.empty:
+            return UNKNOWN
+        message, details = frame.iloc[0, :2]
+        self._refresh_plan = [{"message": message, "details": details}]
+        chosen = re.search(r"executed as ([A-Z_]+)", str(message))
+        if not chosen:
+            return UNKNOWN
+        technique = chosen[1]
+        if technique in ("FULL_RECOMPUTE", "COMPLETE_RECOMPUTE"):
+            return FULL
+        if technique in (
+            "ROW_BASED", "PARTITION_OVERWRITE", "WINDOW_FUNCTION",
+            "APPEND_ONLY", "GROUP_AGGREGATE", "GENERIC_AGGREGATE",
+        ):
+            return INCREMENTAL
+        return UNKNOWN
+
+    def maintenance_statements(self) -> Sequence[dict]:
+        return getattr(self, "_refresh_plan", ())
 
     def verify(self, mv_name: str, sql: str, *, timeout_s: float) -> bool:
         frame = self._execute(
@@ -1072,6 +1097,14 @@ class FelderaAdapter(EngineAdapter):
     def drop_mv(self, mv_name: str) -> None:
         # Views live in the batch program; dropping one would mean recompiling.
         return None
+
+    def plan_artifacts(self) -> dict:
+        if not self._deployed:
+            return {}
+        response = self._request("GET", f"/v0/pipelines/{self._pipeline}/dataflow_graph", timeout_s=120)
+        if response.status_code != 200:
+            raise QueryFailed(f"{self.name}: dataflow graph unavailable: {response.text[:400]}")
+        return {"dataflow_graph": response.json()}
 
     def teardown(self) -> None:
         try:
