@@ -1,0 +1,44 @@
+{
+  "_comment": [
+    "Paper SQL coverage at TPC-C SF1, in one CI job. Experiments and engines run serially.",
+    "Use the existing local execution adapters and Enzyme's planner-only probe.",
+    "The paired corpus is imported independently of the OpenIVM execution pin."
+  ],
+  "baseline": {
+    "scale_factor": 1,
+    "engines": ["duckdb-openivm", "spark-openivm", "feldera"],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 1,
+      "timeout_s": 90,
+      "verify": true,
+      "delta_batch_size": 10
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf1-pairs",
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {"label": "compiler-sf1-coverage"},
+    {
+      "label": "compiler-sf1-enzyme-pairs",
+      "engines": ["databricks-enzyme"],
+      "compiler_bench": {"query_suite": "pairs", "classify_only": true, "verify": false}
+    },
+    {
+      "label": "compiler-sf1-enzyme-coverage",
+      "engines": ["databricks-enzyme"],
+      "compiler_bench": {"classify_only": true, "verify": false}
+    }
+  ]
+}

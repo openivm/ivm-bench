@@ -12,6 +12,8 @@ from services.compiler_bench_corpus import (  # noqa: E402
     CorpusQuery,
     Translator,
     _render_type,
+    _cache_key,
+    _read_pairs,
     prepare,
     read_corpus,
 )
@@ -38,6 +40,28 @@ class ReadCorpusTest(unittest.TestCase):
         self.assertEqual(
             queries[0].sql,
             "SELECT * FROM WAREHOUSE JOIN DISTRICT USING (W_ID)",
+        )
+
+
+    def test_paired_corpus_keeps_both_formulations_in_pair_order(self):
+        queries = [
+            CorpusQuery(
+                name=f"stress_{index:03d}_{variant}", sql="SELECT 1",
+                meta={"suite": "stress", "pair": f"stress_{index:03d}",
+                      "family": "aggregate", "variant": variant},
+            )
+            for index in range(250, 0, -1) for variant in ("control", "challenge")
+        ]
+        ordered = _read_pairs(queries)
+        self.assertEqual([q.name for q in ordered[:2]], ["stress_001_challenge", "stress_001_control"])
+        with self.assertRaisesRegex(ValueError, "250 complete pairs"):
+            _read_pairs(queries[:-1])
+
+    def test_delta_pool_cache_key_changes_with_scale(self):
+        query = [CorpusQuery("q", "SELECT 1", {})]
+        self.assertNotEqual(
+            _cache_key(["duckdb"], query, "native", 1),
+            _cache_key(["duckdb"], query, "native", 3),
         )
 
 

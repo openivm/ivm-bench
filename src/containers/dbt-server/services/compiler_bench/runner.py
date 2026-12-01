@@ -17,8 +17,10 @@ when verification actually ran.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from itertools import groupby
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
@@ -81,6 +83,13 @@ class QueryResult:
     meta_is_incremental: Optional[bool]
     is_correct: Optional[bool]
     in_common: bool
+    pair_id: str = ""
+    pair_variant: str = ""
+    query_family: str = ""
+    submitted_sql_sha256: str = ""
+    planner_classification: str = CLASSIFICATION_UNKNOWN
+    observed_refresh: str = CLASSIFICATION_UNKNOWN
+    maintenance_sql: str = ""
     is_likely_nondeterministic: Optional[bool] = None
     nondeterminism_reason: str = ""
     # Recorded when the phase actually succeeded, not inferred from
@@ -99,6 +108,8 @@ class QueryResult:
 CSV_COLUMNS = [
     "query_name", "engine", "dialect", "phase_reached", "phase_name",
     "classification", "meta_is_incremental", "actual_is_incremental",
+    "planner_classification", "observed_refresh", "maintenance_sql",
+    "pair_id", "pair_variant", "query_family", "submitted_sql_sha256",
     "is_correct", "is_likely_nondeterministic", "nondeterminism_reason",
     "in_common",
     "mv_created", "refresh_ok",
@@ -141,6 +152,13 @@ def result_to_row(result: QueryResult) -> Dict[str, object]:
         "phase_reached": result.phase_reached,
         "phase_name": result.phase_name,
         "classification": result.classification,
+        "planner_classification": result.planner_classification,
+        "observed_refresh": result.observed_refresh,
+        "maintenance_sql": result.maintenance_sql,
+        "pair_id": result.pair_id,
+        "pair_variant": result.pair_variant,
+        "query_family": result.query_family,
+        "submitted_sql_sha256": result.submitted_sql_sha256,
         "meta_is_incremental": _csv_bool(result.meta_is_incremental),
         "actual_is_incremental": _csv_bool(actual),
         "is_correct": _csv_bool(result.is_correct),
@@ -245,6 +263,32 @@ class CompilerBenchRunner:
     # ----- per-query -------------------------------------------------------
 
     def _run_query(self, query: Query, mv_name: str) -> QueryResult:
+        stage = self._query_stages(query, mv_name)
+        result, _ = self._advance(stage)
+        return result
+
+    @staticmethod
+    def _advance(stage, error: Optional[Exception] = None) -> tuple[QueryResult, bool]:
+        try:
+            return (next(stage) if error is None else stage.throw(error)), True
+        except StopIteration as finished:
+            return finished.value, False
+
+    def _run_pair(self, pair: list[tuple[int, Query]]) -> list[QueryResult]:
+        stages = [self._query_stages(query, f"cb_mv_{index}", shared_delta=True)
+                  for index, query in pair]
+        prepared = [self._advance(stage) for stage in stages]
+        # Advance the source once per pair even when one or both definitions
+        # fail. Translation/creation outcomes must not shift later batches.
+        error = None
+        try:
+            self._adapter.apply_deltas(self._next_delta_batch(), timeout_s=self._timeout_s)
+        except Exception as exc:
+            error = exc
+        return [self._advance(stage, error)[0] if ready else result
+                for stage, (result, ready) in zip(stages, prepared)]
+
+    def _query_stages(self, query: Query, mv_name: str, *, shared_delta: bool = False):
         result = QueryResult(
             query_name=query.name,
             engine=self._corpus.engine,
@@ -255,6 +299,10 @@ class CompilerBenchRunner:
             meta_is_incremental=query.meta_is_incremental,
             is_correct=None,
             in_common=query.in_common,
+            pair_id=query.pair_id,
+            pair_variant=query.pair_variant,
+            query_family=query.query_family,
+            submitted_sql_sha256=query.submitted_sql_sha256,
         )
 
         if not query.translated:
@@ -309,9 +357,14 @@ class CompilerBenchRunner:
                     self._corpus.engine, query.name, exc,
                 )
 
-            # Phase 3 — base-table deltas.
+            result.planner_classification = result.classification
             result.phase_reached = PHASE_DELTA_FAILED
-            self._adapter.apply_deltas(self._next_delta_batch(), timeout_s=remaining())
+            if shared_delta:
+                paused_at = time.monotonic()
+                yield result
+                deadline += time.monotonic() - paused_at
+            else:
+                self._adapter.apply_deltas(self._next_delta_batch(), timeout_s=remaining())
 
             # Phase 4 — refresh.
             result.phase_reached = PHASE_REFRESH_FAILED
@@ -329,8 +382,13 @@ class CompilerBenchRunner:
                 raise
             except Exception:
                 observed = CLASSIFICATION_UNKNOWN
+            result.observed_refresh = observed
             if observed != CLASSIFICATION_UNKNOWN:
                 result.classification = observed
+            if shared_delta:
+                statements = self._adapter.maintenance_statements()
+                if statements:
+                    result.maintenance_sql = json.dumps(statements, separators=(",", ":"), default=str)
 
             # Phase 5 — verification. Only claim correctness when it really ran.
             if self._verify and self._adapter.supports_verify:
@@ -392,6 +450,7 @@ class CompilerBenchRunner:
                 mv_name, query.sql, timeout_s=self._timeout_s
             )
             result.time_classify_ms = (time.monotonic() - start) * 1000.0
+            result.planner_classification = result.classification
             if result.classification == CLASSIFICATION_UNKNOWN:
                 raise QueryFailed("engine returned no classification verdict")
             result.phase_reached = PHASE_OK
@@ -429,39 +488,53 @@ class CompilerBenchRunner:
             build_batch(translated, timeout_s=max(self._timeout_s, 600))
 
         total = len(self._corpus.queries)
-        for index, query in enumerate(self._corpus.queries, start=1):
-            mv_name = f"cb_mv_{index}"
-            result = self._run_query(query, mv_name)
-            self.results.append(result)
+        indexed = enumerate(self._corpus.queries, start=1)
+        paired = self._corpus.meta.get("query_suite") == "pairs"
+        if paired:
+            groups = (list(group) for _, group in groupby(indexed, key=lambda item: item[1].pair_id))
+        else:
+            groups = ([item] for item in indexed)
 
-            # Always try to clean up: thousands of live MVs slow every engine's
-            # catalog down, and on Databricks each one is a separate pipeline.
-            if not self._classify_only:
-                try:
-                    adapter.drop_mv(mv_name)
-                except Exception:
-                    logger.debug(
-                        "[compiler-bench] %s: drop of %s failed",
-                        self._corpus.engine, mv_name, exc_info=True,
+        for group in groups:
+            if paired:
+                if {query.pair_variant for _, query in group} != {"challenge", "control"} or len(group) != 2:
+                    raise ValueError(f"incomplete compiler benchmark pair {group[0][1].pair_id!r}")
+            if len(group) == 2 and not self._classify_only:
+                results = self._run_pair(group)
+            else:
+                results = [self._run_query(query, f"cb_mv_{index}") for index, query in group]
+            for (index, _), result in zip(group, results):
+                mv_name = f"cb_mv_{index}"
+                self.results.append(result)
+
+                # Always try to clean up: thousands of live MVs slow every engine's
+                # catalog down, and on Databricks each one is a separate pipeline.
+                if not self._classify_only:
+                    try:
+                        adapter.drop_mv(mv_name)
+                    except Exception:
+                        logger.debug(
+                            "[compiler-bench] %s: drop of %s failed",
+                            self._corpus.engine, mv_name, exc_info=True,
+                        )
+
+                if result.phase_reached in (PHASE_CRASH, PHASE_TIMEOUT):
+                    # A dead session would turn every later query into a phantom
+                    # crash, so re-establish before continuing.
+                    try:
+                        adapter.reset()
+                    except Exception:
+                        logger.warning(
+                            "[compiler-bench] %s: reset after %s failed",
+                            self._corpus.engine, result.phase_name, exc_info=True,
+                        )
+
+                if self._progress and (index % 25 == 0 or index == total):
+                    self._progress({"completed": index, "total": total})
+                if index % 100 == 0 or index == total:
+                    logger.info(
+                        "[compiler-bench] %s: %d/%d queries", self._corpus.engine, index, total
                     )
-
-            if result.phase_reached in (PHASE_CRASH, PHASE_TIMEOUT):
-                # A dead session would turn every later query into a phantom
-                # crash, so re-establish before continuing.
-                try:
-                    adapter.reset()
-                except Exception:
-                    logger.warning(
-                        "[compiler-bench] %s: reset after %s failed",
-                        self._corpus.engine, result.phase_name, exc_info=True,
-                    )
-
-            if self._progress and (index % 25 == 0 or index == total):
-                self._progress({"completed": index, "total": total})
-            if index % 100 == 0 or index == total:
-                logger.info(
-                    "[compiler-bench] %s: %d/%d queries", self._corpus.engine, index, total
-                )
 
         try:
             adapter.teardown()

@@ -553,6 +553,9 @@ class FelderaAdapter(EngineAdapter):
         # Constant by construction: DBSP has no full-recompute mode.
         return INCREMENTAL
 
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        return INCREMENTAL
+
     # The delta pool is SQL DML aimed at engines with an UPDATE statement.
     # Feldera takes changes as insert/delete records on its ingress endpoint, so
     # each statement is translated into that form. Shapes come from

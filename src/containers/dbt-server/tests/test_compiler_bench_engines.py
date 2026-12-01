@@ -14,6 +14,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from services.compiler_bench.engines import (  # noqa: E402
+    EngineAdapter,
     FULL,
     INCREMENTAL,
     UNKNOWN,
@@ -1020,3 +1021,62 @@ class FelderaBagDigestTest(unittest.TestCase):
     def test_groups_by_every_column(self):
         self.assertIn("GROUP BY a, s", self._sql())
         self.assertIn("GROUP BY a", self._sql(columns=("a",)))
+
+
+class PairedCompilerBenchTest(unittest.TestCase):
+    def test_both_views_see_one_shared_batch_and_separate_verdicts(self):
+        class Adapter(EngineAdapter):
+            def __init__(self):
+                self.events = []
+
+            def setup(self, corpus):
+                pass
+
+            def run_base_query(self, sql, *, timeout_s):
+                pass
+
+            def create_mv(self, mv_name, sql, *, timeout_s):
+                self.events.append(("create", mv_name))
+
+            def classify(self, mv_name, sql, *, timeout_s):
+                return INCREMENTAL
+
+            def apply_deltas(self, statements, *, timeout_s):
+                self.events.append(("deltas", list(statements)))
+
+            def refresh(self, mv_name, sql, *, timeout_s):
+                self.events.append(("refresh", mv_name))
+
+            def observed_classification(self, mv_name, *, timeout_s):
+                return FULL if mv_name.endswith("2") else INCREMENTAL
+
+            def verify(self, mv_name, sql, *, timeout_s):
+                self.events.append(("verify", mv_name))
+                return True
+
+        adapter = Adapter()
+        corpus = Corpus(
+            dialect="spark",
+            engine="spark-openivm",
+            queries=[
+                Query(variant, "SELECT id FROM t", True,
+                      pair_id="stress_001", pair_variant=variant, query_family="aggregate")
+                for variant in ["challenge", "control"]
+            ],
+            deltas=["DELETE FROM t WHERE id = 1", "INSERT INTO t VALUES (2)"],
+            meta={"query_suite": "pairs"},
+        )
+        runner = CompilerBenchRunner(adapter, corpus, delta_batch_size=2)
+        runner.run()
+        self.assertEqual(adapter.events, [
+            ("create", "cb_mv_1"),
+            ("create", "cb_mv_2"),
+            ("deltas", corpus.deltas),
+            ("refresh", "cb_mv_1"),
+            ("verify", "cb_mv_1"),
+            ("refresh", "cb_mv_2"),
+            ("verify", "cb_mv_2"),
+        ])
+        self.assertEqual([r.observed_refresh for r in runner.results], [INCREMENTAL, FULL])
+        self.assertEqual([r.planner_classification for r in runner.results], [INCREMENTAL, INCREMENTAL])
+        self.assertEqual([r.is_correct for r in runner.results], [True, True])

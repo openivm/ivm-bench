@@ -50,6 +50,10 @@ class Query:
     #: True when every dialect could express this query — the only subset over
     #: which cross-engine percentages are comparable.
     in_common: bool = False
+    pair_id: str = ""
+    pair_variant: str = ""
+    query_family: str = ""
+    submitted_sql_sha256: str = ""
 
 
 @dataclass
@@ -140,6 +144,10 @@ def load(engine: str, *, limit: int = 0, root: Optional[Path] = None) -> Corpus:
                     translation_error="" if translated else (row.get("error") or ""),
                     meta_is_incremental=bool(int(raw_meta)) if raw_meta else None,
                     in_common=name in common,
+                    pair_id=row.get("pair_id") or "",
+                    pair_variant=row.get("pair_variant") or "",
+                    query_family=row.get("query_family") or "",
+                    submitted_sql_sha256=row.get("submitted_sql_sha256") or "",
                 )
             )
 

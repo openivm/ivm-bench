@@ -97,6 +97,9 @@ class EngineAdapter:
     def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return UNKNOWN
 
+    def maintenance_statements(self) -> Sequence[dict]:
+        return ()
+
     def apply_deltas(self, statements: Sequence[str], *, timeout_s: float) -> None:
         raise NotImplementedError
 
@@ -599,6 +602,9 @@ class DuckDBAdapter(_DuckDBCliAdapter):
         # A fact about the engine, not a failure to interrogate it.
         return FULL
 
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        return FULL
+
     def refresh(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
         self._run([_sql(self.name, "duckdb_create_table", mv_name=mv_name, sql=sql)], timeout_s=timeout_s)
 
@@ -799,6 +805,7 @@ class SparkOpenIVMAdapter(_LivyAdapter):
         self._execute(_sql(self.name, "spark_openivm_refresh_mv", mv_name=mv_name), timeout_s=timeout_s)
 
     def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        self._maintenance_statements = []
         # SHOW OPENIVM QUERY LOG carries a `mode` per view per refresh;
         # FULL_REFRESH means the extension gave up on incremental maintenance
         # (including when per-view compilation failed).
@@ -806,13 +813,25 @@ class SparkOpenIVMAdapter(_LivyAdapter):
             rows = self._rows(self._execute(_sql(self.name, "spark_openivm_query_log"), timeout_s=timeout_s))
         except (QueryFailed, EngineTimeout):
             return UNKNOWN
-        mode = None
-        for row in rows:
-            if len(row) > 5 and str(row[1]).lower().endswith(mv_name.lower()):
-                mode = str(row[5])
-        if mode is None:
+        matching = [row for row in rows
+                    if len(row) > 5
+                    and str(row[1]).replace("`", "").split(".")[-1].lower() == mv_name.lower()
+                    and str(row[5]).lower() != "create"]
+        if not matching:
             return UNKNOWN
-        return FULL if "full" in mode.lower() else INCREMENTAL
+        refresh_id = matching[-1][0]
+        self._maintenance_statements = [
+            {"order": row[3], "attempt": row[4], "mode": row[5],
+             "category": row[6], "kind": row[7], "sql": row[9]}
+            for row in matching if row[0] == refresh_id and len(row) > 9 and row[9]
+        ]
+        modes = [str(row[5]).lower() for row in matching if row[0] == refresh_id]
+        if any("full" in mode for mode in modes):
+            return FULL
+        return INCREMENTAL
+
+    def maintenance_statements(self) -> Sequence[dict]:
+        return getattr(self, "_maintenance_statements", ())
 
     def drop_mv(self, mv_name: str) -> None:
         try:
@@ -835,6 +854,9 @@ class SparkAdapter(_LivyAdapter):
         )
 
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
+        return FULL
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return FULL
 
     def refresh(self, mv_name: str, sql: str, *, timeout_s: float) -> None:

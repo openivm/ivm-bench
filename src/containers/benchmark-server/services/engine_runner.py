@@ -607,6 +607,8 @@ class EngineRunner:
         # DuckLake and native runs of the same engine must not overwrite each
         # other — they are two different measurements.
         engine_dir = self._engine.name + ("-ducklake" if options.ducklake else "")
+        if options.query_suite == "pairs":
+            engine_dir += "-pairs"
         out_dir = os.path.join(
             self._config.repo_dir, "mount", "compiler-bench", "results", engine_dir,
         )
