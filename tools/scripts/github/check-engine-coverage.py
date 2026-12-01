@@ -26,7 +26,6 @@ sys.path.insert(0, str(REPO / "src" / "containers" / "benchmark-server"))
 from models.experiments import parse_experiments_json  # noqa: E402
 
 COMPLETED = "completed"
-MAX_DETAIL = 200
 MAX_PROBLEMS = 20
 
 
@@ -104,16 +103,18 @@ def check_engine(reported: Any, batch_count: int, allow_engine_failures: bool = 
             pivot = failed[0]
             recorded_failure = (
                 reported.get("extra", {}).get("failure_kind") == "engine"
+                and reported.get("extra", {}).get("failure_stage") in ("startup", "health", "batch")
                 and isinstance(sequence[pivot].get("error"), str)
                 and bool(sequence[pivot]["error"].strip())
-                and sequence[pivot].get("duration_s") is None
+                and "duration_s" in sequence[pivot] and sequence[pivot]["duration_s"] is None
                 and all(b.get("status") == COMPLETED and _number(b.get("duration_s")) is not None
                         and b["duration_s"] >= 0 for b in sequence[:pivot])
-                and all(b.get("status") == "not_run" and b.get("duration_s") is None
+                and all(b.get("status") == "not_run" and "duration_s" in b and b["duration_s"] is None
                         and not b.get("error") for b in sequence[pivot + 1:])
             )
     return {"passed": not issues, "accepted": not issues or recorded_failure,
             "status": status, "durations_s": durations,
+            "batch_statuses": [by_num.get(n, {}).get("status") for n in range(1, batch_count + 1)],
             "problem": "; ".join(issues) or None}
 
 
@@ -311,10 +312,7 @@ def _distinct(experiments: List[Dict[str, Any]], key: str) -> str:
 def _with_detail(prefix: str, detail: Any) -> str:
     if not detail:
         return prefix
-    text = " ".join(str(detail).split())
-    if len(text) > MAX_DETAIL:
-        text = text[:MAX_DETAIL] + "…"
-    return f"{prefix} ({text})"
+    return f"{prefix} (diagnostic withheld; see run artifacts)"
 
 
 def _number(value: Any) -> Optional[float]:

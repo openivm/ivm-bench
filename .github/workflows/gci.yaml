@@ -39,7 +39,7 @@ on:
         default: false
 
 concurrency:
-  group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('push-{0}', github.run_id) || format('manual-{0}', github.ref) }}
+  group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('push-{0}', github.run_id) || format('manual-{0}-{1}', github.ref, inputs.sf100_only && 'sf100' || 'both') }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:

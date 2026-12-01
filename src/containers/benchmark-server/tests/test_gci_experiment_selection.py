@@ -107,7 +107,8 @@ class PresetCoverageTest(unittest.TestCase):
                  "EXPERIMENTS_SCALE_FACTOR": str(row["scale"]), "ALLOW_ENGINE_FAILURES": "true"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads((root / "ci-experiments-scale.json").read_text())
+        filename = "ci-experiments-scale.json" if row["scale"] else "ci-experiments-policy.json"
+        return json.loads((root / filename).read_text())
 
     def test_scale_matrix_preserves_pr_selection_and_supports_sf100_only_dispatch(self):
         for event, only, engines, validate, scales in (
@@ -170,6 +171,18 @@ class PresetCoverageTest(unittest.TestCase):
         self.assertEqual(resolved["experiments"][1]["feature_flags"], {"openivm_validate": False})
         self.assertEqual([e.feature_flags.openivm_validate for e in parse_experiments_json(json.dumps(resolved))],
                          [False, False])
+
+    def test_failure_policy_does_not_require_a_scale_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            preset = json.loads((REPO / GCI_PRESET).read_text())
+            preset["experiments"][0]["feature_flags"] = {"allow_engine_failures": False}
+            (root / "preset.json").write_text(json.dumps(preset))
+            resolved = self.resolve(root, root / "preset.json",
+                                    {"engines": "", "scale": "", "openivm_validate": ""})
+        self.assertEqual(resolved["baseline"]["scale_factor"], preset["baseline"]["scale_factor"])
+        self.assertTrue(all(e.feature_flags.allow_engine_failures
+                            for e in parse_experiments_json(json.dumps(resolved))))
 
     def engines(self, preset):
         experiments = parse_experiments_json((REPO / preset).read_text(encoding="utf-8"))

@@ -15,11 +15,14 @@ test('emits one sanitized row per engine and log fingerprint across a multi-engi
   };
   const localEngines = ['spark', 'duckdb'];
   const engines = Object.fromEntries(localEngines.map(engine => [engine, {
+    status: 'completed',
     batches: [{ batch_num: 1, duration_s: 2, status: 'completed' }],
   }]));
   write('ci-results/engine-coverage.json', { passed: true, experiments: [{
-    batch_count: 1,
-    engines: Object.fromEntries(localEngines.map(engine => [engine, { passed: true }])),
+    batch_count: 1, params: { scale_factor: 10, workload: 'test' },
+    engines: Object.fromEntries(localEngines.map(engine => [engine, {
+      passed: true, status: 'completed', durations_s: [2], batch_statuses: ['completed'],
+    }])),
   }] });
   const oat = 'mount/oat-state/latest';
   write(`${oat}/outputs.json`, {});
@@ -58,8 +61,11 @@ test('exports real failure causes without secrets, and keeps prior successful ba
       },
     };
     write('ci-results/engine-coverage.json', { passed: true, experiments: [{
-      batch_count: 3, allow_engine_failures: true, engines: {
-        duckdb: { passed: false, accepted: true }, spark: { passed: true, accepted: true },
+      batch_count: 3, allow_engine_failures: true, params: { scale_factor: scale, workload: 'standard' }, engines: {
+        duckdb: { passed: false, accepted: true, status: 'failed',
+          durations_s: [2, null, null], batch_statuses: ['completed', 'failed', 'not_run'] },
+        spark: { passed: true, accepted: true, status: 'completed',
+          durations_s: [5, 5, 5], batch_statuses: ['completed', 'completed', 'completed'] },
       },
     }] });
     write('mount/oat-state/latest/outputs.json', {});
@@ -78,6 +84,18 @@ test('exports real failure causes without secrets, and keeps prior successful ba
     assert.equal(uncommon.engine_batch[1].error_message, 'batch: Engine failed; diagnostic withheld (unclassified cause).');
     assert.equal(uncommon.engine_batch.filter(row => row.engine === 'spark' && row.status === 'succeeded').length, 3);
     assert.ok(!JSON.stringify(uncommon).includes('SECRET'));
+    for (const corrupt of [
+      changed => { changed.scale_factor = scale === 100 ? 10 : 100; },
+      changed => { changed.engines.spark.batches[0].duration_s = 99; },
+      changed => { changed.engines.duckdb = structuredClone(changed.engines.spark); },
+      changed => { changed.engines.spark = structuredClone(changed.engines.duckdb); },
+      changed => { changed.engines.duckdb.batches[2].status = 'failed'; },
+    ]) {
+      const changed = structuredClone(experiment);
+      corrupt(changed);
+      write(output, changed);
+      assert.throws(() => convert(root, identity), /match coverage/);
+    }
     delete experiment.engines.spark;
     write(output, experiment);
     assert.throws(() => convert(root, identity), /match coverage/);

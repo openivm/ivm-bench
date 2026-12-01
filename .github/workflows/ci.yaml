@@ -238,10 +238,16 @@ jobs:
               EXP_FILE="$REPO_ROOT/ci-experiments-validate.json"
               echo "Overrode OpenIVM validation: $INPUT_EXPERIMENTS_OPENIVM_VALIDATE"
             fi
+            jq --argjson allow "$ALLOW_ENGINE_FAILURES" '
+              .baseline.feature_flags.allow_engine_failures = $allow |
+              .experiments |= map(if (.feature_flags // {}) | has("allow_engine_failures")
+                                  then .feature_flags.allow_engine_failures = $allow else . end)' \
+              "$EXP_FILE" > "$REPO_ROOT/ci-experiments-policy.json"
+            EXP_FILE="$REPO_ROOT/ci-experiments-policy.json"
             if [[ -n "$EXPERIMENTS_SCALE_FACTOR" ]]; then
               [[ "$EXPERIMENTS_SCALE_FACTOR" =~ ^(10|100)$ ]] || { echo "Invalid dashboard scale"; exit 1; }
-              jq --argjson sf "$EXPERIMENTS_SCALE_FACTOR" --argjson allow "$ALLOW_ENGINE_FAILURES" \
-                '.baseline.scale_factor = $sf | .baseline.feature_flags.allow_engine_failures = $allow |
+              jq --argjson sf "$EXPERIMENTS_SCALE_FACTOR" \
+                '.baseline.scale_factor = $sf |
                  .experiments |= map(.scale_factor = $sf | .label = "GCI SF\($sf) standard TPC-DI: local engines")' \
                 "$EXP_FILE" > "$REPO_ROOT/ci-experiments-scale.json"
               EXP_FILE="$REPO_ROOT/ci-experiments-scale.json"

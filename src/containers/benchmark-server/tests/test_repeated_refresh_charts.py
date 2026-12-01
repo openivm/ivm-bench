@@ -177,5 +177,36 @@ class RepeatedRefreshChartsTest(unittest.TestCase):
         self.assertEqual(render.call_args.kwargs["refresh_pct"], "2.5")
 
 
+class FailedEngineChartTest(unittest.TestCase):
+    def test_partial_timings_are_preserved_but_not_ranked(self):
+        import matplotlib.figure
+        data = {"engines": {
+            "duckdb": {"status": "failed", "batches": [
+                {"batch_num": 1, "duration_s": 1, "status": "completed"},
+                {"batch_num": 2, "duration_s": None, "status": "failed"},
+                {"batch_num": 3, "duration_s": None, "status": "not_run"},
+            ]},
+            "spark": {"status": "completed", "batches": [
+                {"batch_num": n, "duration_s": 10, "status": "completed"} for n in (1, 2, 3)
+            ]},
+        }}
+        figures = []
+        original = matplotlib.figure.Figure.savefig
+
+        def save(fig, *args, **kwargs):
+            figures.append(fig)
+            return original(fig, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "benchmark-results.json").write_text(json.dumps(data))
+            with patch.object(matplotlib.figure.Figure, "savefig", save):
+                png = chart.generate_chart_png(directory, sf=100)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        ax = next(ax for ax in figures[-1].axes if "Batch Duration" in ax.get_title())
+        self.assertEqual([tick.get_text() for tick in ax.get_yticklabels()], ["spark", "duckdb"])
+        self.assertTrue(any("Incomplete (1/3 batches)" in text.get_text() for text in ax.texts))
+        self.assertEqual(sorted(bar.get_width() for bar in ax.patches), [1, 10, 10, 10])
+
+
 if __name__ == "__main__":
     unittest.main()

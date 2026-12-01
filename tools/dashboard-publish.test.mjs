@@ -60,6 +60,9 @@ test('scale-isolated history survives conflicts, retries, and legacy snapshots',
   const temp = await mkdtemp(join(tmpdir(), 'legacy-publish-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const legacyRows = Object.fromEntries(await Promise.all(sections.map(async section => [section, await legacySource.read(section)])));
+  for (const rows of Object.values(legacyRows)) {
+    for (const row of rows) row.committed_at = new Date();
+  }
   writeDashboard(join(temp, 'legacy.parquet'), [legacyRows], {
     dataset: 'ci', workload: 'tpc-di/standard/sf10', generatedAt: new Date().toISOString(), legacy: true,
   });

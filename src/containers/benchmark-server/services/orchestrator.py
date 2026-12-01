@@ -1684,7 +1684,9 @@ class Orchestrator:
             # wipe — that path survives all cleanup and gives us the Spark
             # driver/executor logs needed to root-cause the failure.
             archive_dir: Optional[str] = None
-            if status == "failed" and self._oat_run_id is not None:
+            if self._oat_run_id is not None and (
+                status == "failed" or any(e.status == "failed" for e in self._result.engines.values())
+            ):
                 archive_dir = os.path.join(
                     repo, "mount", "oat-state", self._oat_run_id,
                     f"exp-{exp_idx:03d}", "forensics",

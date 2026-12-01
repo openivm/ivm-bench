@@ -109,6 +109,9 @@ export function convert(root, identity) {
   if (!Number.isInteger(scale) || scale < 1 || typeof inputs?.workload !== 'string') throw new Error('Missing workload or scale factor.');
   const workload = `tpc-di/${inputs.workload}/sf${scale}`;
   const covered = coverage.experiments[0];
+  if (scale !== covered.params?.scale_factor || inputs.workload !== covered.params?.workload) {
+    throw new Error('Experiment workload or scale does not match coverage.');
+  }
   const expected = Object.keys(covered.engines ?? {});
   if (!expected.length || expected.some(engine => !Object.hasOwn(experiment.engines, engine))
       || Object.keys(experiment.engines).some(engine => !expected.includes(engine))) {
@@ -140,6 +143,14 @@ export function convert(root, identity) {
     }
     if (!Array.isArray(result.batches) || result.batches.length !== covered.batch_count) {
       throw new Error('Result batch count does not match coverage.');
+    }
+    if (result.status !== verdict.status
+        || !Array.isArray(verdict.batch_statuses) || !Array.isArray(verdict.durations_s)
+        || verdict.batch_statuses.length !== result.batches.length
+        || verdict.durations_s.length !== result.batches.length
+        || result.batches.some((batch, index) => batch.status !== verdict.batch_statuses[index]
+          || batch.duration_s !== verdict.durations_s[index])) {
+      throw new Error('Engine outcomes do not match coverage.');
     }
     const lineage = json(root, `${dbt}/lineage-${engine}.json`, true);
     const layer = new Map(lineage?.nodes?.map(node => [node.unique_id, node.schema]));

@@ -12,7 +12,7 @@ sys.path.insert(0, str(BENCHMARK_SERVER))
 
 from models.config import BenchmarkConfig  # noqa: E402
 from models.result import BenchmarkResult, EngineResult  # noqa: E402
-from services.engine_runner import EngineRunner
+from services.engine_runner import EngineExecutionError, EngineRunner
 from services.orchestrator import Orchestrator  # noqa: E402
 from services.storage_sync import storage_snapshot_barrier  # noqa: E402
 
@@ -112,7 +112,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
                     os.environ, {"ALLOW_ENGINE_FAILURES": "1"}
                 ):
                     crashed, sibling = runner("duckdb", scale), runner("duckdb-openivm", scale)
-                    failure = RuntimeError("process exited with code 137: out of memory")
+                    failure = EngineExecutionError("process exited with code 137: out of memory")
                     if crash_at == "startup":
                         crashed._up_with_retry.side_effect = failure
                     else:
@@ -137,12 +137,105 @@ class EngineFailureIsolationTest(unittest.TestCase):
                     self.assertEqual(sibling.result.status, "completed")
                     sibling._run_duckdb_openivm.assert_any_call(3)
                     crashed._engine_mgr.down.assert_called_once()
+                    persisted = {call.args[0]: call.args[1] for call in crashed._persist_batch_result.call_args_list}
+                    self.assertEqual([persisted[n].status for n in (1, 2, 3)], expected)
                     with patch.dict(os.environ, {"ALLOW_ENGINE_FAILURES": "0"}):
                         with self.assertRaisesRegex(RuntimeError, "Engines failed"):
                             orchestrator._require_engine_outcomes(failed)
                     crashed.result.extra["failure_kind"] = "infrastructure"
                     with self.assertRaisesRegex(RuntimeError, "Engines failed"):
                         orchestrator._require_engine_outcomes(failed)
+
+        for failing_method in ("_up_with_retry", "_resolve_dbt_server_port", "_run_duckdb_ducklake"):
+            with self.subTest(failing_method=failing_method):
+                value = runner("duckdb", 100)
+                getattr(value, failing_method).side_effect = RuntimeError("invalid setup")
+                self.assertEqual(value.run().extra["failure_kind"], "infrastructure")
+
+    @patch("services.engine_runner.time.sleep")
+    @patch("services.engine_runner.requests.get")
+    def test_missing_or_malformed_terminal_results_are_not_engine_crashes(self, get, _sleep):
+        import requests
+        value = EngineRunner.__new__(EngineRunner)
+        value._engine = SimpleNamespace(name="duckdb")
+        value._dbt_url = "http://dbt"
+        value._result = EngineResult(engine="duckdb")
+        for error in (requests.HTTPError("404 not found"), ValueError("invalid JSON")):
+            response = Mock()
+            response.raise_for_status.side_effect = error if isinstance(error, requests.HTTPError) else None
+            response.json.side_effect = error if isinstance(error, ValueError) else None
+            get.return_value = response
+            with self.subTest(error=type(error)), self.assertRaisesRegex(RuntimeError, "collect a terminal result") as raised:
+                value._check_run_result("missing", 1)
+            self.assertNotIsInstance(raised.exception, EngineExecutionError)
+
+    def test_sqlite_failed_and_unattempted_durations_are_null(self):
+        import json
+        import sqlite3
+        import tempfile
+        value = EngineRunner.__new__(EngineRunner)
+        value._engine = SimpleNamespace(name="duckdb")
+        value._benchmark_id = "run"
+        result = EngineResult(engine="duckdb")
+        with tempfile.TemporaryDirectory() as root:
+            db = str(Path(root) / "state.db")
+            with sqlite3.connect(db) as connection:
+                connection.execute("CREATE TABLE engine_batches (benchmark_id, engine, batch_num, status, duration_s, result_json, error)")
+                connection.executemany("INSERT INTO engine_batches VALUES ('run','duckdb',?,'pending',0,NULL,NULL)", [(1,), (2,), (3,)])
+            for batch, status in zip(result.batches, ("completed", "failed", "not_run")):
+                batch.status, batch.duration_s = status, 12.0
+                with patch("services.engine_runner.get_db", side_effect=lambda: sqlite3.connect(db)):
+                    value._persist_batch_result(batch.batch_num, batch)
+            with sqlite3.connect(db) as connection:
+                rows = connection.execute("SELECT status,duration_s,result_json FROM engine_batches ORDER BY batch_num").fetchall()
+            self.assertEqual([(r[0], r[1]) for r in rows], [("completed", 12), ("failed", None), ("not_run", None)])
+            self.assertEqual([json.loads(r[2])["duration_s"] for r in rows], [12, None, None])
+    def test_startup_requires_an_observed_engine_exit(self):
+        value = EngineRunner.__new__(EngineRunner)
+        value._engine = SimpleNamespace(name="spark")
+        value._engine_mgr = Mock()
+        value._engine_mgr.up.side_effect = RuntimeError("compose startup failed")
+        for code, error_type in (("unknown", RuntimeError), ("137", EngineExecutionError)):
+            value._engine_mgr.get_exit_code.return_value = code
+            with self.subTest(code=code), self.assertRaises(error_type) as raised:
+                value._up_with_retry()
+            self.assertIs(type(raised.exception), error_type)
+
+    def test_accepted_engine_failure_still_archives_forensics(self):
+        import tempfile
+        from models.experiments import ExperimentInputs
+        from services import oat_runner
+        value = Orchestrator.__new__(Orchestrator)
+        inputs = ExperimentInputs(engines=["duckdb"])
+        value._experiments = [inputs]
+        value._oat_run_id = "run"
+        value._benchmark_id = "benchmark"
+        value._oat_per_exp_dicts = []
+        for method in (
+            "emit", "_apply_experiment", "_init_benchmark_run_record_from_config",
+            "_teardown_existing", "_pre_create_dirs", "_run_datagen",
+            "_record_source_row_counts", "_emit_spark_metrics", "_save_benchmark_results",
+            "_oat_write_per_experiment_imgs", "_persist_oat_experiment_row", "_update_benchmark_run",
+        ):
+            setattr(value, method, Mock())
+        value._cost_model_bench_enabled = Mock(return_value=False)
+        value._compiler_bench_enabled = Mock(return_value=False)
+        value._run_benchmark_repetitions = Mock(side_effect=lambda: value._result.engines.update({
+            "duckdb": EngineResult(engine="duckdb", status="failed"),
+        }))
+        with tempfile.TemporaryDirectory() as root:
+            value._config = BenchmarkConfig(repo_dir=root)
+            with patch.object(oat_runner, "disk_check_ok", return_value=(True, 90)), \
+                    patch.object(oat_runner, "disk_check_pct_free", return_value=90), \
+                    patch.object(oat_runner, "disk_cleanup_after_experiment") as cleanup, \
+                    patch.object(oat_runner, "archive_storage_artifacts"), \
+                    patch.object(oat_runner, "archive_compute_artifacts"), \
+                    patch.object(oat_runner, "build_per_experiment_dict", return_value={}), \
+                    patch.object(oat_runner, "write_per_experiment_outputs"):
+                value._run_one_oat_experiment(0, inputs, 10)
+            self.assertEqual(value._result.status, "completed")
+            self.assertEqual(Path(cleanup.call_args.kwargs["failure_archive_dir"]),
+                             Path(root) / "mount/oat-state/run/exp-000/forensics")
 
     def test_broken_storage_barrier_does_not_fail_surviving_engine(self):
         barrier = Barrier(2)

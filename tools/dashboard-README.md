@@ -61,7 +61,8 @@ the first batch failed; later unattempted batches are `status=not_run`, null dur
 and null error, not additional failures. Single-repetition runs are required for
 this policy so failed attempts cannot be averaged into fictitious measurements.
 
-Pre-merge publication requires an explicit trusted same-repository branch dispatch:
+Full same-repository PR runs publish SF10 before merge; affected-engine subsets
+do not publish. Manual pre-merge branch dispatches require the explicit trust flag:
 
 ```bash
 gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true
