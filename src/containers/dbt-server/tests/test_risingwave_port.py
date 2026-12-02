@@ -11,6 +11,8 @@ import os
 import re
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -97,6 +99,25 @@ class RisingWaveDialectTest(unittest.TestCase):
     def test_leaves_unrelated_sql_alone(self):
         sql = "select a, b from t where c = 1 group by a"
         self.assertEqual(to_risingwave_sql(sql), sql)
+
+
+class RisingWavePlanTest(unittest.TestCase):
+    def test_paired_query_exports_the_streaming_plan_for_the_created_view(self):
+        query = "SELECT CAST(a AS DECIMAL(8,3)) FROM t"
+        adapter = RisingWaveAdapter()
+        adapter._corpus = SimpleNamespace(meta={"query_suite": "pairs"})
+        adapter._execute = Mock(side_effect=[
+            SimpleNamespace(description=[("a",)], fetchall=lambda: []),
+            None,
+            SimpleNamespace(fetchall=lambda: [("StreamMaterialize",), ("  StreamTableScan",)]),
+        ])
+
+        adapter.create_mv("cb_mv_1", query, timeout_s=10)
+        self.assertEqual(adapter.classify("cb_mv_1", query, timeout_s=10), "incremental")
+        _, create, explain = adapter._execute.call_args_list
+        self.assertIn("CAST(a AS DECIMAL)", create.args[0])
+        self.assertEqual(explain.args[0], "EXPLAIN " + create.args[0])
+        self.assertEqual(adapter.planner_output(), "StreamMaterialize\n  StreamTableScan")
 
 
 class MultisetVerifyTest(unittest.TestCase):

@@ -114,9 +114,11 @@ class PresetCoverageTest(unittest.TestCase):
     def test_compiler_phases_can_be_selected_without_changing_scale_or_schedule(self):
         preset = REPO / "src/containers/benchmark-server/experiments/compiler-bench-sf3-paper.json"
         selections = {
-            "pairs": ("pairs-local", "pairs-enzyme"),
+            "pairs": ("pairs-local", "pairs-enzyme", "pairs-risingwave"),
             "pairs-local": ("pairs-local",),
-            "coverage": ("coverage-duckdb", "coverage-spark", "coverage-feldera", "coverage-enzyme"),
+            "coverage": (
+                "coverage-duckdb", "coverage-spark", "coverage-feldera", "coverage-risingwave", "coverage-enzyme",
+            ),
             "coverage-spark": ("coverage-spark",),
             "coverage-feldera": ("coverage-feldera",),
             "coverage-enzyme": ("coverage-enzyme",),
