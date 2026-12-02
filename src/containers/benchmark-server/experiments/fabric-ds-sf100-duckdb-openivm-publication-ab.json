@@ -44,16 +44,6 @@
     },
     {
       "label": "Fabric-DS SF100 DuckDB OpenIVM shared native publication OFF"
-    },
-    {
-      "label": "Fabric-DS SF100 Feldera and Materialize with validation",
-      "engines": [
-        "feldera",
-        "materialize-emulator"
-      ],
-      "feature_flags": {
-        "openivm_validate": true
-      }
     }
   ]
 }
