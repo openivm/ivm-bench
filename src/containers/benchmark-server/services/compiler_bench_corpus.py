@@ -9,7 +9,8 @@ The corpus is native DuckDB/OpenIVM SQL over a TPC-C schema.  DuckDB-family
 engines receive that source SQL directly; routing their own benchmark through a
 SQL translator would change what is being measured and can reject valid native
 constructs.  Only engines with a different SQL dialect receive an LPTS-rendered
-equivalent, planned through DuckDB's optimizer first.
+equivalent for the coverage survey. The paired survey translates syntax without
+optimizing the input, so distinct formulations reach the target engine.
 
 Two properties make the artifact cacheable and engine-agnostic:
 
@@ -17,11 +18,10 @@ Two properties make the artifact cacheable and engine-agnostic:
     per-dialect corpus works for every engine sharing that dialect regardless of
     its catalog/schema layout — each engine sets its own session default before
     running. (Without it the *local* planning catalog would leak into the SQL.)
-  * target rendering depends only on (corpus revision, lpts revision, dialect,
-    schema), none of which vary per experiment.  The native DuckDB corpus does
-    not depend on LPTS.
+  * target rendering depends on the corpus, translator revision, dialect, and
+    schema. The native DuckDB corpus does not depend on a translator.
 
-For cross-engine targets, queries LPTS cannot express in that target dialect are
+For cross-engine targets, queries the translator cannot express in that dialect are
 recorded as ``translation_failed`` and reported as their own bucket. They are
 NOT silently dropped: a query missing from an engine's corpus would otherwise
 inflate that engine's success rate.  Native DuckDB/OpenIVM queries never enter
@@ -53,6 +53,9 @@ from urllib.request import urlopen
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+import sqlglot
+from sqlglot.errors import ErrorLevel, SqlglotError
 
 from sql_catalog import load_sql
 
@@ -382,7 +385,29 @@ def _read_pairs(queries: Sequence[CorpusQuery]) -> List[CorpusQuery]:
 # ---------------------------------------------------------------------------
 
 _TRANSLATE_MARKER = "__lpts_q__"
-_CORPUS_FORMAT_VERSION = 6
+_CORPUS_FORMAT_VERSION = 7
+
+
+def _translate_pair_queries(
+    queries: Sequence[CorpusQuery], dialect: str,
+) -> Dict[str, Tuple[bool, str]]:
+    # SQLGlot has no Feldera dialect. PostgreSQL rendering preserves the
+    # standard SQL formulations used in the paired corpus.
+    target = "postgres" if dialect == "feldera" else dialect
+    results = {}
+    for query in queries:
+        try:
+            rendered = sqlglot.transpile(
+                query.sql, read="duckdb", write=target,
+                error_level=ErrorLevel.RAISE, unsupported_level=ErrorLevel.RAISE,
+            )
+            if len(rendered) != 1 or not rendered[0].strip():
+                results[query.name] = (False, "expected one nonempty query")
+                continue
+            results[query.name] = (True, rendered[0])
+        except SqlglotError as exc:
+            results[query.name] = (False, str(exc))
+    return results
 
 
 class Translator:
@@ -631,7 +656,7 @@ def prepare(
             f"duckdb-openivm binary not found at {paths.duckdb_bin} — "
             "the duckdb-openivm build must run before compiler-bench prep"
         )
-    needs_lpts = any(dialect != "duckdb" for dialect in dialects)
+    needs_lpts = query_suite == "coverage" and any(dialect != "duckdb" for dialect in dialects)
     if needs_lpts and not paths.lpts_extension.exists():
         raise RuntimeError(
             f"LPTS extension not found at {paths.lpts_extension} — "
@@ -698,9 +723,14 @@ def prepare(
             # LPTS can only lose coverage (and previously made one extreme
             # query crash the translator, falsely excluding its whole batch).
             results = {query.name: (True, query.sql) for query in queries}
+            translation = "native"
+        elif query_suite == "pairs":
+            results = _translate_pair_queries(queries, dialect)
+            translation = f"sqlglot {sqlglot.__version__}"
         else:
             assert translator is not None
             results = translator.translate(queries, dialect)
+            translation = "lpts"
         dialect_dir = paths.root / dialect
         queries_dir = dialect_dir / "queries"
         if queries_dir.exists():
@@ -751,6 +781,7 @@ def prepare(
         )
 
         per_dialect[dialect] = {
+            "translation": translation,
             "translated": ok,
             "translation_failed": len(queries) - ok,
             "pct_translated": round(100.0 * ok / len(queries), 2),

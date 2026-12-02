@@ -26,7 +26,13 @@
   },
   "experiments": [
     {
-      "label": "compiler-sf3-pairs-local",
+      "label": "compiler-sf3-pairs-duckdb",
+      "engines": ["duckdb-openivm"],
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {
+      "label": "compiler-sf3-pairs-spark-feldera",
+      "engines": ["spark-openivm", "feldera"],
       "feature_flags": {"spark_metrics_capture": true},
       "compiler_bench": {"query_suite": "pairs"}
     },

@@ -1,3 +1,4 @@
+import csv
 import sys
 import tempfile
 import unittest
@@ -121,6 +122,38 @@ class ResilientTranslationTest(unittest.TestCase):
         self.assertEqual(result["q3"], (False, "translation failed"))
         for query in queries[:3] + queries[4:]:
             self.assertEqual(result[query.name], (True, query.sql))
+
+
+    def test_pair_translation_preserves_both_null_safe_formulations(self):
+        conditions = {
+            "control": "l.k IS NOT DISTINCT FROM r.k",
+            "challenge": "(l.k = r.k OR (l.k IS NULL AND r.k IS NULL))",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = CorpusPaths.from_repo(root)
+            paths.corpus_src.mkdir(parents=True)
+            paths.duckdb_bin.touch()
+            for index in range(250):
+                for variant, condition in conditions.items():
+                    query = paths.corpus_src / f"stress_{index:03d}_{variant}.sql"
+                    query.write_text(
+                        f'-- {{"suite":"stress","pair":"{index:03d}","family":"null_join","variant":"{variant}"}}\n'
+                        f"SELECT l.k FROM source l WHERE NOT EXISTS (SELECT 1 FROM source r WHERE {condition})\n",
+                        encoding="utf-8",
+                    )
+            result = prepare(
+                repo_dir=root, engines=["spark-openivm", "feldera", "materialize-emulator"],
+                limit=2, query_suite="pairs",
+            )
+            for dialect in ("spark", "feldera", "postgres"):
+                with self.subTest(dialect=dialect):
+                    self.assertEqual(result["dialects"][dialect]["translated"], 2)
+                    dialect_path = paths.root / dialect
+                    with (dialect_path / "translation.csv").open() as translated:
+                        hashes = {row["submitted_sql_sha256"] for row in csv.DictReader(translated)}
+                    self.assertEqual(len(hashes), 2)
+                    self.assertIn(" OR ", (dialect_path / "queries" / "stress_000_challenge.sql").read_text())
 
 
 class NativeDuckDBCorpusTest(unittest.TestCase):

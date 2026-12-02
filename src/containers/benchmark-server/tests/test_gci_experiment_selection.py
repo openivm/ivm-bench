@@ -115,10 +115,11 @@ class PresetCoverageTest(unittest.TestCase):
         preset = REPO / "src/containers/benchmark-server/experiments/compiler-bench-sf3-paper.json"
         selections = {
             "pairs": (
-                "pairs-local", "pairs-enzyme", "pairs-risingwave", "pairs-materialize", "pairs-fabric",
-                "pairs-databricks-openivm", "pairs-dbspnet",
+                "pairs-duckdb", "pairs-spark-feldera", "pairs-enzyme", "pairs-risingwave", "pairs-materialize",
+                "pairs-fabric", "pairs-databricks-openivm", "pairs-dbspnet",
             ),
-            "pairs-local": ("pairs-local",),
+            "pairs-duckdb": ("pairs-duckdb",),
+            "pairs-spark-feldera": ("pairs-spark-feldera",),
             "coverage": (
                 "coverage-duckdb", "coverage-spark", "coverage-feldera", "coverage-risingwave",
                 "coverage-materialize", "coverage-fabric", "coverage-databricks-openivm", "coverage-dbspnet", "coverage-enzyme",
