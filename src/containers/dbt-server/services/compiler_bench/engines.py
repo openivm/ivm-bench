@@ -915,6 +915,10 @@ def get_adapter(engine: str) -> EngineAdapter:
         from services.compiler_bench.engines_materialize import MaterializeAdapter
 
         return MaterializeAdapter()
+    if engine == "dbspnet":
+        from services.compiler_bench.engines_dbspnet import DbspNetAdapter
+
+        return DbspNetAdapter()
     from services.compiler_bench import engines_cloud
 
     adapter = engines_cloud.get_adapter(engine)

@@ -38,6 +38,7 @@ ENGINE_DIALECTS: Dict[str, str] = {
     # length/precision type parameters its parser rejects.
     "risingwave": "postgres",
     "materialize-emulator": "postgres",
+    "dbspnet": "postgres",
 }
 
 

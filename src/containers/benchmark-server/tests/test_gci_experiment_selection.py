@@ -116,12 +116,12 @@ class PresetCoverageTest(unittest.TestCase):
         selections = {
             "pairs": (
                 "pairs-local", "pairs-enzyme", "pairs-risingwave", "pairs-materialize", "pairs-fabric",
-                "pairs-databricks-openivm",
+                "pairs-databricks-openivm", "pairs-dbspnet",
             ),
             "pairs-local": ("pairs-local",),
             "coverage": (
                 "coverage-duckdb", "coverage-spark", "coverage-feldera", "coverage-risingwave",
-                "coverage-materialize", "coverage-fabric", "coverage-databricks-openivm", "coverage-enzyme",
+                "coverage-materialize", "coverage-fabric", "coverage-databricks-openivm", "coverage-dbspnet", "coverage-enzyme",
             ),
             "coverage-spark": ("coverage-spark",),
             "coverage-feldera": ("coverage-feldera",),

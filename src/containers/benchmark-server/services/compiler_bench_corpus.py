@@ -83,6 +83,7 @@ ENGINE_DIALECTS: Dict[str, str] = {
     "feldera": "feldera",
     "risingwave": "postgres",
     "materialize-emulator": "postgres",
+    "dbspnet": "postgres",
 }
 
 

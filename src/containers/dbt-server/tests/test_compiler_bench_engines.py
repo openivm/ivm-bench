@@ -11,7 +11,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -204,6 +204,32 @@ class DatabricksEnzymeIdentifierTest(unittest.TestCase):
                 "DROP MATERIALIZED VIEW IF EXISTS `catalog`.`schema`.`mv1_explain`",
             ],
         )
+
+
+class DbspNetCompilerTest(unittest.TestCase):
+    def test_conflicting_dml_emits_exact_signed_bag_differences(self):
+        import duckdb
+
+        adapter = get_adapter("dbspnet")
+        adapter._source = self.enterContext(duckdb.connect(":memory:"))
+        adapter._source.execute("CREATE TABLE changes(id INTEGER, value INTEGER)")
+        adapter._source.execute("INSERT INTO changes VALUES (1, 10), (1, 10), (2, 20)")
+        adapter._call = Mock()
+        adapter.apply_deltas([
+            "INSERT INTO changes VALUES (1, 10), (3, 30)",
+            "UPDATE changes SET value = 11 WHERE id = 1",
+            "DELETE FROM changes WHERE id = 3",
+        ], timeout_s=10)
+        records = adapter._call.call_args.kwargs["changes"]["changes"]
+        self.assertCountEqual(records, [
+            {"values": [1, 11], "weight": 1},
+            {"values": [1, 11], "weight": 1},
+            {"values": [1, 11], "weight": 1},
+            {"values": [1, 10], "weight": -1},
+            {"values": [1, 10], "weight": -1},
+        ])
+        self.assertEqual(adapter._source.execute("SELECT * FROM changes ORDER BY id").fetchall(),
+                         [(1, 11), (1, 11), (1, 11), (2, 20)])
 
 
 class FabricCompilerTest(unittest.TestCase):
