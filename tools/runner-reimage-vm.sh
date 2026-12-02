@@ -31,9 +31,10 @@ main() {
   # First boot runs cloud-init and the bootstrap with the scale set's expired token.
   timeout 1200 cloud-init status --wait >/dev/null 2>&1
   report "cloud_init=$(cloud-init status 2>/dev/null | awk '{print $2}')"
+  # runcmd queues the unit with --no-block, so it can still be inactive with a pending job.
   local i
   for i in $(seq 1 150); do
-    [[ $(unit_state "$UNIT") == activating ]] || break
+    [[ $(unit_state "$UNIT") == activating ]] || systemctl list-jobs --no-legend 2>/dev/null | grep -F "$UNIT" >/dev/null || break
     sleep 10
   done
   report "first_bootstrap=$(unit_state "$UNIT")"
