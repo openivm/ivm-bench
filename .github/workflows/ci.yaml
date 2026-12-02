@@ -10,6 +10,7 @@
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
+run-name: ${{ inputs.experiments_label_prefix && format('CI | {0}', inputs.experiments_label_prefix) || github.event.head_commit.message || 'CI' }}
 
 on:
   workflow_call:

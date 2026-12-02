@@ -33,7 +33,6 @@
       "compiler_bench/engines/duckdb_set_temp_directory",
       "compiler_bench/engines/duckdb_set_threads",
       "compiler_bench/engines/duckdb_use_ducklake",
-      "compiler_bench/engines/verify_probe_columns",
       "compiler_bench/engines/verify_projection_float",
       "dbt_server/services_ducklake_sources/attach_ducklake",
       "dbt_server/services_ducklake_sources/create_staging_cdc",
