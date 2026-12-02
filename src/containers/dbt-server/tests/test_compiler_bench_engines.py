@@ -8,6 +8,7 @@ test is the cheapest thing that would have caught it.
 """
 
 import io
+import json
 import os
 import sys
 import unittest
@@ -264,7 +265,7 @@ class FabricCompilerTest(unittest.TestCase):
         self.assertIn("REFRESH MATERIALIZED VIEW cb_mv_1", statements[3])
 
 
-class DuckDBOpenIVMWarningTest(unittest.TestCase):
+class DuckDBOpenIVMTest(unittest.TestCase):
     def _adapter_raising(self, message):
         adapter = DuckDBOpenIVMAdapter.__new__(DuckDBOpenIVMAdapter)
 
@@ -287,6 +288,17 @@ class DuckDBOpenIVMWarningTest(unittest.TestCase):
 
         with self.assertRaises(QueryFailed):
             adapter.create_mv("mv", "SELECT * FROM missing", timeout_s=10)
+
+    def test_reads_observed_mode_and_clears_the_archive_for_an_empty_refresh(self):
+        adapter = DuckDBOpenIVMAdapter()
+        adapter._corpus = Corpus(dialect="duckdb", engine=adapter.name, meta={"query_suite": "pairs"})
+        statement = {"stmt_order": 0, "sql": "DELETE FROM openivm_data_mv"}
+        output = [json.dumps([{**statement, "observed_refresh": "full"}]), ""]
+        with patch.object(adapter, "_run", side_effect=output):
+            self.assertEqual(adapter.observed_classification("mv", timeout_s=10), "full")
+            self.assertEqual(adapter.maintenance_statements(), [statement])
+            self.assertEqual(adapter.observed_classification("mv", timeout_s=10), "unknown")
+            self.assertEqual(adapter.maintenance_statements(), [])
 
 
 class SparkOpenIVMClassifyTest(unittest.TestCase):

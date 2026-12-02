@@ -559,8 +559,9 @@ class DuckDBOpenIVMAdapter(_DuckDBCliAdapter):
             [_sql(self.name, "duckdb_openivm_read_plan", mv_name=mv_name)],
             timeout_s=timeout_s, json_out=True,
         )
-        self._maintenance_statements = json.loads(out) if out.strip() else []
-        return UNKNOWN
+        rows = json.loads(out) if out.strip() else []
+        self._maintenance_statements = [{"stmt_order": row["stmt_order"], "sql": row["sql"]} for row in rows]
+        return (rows[0]["observed_refresh"] or UNKNOWN) if rows else UNKNOWN
 
     def maintenance_statements(self) -> Sequence[dict]:
         return getattr(self, "_maintenance_statements", ())
