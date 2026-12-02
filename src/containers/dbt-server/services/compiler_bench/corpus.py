@@ -36,6 +36,7 @@ ENGINE_DIALECTS: Dict[str, str] = {
     # RisingWave speaks PostgreSQL; the adapter strips the
     # length/precision type parameters its parser rejects.
     "risingwave": "postgres",
+    "materialize-emulator": "postgres",
 }
 
 

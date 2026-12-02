@@ -914,6 +914,10 @@ def get_adapter(engine: str) -> EngineAdapter:
         from services.compiler_bench.engines_risingwave import RisingWaveAdapter
 
         return RisingWaveAdapter()
+    if engine == "materialize-emulator":
+        from services.compiler_bench.engines_materialize import MaterializeAdapter
+
+        return MaterializeAdapter()
     from services.compiler_bench import engines_cloud
 
     adapter = engines_cloud.get_adapter(engine)

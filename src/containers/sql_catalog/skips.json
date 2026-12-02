@@ -2,10 +2,8 @@
   {
     "engine": "materialize-emulator",
     "category": "inline",
-    "reason": "Compiler-bench and Spark OpenIVM validation probes are not used by Materialize Emulator.",
+    "reason": "Materialize Emulator does not use this Spark OpenIVM validation probe.",
     "paths": [
-      "compiler_bench/engines/verify_probe_columns",
-      "compiler_bench/engines/verify_projection_float",
       "dbt_server/services_spark_openivm_validation/projection_continuous"
     ]
   },

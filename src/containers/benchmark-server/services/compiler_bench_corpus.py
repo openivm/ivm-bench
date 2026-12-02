@@ -81,6 +81,7 @@ ENGINE_DIALECTS: Dict[str, str] = {
     "fabric-openivm-jvm-35": "spark",
     "feldera": "feldera",
     "risingwave": "postgres",
+    "materialize-emulator": "postgres",
 }
 
 
