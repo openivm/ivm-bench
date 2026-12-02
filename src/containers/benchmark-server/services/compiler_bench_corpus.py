@@ -273,7 +273,7 @@ def tpcc_delta_pool(scale_factor: int, engine: str) -> List[str]:
         elif kind < 85:
             deltas.append(
                 _sql(
-                    engine, "tpcc_delta_insert_history", c=c, d=d,
+                    engine, "tpcc_delta_insert_history", c=c, d=d, w=w,
                     date="2026-01-01 00:00:00", amt=amt,
                 )
             )
@@ -379,7 +379,7 @@ def _read_pairs(queries: Sequence[CorpusQuery]) -> List[CorpusQuery]:
 # ---------------------------------------------------------------------------
 
 _TRANSLATE_MARKER = "__lpts_q__"
-_CORPUS_FORMAT_VERSION = 5
+_CORPUS_FORMAT_VERSION = 6
 
 
 class Translator:

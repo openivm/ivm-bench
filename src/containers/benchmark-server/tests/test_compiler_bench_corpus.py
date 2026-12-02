@@ -16,6 +16,7 @@ from services.compiler_bench_corpus import (  # noqa: E402
     _read_pairs,
     prepare,
     read_corpus,
+    tpcc_delta_pool,
 )
 
 
@@ -63,6 +64,17 @@ class ReadCorpusTest(unittest.TestCase):
             _cache_key(["duckdb"], query, "native", 1),
             _cache_key(["duckdb"], query, "native", 3),
         )
+
+
+    def test_sf3_history_inserts_use_a_warehouse_id_in_every_dialect(self):
+        for engine in ("duckdb-openivm", "spark-openivm", "databricks-enzyme", "feldera"):
+            with self.subTest(engine=engine):
+                deltas = tpcc_delta_pool(3, engine)
+                inserts = [sql for sql in deltas if sql.startswith("INSERT INTO HISTORY")]
+                self.assertEqual(len(inserts), 55)
+                for sql in inserts:
+                    self.assertRegex(sql, r"VALUES \(\d+, \d+, ([1-3]), \d+, \1,")
+                self.assertNotRegex("\n".join(deltas), r"\{[a-z_]+\}")
 
 
 class ResilientTranslationTest(unittest.TestCase):
