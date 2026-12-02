@@ -371,6 +371,23 @@ def build_models(manifest, checkpoint, *, full_refresh, batch_num, threads=None,
 def _build_model(executor, metadata, uid, node, known, state, by_relation, run_id,
                  full_refresh, timings):
     name = node.get("alias") or node["name"]
+    started = time.monotonic()
+    with PROGRESS_LOCK:
+        progress = LIVE_PROGRESS.get(run_id)
+        if progress is not None:
+            progress["events"][uid] = {"unique_id": uid, "name": name, "resource_type": "model",
+                                        "status": "running", "execution_time_s": None}
+    saved = maintain_model(executor, metadata, uid, node, known, state, by_relation, full_refresh=full_refresh, timings=timings)
+    _record_node(run_id, uid, node, time.monotonic() - started)
+    with PROGRESS_LOCK:
+        progress = LIVE_PROGRESS.get(run_id)
+        if progress is not None:
+            progress["events"][uid].update(status="success", execution_time_s=time.monotonic() - started)
+    return saved
+
+
+def maintain_model(executor, metadata, uid, node, known, state, by_relation, *, full_refresh, timings=None):
+    name = node.get("alias") or node["name"]
     public = relation(node)
     target = known[public]
     query = node.get("compiled_code") or node.get("compiled_sql")
@@ -381,12 +398,6 @@ def _build_model(executor, metadata, uid, node, known, state, by_relation, run_i
     mapping = {dep: "openivm_compile." + dep.split(".")[-1] for dep in deps}
     if len(set(mapping.values())) != len(mapping):
         raise RuntimeError(f"Ambiguous short source names in {uid}")
-    started = time.monotonic()
-    with PROGRESS_LOCK:
-        progress = LIVE_PROGRESS.get(run_id)
-        if progress is not None:
-            progress["events"][uid] = {"unique_id": uid, "name": name, "resource_type": "model",
-                                        "status": "running", "execution_time_s": None}
     if full_refresh:
         schemas = {dep.split(".")[-1]: metadata.read(executor, "schema", dep) for dep in deps}
         compiled = compiler({"operation": "compile", "name": name,
@@ -450,11 +461,6 @@ def _build_model(executor, metadata, uid, node, known, state, by_relation, run_i
                 # sql-catalog: exempt compiler output is generated per model and rewritten before execution.
                 executor.execute(remap_sql(sql, remote, paths, snapshots))
         saved["source_versions"] = ends
-    _record_node(run_id, uid, node, time.monotonic() - started)
-    with PROGRESS_LOCK:
-        progress = LIVE_PROGRESS.get(run_id)
-        if progress is not None:
-            progress["events"][uid].update(status="success", execution_time_s=time.monotonic() - started)
     return saved
 
 

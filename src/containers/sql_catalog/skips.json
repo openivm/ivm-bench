@@ -68,15 +68,6 @@
   {
     "engine": "databricks-openivm",
     "category": "inline",
-    "reason": "The engine does not use this Spark and DuckDB adapter verification probe.",
-    "paths": [
-      "compiler_bench/engines/verify_probe_columns",
-      "compiler_bench/engines/verify_projection_float"
-    ]
-  },
-  {
-    "engine": "databricks-openivm",
-    "category": "inline",
     "reason": "databricks-openivm does not use the Spark query-plan EXPLAIN FORMATTED command.",
     "paths": [
       "dbt_server/services_query_plans/explain_formatted"

@@ -49,6 +49,7 @@ class DatabricksEnzymeAdapter(EngineAdapter):
     """Run strict eligibility probes and collect observed AUTO refresh outcomes."""
 
     name = "databricks-enzyme"
+    source_sql_engine = "databricks-enzyme"
 
     def __init__(self) -> None:
         from services import databricks_enzyme_sources as src
@@ -101,7 +102,7 @@ class DatabricksEnzymeAdapter(EngineAdapter):
         except Exception:
             logger.debug("[%s] dropping connection failed", self.name, exc_info=True)
         try:
-            self._src._execute(_sql(self.name, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema))
+            self._src._execute(_sql(self.source_sql_engine, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema))
         except Exception:
             logger.warning("[%s] could not restore session schema", self.name, exc_info=True)
 
@@ -142,30 +143,30 @@ class DatabricksEnzymeAdapter(EngineAdapter):
     def setup(self, corpus: Corpus) -> None:
         self._corpus = corpus
         self._execute(
-            _sql(self.name, "databricks_create_schema", catalog=self._src.CATALOG, schema=self._schema),
+            _sql(self.source_sql_engine, "databricks_create_schema", catalog=self._src.CATALOG, schema=self._schema),
             timeout_s=120,
         )
-        self._execute(_sql(self.name, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema), timeout_s=60)
+        self._execute(_sql(self.source_sql_engine, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema), timeout_s=60)
         data_dir = self._upload_tpcc_data(corpus)
         for stmt in corpus.schema_ddl:
             table = _tpcc_table_names([stmt])[0]
             self._execute(_shared_sql(self.name, "spark_drop_table", table=self._fq(table)), timeout_s=300)
             # Row tracking is what makes Enzyme able to maintain a view
             # incrementally over this table at all.
-            prefix = _sql(self.name, "databricks_create_table_prefix", table=table)
-            qualified = _sql(self.name, "databricks_create_table_prefix", table=self._fq(table))
+            prefix = _sql(self.source_sql_engine, "databricks_create_table_prefix", table=table)
+            qualified = _sql(self.source_sql_engine, "databricks_create_table_prefix", table=self._fq(table))
             statement = stmt.replace(prefix, qualified, 1)
-            properties = _sql(self.name, "databricks_delta_properties")
+            properties = _sql(self.source_sql_engine, "databricks_delta_properties")
             self._execute(f"{statement} {properties}", timeout_s=600)
             self._execute(
-_sql(self.name, "databricks_insert_parquet", table=self._fq(table), path=f"{data_dir}/{table}.parquet"),
+_sql(self.source_sql_engine, "databricks_insert_parquet", table=self._fq(table), path=f"{data_dir}/{table}.parquet"),
                 timeout_s=1800,
             )
 
     def teardown(self) -> None:
         try:
             self._execute(
-_sql(self.name, "databricks_drop_schema", catalog=self._src.CATALOG, schema=self._schema),
+_sql(self.source_sql_engine, "databricks_drop_schema", catalog=self._src.CATALOG, schema=self._schema),
                 timeout_s=600,
             )
         except Exception:
@@ -1128,6 +1129,10 @@ _CLOUD_ADAPTERS = {
 
 
 def get_adapter(engine: str) -> Optional[EngineAdapter]:
+    if engine == "databricks-openivm":
+        from services.compiler_bench.engines_databricks_openivm import DatabricksOpenIVMAdapter
+
+        return DatabricksOpenIVMAdapter()
     if engine == "fabric-openivm-jvm-35":
         from services.compiler_bench.engines_fabric import FabricOpenIVMAdapter
 
