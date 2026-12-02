@@ -829,9 +829,8 @@ class SparkOpenIVMAdapter(_LivyAdapter):
 
     def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         self._maintenance_statements = []
-        # SHOW OPENIVM QUERY LOG carries a `mode` per view per refresh;
-        # FULL_REFRESH means the extension gave up on incremental maintenance
-        # (including when per-view compilation failed).
+        # Query-log mode distinguishes CREATE from REFRESH. The executed
+        # statement categories distinguish full recomputation from IVM.
         try:
             rows = self._rows(self._execute(_sql(self.name, "spark_openivm_query_log"), timeout_s=timeout_s))
         except (QueryFailed, EngineTimeout):
@@ -848,10 +847,12 @@ class SparkOpenIVMAdapter(_LivyAdapter):
              "category": row[6], "kind": row[7], "sql": row[9]}
             for row in matching if row[0] == refresh_id and len(row) > 9 and row[9]
         ]
-        modes = [str(row[5]).lower() for row in matching if row[0] == refresh_id]
-        if any("full" in mode for mode in modes):
+        categories = {row[6] for row in matching if row[0] == refresh_id and len(row) > 6}
+        if "full_refresh_stmt" in categories:
             return FULL
-        return INCREMENTAL
+        if categories & {"rewritten_stmt", "fused_view_delta_select"}:
+            return INCREMENTAL
+        return UNKNOWN
 
     def maintenance_statements(self) -> Sequence[dict]:
         return getattr(self, "_maintenance_statements", ())

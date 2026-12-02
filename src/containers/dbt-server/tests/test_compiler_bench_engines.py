@@ -324,6 +324,27 @@ class SparkOpenIVMClassifyTest(unittest.TestCase):
         self.assertEqual(self._classify(livy_response(["explain"], [])), UNKNOWN)
 
 
+    def test_spark_refresh_modes_come_from_executed_statement_categories(self):
+        def log_row(refresh, category, *, view="db.mv1", mode="refresh"):
+            return [refresh, view, "", 0, 0, mode, category, "select", 0, "SELECT 1"]
+
+        for categories, expected in (
+            (["original_query", "full_refresh_stmt"], FULL),
+            (["original_query", "rewritten_stmt"], INCREMENTAL),
+            (["original_query", "fused_view_delta_select"], INCREMENTAL),
+            (["rewritten_stmt", "full_refresh_stmt"], FULL),
+            (["original_query"], UNKNOWN),
+        ):
+            with self.subTest(categories=categories):
+                adapter = SparkOpenIVMAdapter.__new__(SparkOpenIVMAdapter)
+                logs = [log_row("old", "full_refresh_stmt"), log_row("create", "initial_load_ctas", mode="create")]
+                logs.extend(log_row("current", category) for category in categories)
+                logs.append(log_row("unrelated", "full_refresh_stmt", view="db.other"))
+                adapter._execute = lambda sql, *, timeout_s: livy_response([], logs)
+                self.assertEqual(adapter.observed_classification("mv1", timeout_s=10), expected)
+                self.assertEqual([stmt["category"] for stmt in adapter.maintenance_statements()], categories)
+
+
 class VerifyProbeTest(unittest.TestCase):
     def test_float_columns_are_rounded_and_others_are_not(self):
         probe = _verify_probe("mv", "SELECT 1", [("a", "INTEGER"), ("b", "DOUBLE")])
