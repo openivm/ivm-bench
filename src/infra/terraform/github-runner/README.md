@@ -22,6 +22,47 @@ it. This keeps the Bastion public IP's `FirstPartyUsage=/NonProd` tag and leaves
 existing subnet NSG attachment and NSG rules under Azure network management.
 Run plans through the wrapper so they use the same network configuration as apply.
 
+## Reimage runners without Terraform
+
+`tools/runner-reimage.ts` reimages the instances of one scale set one at a time,
+without touching the scale set model, so nothing else rolls out. For each instance it:
+
+1. Replaces the runner's custom labels with `runner-reimage-quarantine`, so no new
+   job is routed to it, and waits until it has held no job for a full minute.
+2. Reimages that instance only and waits until Azure reports it running and healthy.
+3. Mints a one-hour registration token for the canonical repository and passes it to
+   the instance as a protected parameter of a managed Run Command
+   (`tools/runner-reimage-vm.sh`), which pulls `ubuntu:22.04`, runs the host-network
+   Docker smoke, re-registers the runner with `--replace`, clears the token from
+   `/opt/gh-runner/runner.env` and repeats the smoke.
+4. Checks that GitHub lists the same runner name online, then restores its labels.
+
+Without `--execute` it only prints the verified plan:
+
+```bash
+cd tools
+npm run runner:reimage -- --vmss ivm-bench-vmss-runner             # preview
+npm run runner:reimage -- --vmss ivm-bench-vmss-runner --execute   # waits for busy runners
+npm run runner:reimage -- --vmss ivm-bench-vmss-runner --instance-ids 2 --execute
+```
+
+The subscription comes from `--subscription`, `AZURE_SUBSCRIPTION_ID`,
+`TF_SUBSCRIPTION_ID` in `.env` or the `az` default, and the repository from `--repo`,
+`GH_REPO` or the checkout's `origin`. The tool stops at the first instance that fails
+and leaves it quarantined; fix it, then rerun with
+`--instance-ids <id> --labels <labels>`. Evidence, without credentials, goes to
+`.logs/runner-reimage/<vmss>-<time>.jsonl`. It runs unattended once these credentials
+exist on the operator machine; they never reach the runners:
+
+- Azure: `az login`, a service principal or a managed identity with read access to
+  the scale set and the `virtualMachineScaleSets/virtualMachines/reimage/action` and
+  `virtualMachineScaleSets/virtualMachines/runCommands/*` actions, for example
+  Virtual Machine Contributor on the resource group.
+- GitHub: `gh auth login`, or `GH_TOKEN` / `GITHUB_TOKEN`, as a repository admin. A
+  fine-grained token needs Administration read and write plus Actions read; a classic
+  token needs `repo`.
+- Node.js 22.18 or later. The tool has no dependencies, so `npm ci` is not needed.
+
 ## Override VMSS sizing
 
 Set in `.env`:
