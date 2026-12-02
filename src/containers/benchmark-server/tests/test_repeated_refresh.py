@@ -7,22 +7,85 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 BENCHMARK_SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARK_SERVER))
 
-from models.config import BenchmarkConfig
+from models.config import BenchmarkConfig, ENGINE_COMPOSE_FILES
 from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, EngineResult
+from services import oat_runner
 from services.engine_runner import EngineRunner
 from services.oat_runner import apply_experiment_env, generate_results_csv
-from services.source_row_counts import collect_source_row_counts
+from services.source_row_counts import activate_refresh_cadence, collect_source_row_counts
 from services.orchestrator import Orchestrator
 from services.resource_calc import compute_engine_configs
 
 
 class RepeatedRefreshTest(unittest.TestCase):
+    def test_matched_preset_shares_source_settings_and_selects_each_cadence(self):
+        preset = BENCHMARK_SERVER / "experiments" / "sf10-matched-refresh-cadence.json"
+        inputs = parse_experiments_json(preset.read_text())
+        self.assertEqual([experiment.batch_count for experiment in inputs], [2, 6, 21])
+        self.assertEqual(len({Orchestrator._cadence_key(experiment) for experiment in inputs}), 1)
+        for experiment in inputs:
+            self.assertCountEqual(experiment.engines, ENGINE_COMPOSE_FILES)
+            self.assertEqual(experiment.schedule, "serial")
+        self.assertEqual(inputs[0].to_compose_env()["REFRESH_CADENCES"], "1,5,20")
+        for invalid in ([1, 5, 6], [1, 5, 5], [1, True, 5]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ExperimentInputs(repeated_refresh=True, refresh_count=1, refresh_cadences=invalid)
+
+    def test_switching_matched_cadences_keeps_one_initial_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            delta = Path(root).resolve()
+            (delta / "batch1").mkdir()
+            for count in (1, 5, 20):
+                variant = delta / f"cadence-{count}"
+                variant.mkdir()
+                (variant / "refresh-plan.json").write_text(json.dumps({"refresh_count": count}))
+                for batch in range(2, count + 2):
+                    (variant / f"batch{batch}").mkdir()
+            for count in (20, 1, 5):
+                activate_refresh_cadence(delta, count)
+                self.assertEqual(len(list(delta.glob("batch*"))), count + 1)
+                self.assertEqual(json.loads((delta / "refresh-plan.json").read_text())["refresh_count"], count)
+                self.assertEqual((delta / "batch2").resolve(), delta / f"cadence-{count}" / "batch2")
+                self.assertFalse((delta / "batch1").is_symlink())
+
+    def test_matched_sweep_prepares_once_and_starts_each_arm_fresh(self):
+        preset = BENCHMARK_SERVER / "experiments" / "sf10-matched-refresh-cadence.json"
+        with tempfile.TemporaryDirectory() as root:
+            orchestrator = Orchestrator(BenchmarkConfig(repo_dir=root))
+            orchestrator._experiments = parse_experiments_json(preset.read_text())
+            orchestrator._oat_run_id = "run"
+            for method in (
+                "_teardown_existing", "_pre_create_dirs", "_clean_mount", "_phase1_prep",
+                "_init_benchmark_run_record_from_config", "_apply_experiment", "_run_datagen",
+                "_record_source_row_counts", "_run_benchmark_repetitions", "_emit_spark_metrics",
+                "_save_benchmark_results", "_oat_write_per_experiment_imgs", "_persist_oat_experiment_row",
+            ):
+                setattr(orchestrator, method, Mock())
+            with (
+                patch.object(oat_runner, "disk_check_ok", return_value=(True, 90)),
+                patch.object(oat_runner, "disk_check_pct_free", return_value=90),
+                patch.object(oat_runner, "disk_cleanup_after_experiment") as cleanup,
+                patch.object(oat_runner, "write_per_experiment_outputs"),
+                patch("services.orchestrator.activate_refresh_cadence") as activate,
+            ):
+                orchestrator._phase0_one_time_prep(orchestrator._experiments)
+                for idx, experiment in enumerate(orchestrator._experiments):
+                    orchestrator._run_one_oat_experiment(idx, experiment, 10)
+            delta = Path(root) / "mount/raw/10/delta"
+            orchestrator._phase1_prep.assert_called_once()
+            orchestrator._run_datagen.assert_called_once_with(0, initial_horizon=53)
+            self.assertEqual(activate.call_args_list, [call(delta, count) for count in (1, 5, 20)])
+            self.assertEqual(orchestrator._run_benchmark_repetitions.call_count, 3)
+            self.assertEqual(orchestrator._teardown_existing.call_count, 4)
+            self.assertEqual([entry.kwargs["keep_raw"] for entry in cleanup.call_args_list],
+                             [True, True, False])
+
     def test_extended_spark_profile_includes_post_batch_without_widening_timed_window(self):
         from services.spark_metrics import _write_extended_profile
 
@@ -189,6 +252,7 @@ class RepeatedRefreshTest(unittest.TestCase):
     def test_runner_initializes_once_and_keeps_all_refresh_results(self):
         runner = EngineRunner.__new__(EngineRunner)
         runner._config = BenchmarkConfig(repeated_refresh=True, refresh_count=4)
+        runner._built_engine_images = set()
         runner._engine = Mock(name="spark")
         runner._engine.name = "spark"
         runner._parallel = False
@@ -206,6 +270,9 @@ class RepeatedRefreshTest(unittest.TestCase):
         runner.run()
         runner._batch_loader_init.assert_called_once()
         self.assertEqual([call.args[0] for call in runner._run_batch.call_args_list], [1, 2, 3, 4, 5])
+        runner.run()
+        runner._engine_mgr.build.assert_called_once()
+        self.assertEqual(runner._up_with_retry.call_count, 2)
         self.assertEqual(len(runner.result.batches), 5)
 
     def test_artifacts_keep_rounds_above_three(self):

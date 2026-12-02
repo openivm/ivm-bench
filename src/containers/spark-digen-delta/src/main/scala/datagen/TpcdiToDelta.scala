@@ -151,10 +151,12 @@ object TpcdiToDelta {
     }
     val spark = sparkBuilder.getOrCreate()
 
+    val cadences = sys.env.getOrElse("REFRESH_CADENCES", "").split(",").filter(_.nonEmpty).map(_.toInt).toSeq
     val refresh = if (repeated) Some(new RepeatedRefresh(
       spark, deltaPath, augmented, horizon,
       sys.env.getOrElse("REFRESH_COUNT", "20").toInt,
       BigDecimal(sys.env.getOrElse("REFRESH_PCT", "1")),
+      cadences,
     )) else None
 
     def augmentedBatch(df: DataFrame, eventColumn: String, batch: Int): DataFrame = {
@@ -899,16 +901,21 @@ object TpcdiToDelta {
         manifest(key) = identity
       }
 
+      def writeIcebergBatches(directory: File, namespacePrefix: String): Unit = {
+        Option(directory.listFiles()).getOrElse(Array.empty[File])
+          .filter(f => f.isDirectory && !Files.isSymbolicLink(f.toPath) && f.getName.matches("batch[0-9]+"))
+          .sortBy(_.getName)
+          .foreach { batch =>
+            Option(batch.listFiles()).getOrElse(Array.empty[File])
+              .filter(f => f.isDirectory && deltaExists(f.getAbsolutePath))
+              .sortBy(_.getName)
+              .foreach(f => writeIceberg(f, namespacePrefix + batch.getName, f.getName))
+          }
+      }
+
       val root = new File(deltaPath)
-      Option(root.listFiles()).getOrElse(Array.empty[File])
-        .filter(f => f.isDirectory && f.getName.matches("batch[0-9]+"))
-        .sortBy(_.getName)
-        .foreach { batch =>
-          Option(batch.listFiles()).getOrElse(Array.empty[File])
-            .filter(f => f.isDirectory && deltaExists(f.getAbsolutePath))
-            .sortBy(_.getName)
-            .foreach(f => writeIceberg(f, batch.getName, f.getName))
-        }
+      writeIcebergBatches(root, "")
+      cadences.foreach(count => writeIcebergBatches(new File(root, s"cadence-$count"), s"cadence${count}_"))
       val audit = new File(root, "audit")
       if (deltaExists(audit.getAbsolutePath)) writeIceberg(audit, "common", "audit")
       val tempManifest = new File(deltaPath, ".iceberg-snapshots.json.tmp")

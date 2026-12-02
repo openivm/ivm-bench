@@ -5,10 +5,29 @@ from __future__ import annotations
 import json
 import math
 import os
+from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 GENERATION_MANIFEST = ".generation-complete"
 GENERATION_FORMAT = "tpc-di-gen/v1"
+
+
+def activate_refresh_cadence(delta_dir: Path, refresh_count: int) -> None:
+    """Expose one immutable cadence under the batch paths used by every engine."""
+    variant = Path(f"cadence-{refresh_count}")
+    names = [f"batch{batch}" for batch in range(2, refresh_count + 2)]
+    plan_name = "refresh-plan.json"
+    if not (delta_dir / variant / plan_name).is_file() or any(
+        not (delta_dir / variant / name).is_dir() for name in names
+    ):
+        raise ValueError(f"incomplete prepared cadence {refresh_count} at {delta_dir}")
+    for path in [*delta_dir.glob("batch*"), delta_dir / plan_name]:
+        if path.is_symlink():
+            path.unlink()
+    for name in [*names, plan_name]:
+        (delta_dir / name).symlink_to(variant / name, target_is_directory=(name != plan_name))
+
+
 # Generated source file (as recorded by tpc-di-gen) -> Delta table it loads.
 SOURCE_TABLES = {
     "Date.txt": "date", "Time.txt": "time", "Industry.txt": "industry",

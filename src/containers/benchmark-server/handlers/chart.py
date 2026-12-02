@@ -113,6 +113,7 @@ def generate_chart_png(
     stats_dir: Optional[str] = None,
     repeated_refresh: bool = False,
     refresh_pct: str = "1",
+    matched_cadence: bool = False,
 ) -> Optional[bytes]:
     """Generate the scale-factor PNG chart.
 
@@ -354,8 +355,12 @@ def generate_chart_png(
             ax.set_yticks(y_positions)
             ax.set_yticklabels(table_names, fontsize=8)
             ax.invert_yaxis()
-            if repeated_refresh:
-                batch_label = "initial load" if batch == 1 else f"{refresh_pct}% of current source rows"
+            if repeated_refresh and batch == 1:
+                batch_label = "initial load"
+            elif matched_cadence:
+                batch_label = "matched insert stream"
+            elif repeated_refresh:
+                batch_label = f"{refresh_pct}% of current source rows"
             else:
                 batch_label = f"{batch_pcts.get(batch, '?')}%"
             ax.set_title(
@@ -503,7 +508,9 @@ def generate_chart_png(
         for b in batches if batch_pcts.get(b)
     ]
     pct_label = f" ({', '.join(pct_parts)})" if pct_parts else ""
-    if repeated_refresh:
+    if matched_cadence:
+        pct_label = " (initial load; matched insert stream)"
+    elif repeated_refresh:
         pct_label = f" (initial load; refresh={refresh_pct}% of current source rows, compounded)"
     fig.suptitle(
         f"dbt Model Execution Time by Engine (SF={sf}{pct_label})",
@@ -1276,6 +1283,7 @@ def chart():
         stats_dir=stats_dir,
         repeated_refresh=os.environ.get("REPEATED_REFRESH", "0") == "1",
         refresh_pct=os.environ.get("REFRESH_PCT", "1"),
+        matched_cadence=bool(os.environ.get("REFRESH_CADENCES", "")),
     )
     if png_data is None:
         return jsonify({"error": "No result files found"}), 404

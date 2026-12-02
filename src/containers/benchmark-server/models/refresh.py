@@ -13,6 +13,7 @@ def refresh_env(config):
         "TPCDI_WORKLOAD": config.workload,
         "REFRESH_COUNT": str(config.refresh_count),
         "REFRESH_PCT": str(config.refresh_pct),
+        "REFRESH_CADENCES": ",".join(map(str, config.refresh_cadences)),
     }
 
 
@@ -32,6 +33,17 @@ def validate_refresh(config):
         raise ValueError("refresh_count must be an integer >= 1")
     config.refresh_count = count
     config.refresh_pct = str(pct)
+    cadences = config.refresh_cadences
+    if not isinstance(cadences, (list, tuple)) or any(type(n) is not int or n < 1 for n in cadences):
+        raise ValueError("refresh_cadences must be a list of positive integers")
+    config.refresh_cadences = tuple(sorted(cadences))
+    if cadences and (
+        not config.repeated_refresh
+        or count not in cadences
+        or len(set(cadences)) != len(cadences)
+        or any(max(cadences) % n for n in cadences)
+    ):
+        raise ValueError("refresh_cadences requires repeated refreshes with distinct counts that divide the largest count")
     if config.repeated_refresh:
         if any(Decimal(str(getattr(config, field))) != 0 for field in (
             "batch_2_update_pct", "batch_2_delete_pct", "batch_3_update_pct", "batch_3_delete_pct",

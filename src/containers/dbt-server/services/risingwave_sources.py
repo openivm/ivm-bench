@@ -386,11 +386,19 @@ def _mutation_statements(batch_num: int) -> tuple[list[str], list[dict]]:
 
 
 def append_sources(batch_num: int, flush: bool = True) -> dict:
-    specs = [
-        LoadSpec(f"staging_{table}", f"batch{batch_num}", table)
-        for table in STAGING_CATEGORY_A + STAGING_CATEGORY_B
-        if _source_path(batch_num, table).exists()
-    ]
+    batch = f"batch{batch_num}"
+    tables = STAGING_CATEGORY_A + STAGING_CATEGORY_B
+    if os.environ.get("REFRESH_CADENCES"):
+        batch = f"cadence{int(os.environ['REFRESH_COUNT'])}_{batch}"
+        with (RAW_DELTA_DIR / "refresh-plan.json").open(encoding="utf-8") as handle:
+            rounds = json.load(handle)["rounds"]
+        if not 2 <= batch_num <= len(rounds) + 1:
+            raise ValueError(f"Unknown matched-cadence batch: {batch_num}")
+        planned = rounds[batch_num - 2]["tables"]
+        tables = [table for table in tables if planned.get(table, {}).get("inserted_rows", 0)]
+    else:
+        tables = [table for table in tables if _source_path(batch_num, table).exists()]
+    specs = [LoadSpec(f"staging_{table}", batch, table) for table in tables]
     mutation_stmts, mutations = _mutation_statements(batch_num)
     if mutation_stmts:
         conn = _connect()

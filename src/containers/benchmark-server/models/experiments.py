@@ -276,6 +276,8 @@ class ExperimentInputs:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    refresh_cadences: tuple[int, ...] = ()
+    refresh_horizon: int = 2
     # Legacy three-batch mode: positive values accumulate extended daily data.
     batch_2_days: int = 0
     batch_1_pct: str = "100"
@@ -300,6 +302,8 @@ class ExperimentInputs:
 
     def __post_init__(self):
         validate_refresh(self)
+        if type(self.refresh_horizon) is not int or not 2 <= self.refresh_horizon <= 1200:
+            raise ValueError("refresh_horizon must be an integer between 2 and 1200")
         if self.databricks_dbt_threads is not None:
             threads = self.databricks_dbt_threads
             if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
@@ -358,6 +362,8 @@ class ExperimentInputs:
             "workload": self.workload,
             "refresh_count": self.refresh_count,
             "refresh_pct": self.refresh_pct,
+            "refresh_cadences": list(self.refresh_cadences),
+            "refresh_horizon": self.refresh_horizon,
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
             "batch_1_pct": self.batch_1_pct,
@@ -542,6 +548,8 @@ class ExperimentInputs:
             workload=str(d.get("workload", base.workload)),
             refresh_count=d.get("refresh_count", base.refresh_count),
             refresh_pct=str(d.get("refresh_pct", base.refresh_pct)),
+            refresh_cadences=d.get("refresh_cadences", base.refresh_cadences),
+            refresh_horizon=d.get("refresh_horizon", base.refresh_horizon),
             scale_factor=int(d.get("scale_factor", base.scale_factor)),
             batch_2_days=int(d.get("batch_2_days", base.batch_2_days)),
             batch_1_pct=_pct("batch_1_pct", base.batch_1_pct),

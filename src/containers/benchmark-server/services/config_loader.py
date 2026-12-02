@@ -28,6 +28,7 @@ def load_config() -> BenchmarkConfig:
         workload=os.environ.get("TPCDI_WORKLOAD", "standard"),
         refresh_count=os.environ.get("REFRESH_COUNT", "20"),
         refresh_pct=os.environ.get("REFRESH_PCT", "1"),
+        refresh_cadences=tuple(map(int, filter(None, os.environ.get("REFRESH_CADENCES", "").split(",")))),
         scale_factor=int(os.environ.get("SCALE_FACTOR", "3")),
         benchmark_runs=int(os.environ.get("BENCHMARK_RUNS", "1")),
         batch_2_days=int(os.environ.get("TPCDI_BATCH_2_DAYS", "0")),

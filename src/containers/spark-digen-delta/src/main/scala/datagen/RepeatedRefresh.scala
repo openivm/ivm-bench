@@ -16,8 +16,13 @@ import scala.collection.mutable
 class RepeatedRefresh(
     spark: SparkSession, deltaPath: String, augmented: Boolean,
     horizon: Int, refreshCount: Int, refreshPct: BigDecimal,
+    cadences: Seq[Int] = Seq.empty,
 ) {
   require(refreshCount >= 1 && refreshPct > 0)
+  private val referenceCount = if (cadences.isEmpty) refreshCount else cadences.max
+  require(cadences.forall(n => n > 0 && referenceCount % n == 0) &&
+    cadences.distinct.size == cadences.size && (cadences.isEmpty || cadences.contains(refreshCount)))
+  private val planFile = new File(deltaPath, if (cadences.isEmpty) "refresh-plan.json" else "cadence-plan.json")
   private val initial = mutable.LinkedHashMap.empty[String, DataFrame]
   private val streams = mutable.ArrayBuffer.empty[DataFrame]
   private val schemas = mutable.LinkedHashMap.empty[String, StructType]
@@ -81,28 +86,30 @@ class RepeatedRefresh(
     )
   }
 
-  private def save(df: DataFrame, batch: Int, table: String): Unit = {
-    val path = if (table == "audit" && batch == 1) s"$deltaPath/audit"
-      else s"$deltaPath/batch$batch/$table"
+  private def save(df: DataFrame, batch: Int, table: String, root: String = deltaPath): Unit = {
+    val path = if (table == "audit" && batch == 1) s"$root/audit"
+      else s"$root/batch$batch/$table"
     df.write.format("delta").option("delta.enableChangeDataFeed", "true")
       .mode("overwrite").save(path)
   }
 
-  private def manifest(value: Any): Unit = {
+  private def manifest(file: File, value: Any): Unit = {
     val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
     mapper.registerModule(com.fasterxml.jackson.module.scala.DefaultScalaModule)
-    new File(deltaPath).mkdirs()
-    val writer = new PrintWriter(s"$deltaPath/refresh-plan.json")
+    file.getParentFile.mkdirs()
+    val writer = new PrintWriter(file)
     try writer.println(mapper.writeValueAsString(value)) finally writer.close()
   }
 
   def write(): Unit = {
-    val planFile = new File(deltaPath, "refresh-plan.json")
     if (planFile.isFile) {
-      val plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(planFile)
+      val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+      val plan = mapper.readTree(planFile)
       if (plan.get("status").asText() == "ready") {
         require(plan.get("workload").asText() == (if (augmented) "databricks" else "standard") &&
-          plan.get("refresh_count").asInt() == refreshCount &&
+          plan.get("refresh_count").asInt() == referenceCount &&
+          (cadences.isEmpty || plan.path("refresh_cadences") ==
+            mapper.readTree(cadences.sorted.mkString("[", ",", "]"))) &&
           BigDecimal(plan.get("refresh_pct").asText()) == refreshPct,
           "refresh configuration changed; use a fresh DELTA_PATH")
         // DuckLake loads physical Parquet files, so Delta overwrite would
@@ -118,7 +125,7 @@ class RepeatedRefresh(
       table -> (if (unloadedInitial(table)) 0L else df.count())
     }.toMap
     val initialRows = initialCounts.values.sum
-    val budgets = RepeatedRefresh.budgets(initialRows, refreshCount, refreshPct)
+    val budgets = RepeatedRefresh.budgets(initialRows, referenceCount, refreshPct)
     val needed = budgets.foldLeft(0L)(Math.addExact)
     require(streams.nonEmpty, "generator produced no incremental tables")
     val pool = streams.reduce(_.unionByName(_)).persist(StorageLevel.DISK_ONLY)
@@ -126,8 +133,9 @@ class RepeatedRefresh(
       val available = pool.count()
       val base = Map[String, Any](
         "workload" -> (if (augmented) "databricks" else "standard"),
-        "refresh_count" -> refreshCount, "refresh_pct" -> refreshPct.toString,
-        "growth_target" -> (BigDecimal(1) + refreshPct / 100).pow(refreshCount).toString,
+        "refresh_count" -> referenceCount, "refresh_pct" -> refreshPct.toString,
+        "refresh_cadences" -> cadences.sorted,
+        "growth_target" -> (BigDecimal(1) + refreshPct / 100).pow(referenceCount).toString,
         "generator_incremental_batches" -> horizon,
         "initial_rows" -> initialRows, "initial_tables" -> initialCounts,
         "available_insert_rows" -> available, "required_insert_rows" -> needed,
@@ -138,7 +146,7 @@ class RepeatedRefresh(
         require(nativeRows > 0, "generator produced no native incremental rows")
         val extra = (BigDecimal(needed - available) * horizon / nativeRows)
           .setScale(0, BigDecimal.RoundingMode.CEILING).bigDecimal.intValueExact() + 1
-        manifest(base ++ Map("status" -> "needs_more_data", "next_horizon" -> (horizon + extra)))
+        manifest(planFile, base ++ Map("status" -> "needs_more_data", "next_horizon" -> (horizon + extra)))
         println(s"=== Reservoir insufficient: $available available, $needed required ===")
         return
       }
@@ -151,45 +159,66 @@ class RepeatedRefresh(
       try {
         ranked.count()
         initial.foreach { case (table, df) => save(df, 1, table) }
-        var current = initialCounts
-        var offset = 0L
-        val rounds = budgets.zipWithIndex.map { case (budget, index) =>
-          val slice = ranked.filter(col("position") >= offset && col("position") < offset + budget)
-          val inserts = slice.groupBy("table").count().collect()
-            .map(row => row.getString(0) -> row.getLong(1)).toMap
-          schemas.foreach { case (table, schema) =>
-            val rows = slice.filter(col("table") === table)
-              .select(from_json(col("payload"), schema).alias("row")).select("row.*")
-            // Empty tables are required by cloud loaders for every payload.
-            save(rows, index + 2, table)
+        if (cadences.isEmpty) {
+          val rounds = writeRounds(ranked, budgets, initialCounts, deltaPath)
+          manifest(planFile, base ++ Map("status" -> "ready", "rounds" -> rounds))
+        } else {
+          cadences.sorted.foreach { count =>
+            val root = s"$deltaPath/cadence-$count"
+            val rounds = writeRounds(ranked, RepeatedRefresh.coarsen(budgets, count), initialCounts, root)
+            manifest(new File(root, "refresh-plan.json"),
+              base ++ Map("status" -> "ready", "refresh_count" -> count, "rounds" -> rounds))
           }
-          val before = current
-          current = (initialCounts.keySet ++ schemas.keySet).map { table =>
-            table -> (current.getOrElse(table, 0L) + inserts.getOrElse(table, 0L))
-          }.toMap
-          val tables = current.keys.toSeq.sorted.map { table =>
-            val counts = Map(
-              "initial_rows" -> initialCounts.getOrElse(table, 0L),
-              "before_rows" -> before.getOrElse(table, 0L),
-              "inserted_rows" -> inserts.getOrElse(table, 0L),
-              "resulting_rows" -> current(table),
-            )
-            println(s"[refresh] round=${index + 1} table=$table initial=${counts("initial_rows")} " +
-              s"before=${counts("before_rows")} inserted=${counts("inserted_rows")} resulting=${counts("resulting_rows")}")
-            table -> counts
-          }.toMap
-          offset += budget
-          Map[String, Any]("round" -> (index + 1), "batch_num" -> (index + 2),
-            "before_rows" -> before.values.sum, "inserted_rows" -> budget,
-            "resulting_rows" -> current.values.sum, "tables" -> tables)
+          manifest(planFile, base + ("status" -> "ready"))
         }
-        manifest(base ++ Map("status" -> "ready", "rounds" -> rounds))
       } finally ranked.unpersist()
     } finally pool.unpersist()
+  }
+
+  private def writeRounds(
+      ranked: DataFrame, budgets: Seq[Long], initialCounts: Map[String, Long], root: String,
+  ): Seq[Map[String, Any]] = {
+    var current = initialCounts
+    var offset = 0L
+    budgets.zipWithIndex.map { case (budget, index) =>
+      val slice = ranked.filter(col("position") >= offset && col("position") < offset + budget)
+      val inserts = slice.groupBy("table").count().collect()
+        .map(row => row.getString(0) -> row.getLong(1)).toMap
+      schemas.foreach { case (table, schema) =>
+        val rows = slice.filter(col("table") === table)
+          .select(from_json(col("payload"), schema).alias("row")).select("row.*")
+        // Empty tables are required by cloud loaders for every payload.
+        save(rows, index + 2, table, root)
+      }
+      val before = current
+      current = (initialCounts.keySet ++ schemas.keySet).map { table =>
+        table -> (current.getOrElse(table, 0L) + inserts.getOrElse(table, 0L))
+      }.toMap
+      val tables = current.keys.toSeq.sorted.map { table =>
+        val counts = Map(
+          "initial_rows" -> initialCounts.getOrElse(table, 0L),
+          "before_rows" -> before.getOrElse(table, 0L),
+          "inserted_rows" -> inserts.getOrElse(table, 0L),
+          "resulting_rows" -> current(table),
+        )
+        println(s"[refresh] round=${index + 1} table=$table initial=${counts("initial_rows")} " +
+          s"before=${counts("before_rows")} inserted=${counts("inserted_rows")} resulting=${counts("resulting_rows")}")
+        table -> counts
+      }.toMap
+      offset += budget
+      Map[String, Any]("round" -> (index + 1), "batch_num" -> (index + 2),
+        "before_rows" -> before.values.sum, "inserted_rows" -> budget,
+        "resulting_rows" -> current.values.sum, "tables" -> tables)
+    }
   }
 }
 
 object RepeatedRefresh {
+  def coarsen(budgets: Seq[Long], count: Int): Seq[Long] = {
+    require(count > 0 && budgets.nonEmpty && budgets.size % count == 0)
+    budgets.grouped(budgets.size / count).map(_.foldLeft(0L)(Math.addExact)).toSeq
+  }
+
   /** Round up to whole rows once per refresh, then compound actual source rows.
     * Static tables contribute to the denominator and never receive inserts.
     */

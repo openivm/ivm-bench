@@ -65,6 +65,24 @@ percentage/day knobs are replaced by this mode's row budgets; mutation knobs
 must remain zero. With `repeated_refresh` omitted, the existing three-batch
 behavior is unchanged.
 
+#### Matched refresh cadence
+
+Run `src/containers/benchmark-server/experiments/sf10-matched-refresh-cadence.json`
+as one OAT sweep. It compares 1, 5, and 20 refreshes at SF10. The shared source
+preparation ranks one insert stream and uses 20 compounded 1% refreshes to
+set the total inserted rows. The five-refresh arm combines consecutive
+groups of four reference refreshes. The one-refresh arm combines all twenty.
+All arms use the same initial data and insert the same rows. The engine
+starts fresh for each arm and retains its state between that arm's refreshes.
+
+`refresh_cadences` lists the counts to prepare together. Each count divides the
+largest, which sets the reference schedule. Set `refresh_count` to the arm
+each experiment should execute. Consecutive experiments with matching source
+settings reuse the prepared inputs and the sweep builds its engine images once.
+The preset starts the native generator at the previously measured 53-day
+horizon via `refresh_horizon`. The usual sizing check can extend the horizon
+if the generated reservoir is insufficient.
+
 Repeated Databricks runs partition `fact_market_history` by `sk_date_id`.
 Its SF10 output has 190 million rows and otherwise occupies one highly
 compressed file; date partitions spread that materialization across smaller

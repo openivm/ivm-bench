@@ -47,6 +47,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         runner._override_file = None
         runner._batch_override_file = None
         runner._engine_mgr = Mock()
+        runner._built_engine_images = None
         runner._compiler_bench_enabled = Mock(return_value=False)
         runner._run_materialize_emulator = Mock(side_effect=requests.Timeout("fence timed out"))
         for name in (
@@ -91,6 +92,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
             value._storage_barrier = None
             value._override_file = value._batch_override_file = None
             value._engine_mgr = Mock()
+            value._built_engine_images = None
             value._compiler_bench_enabled = Mock(return_value=False)
             for method in (
                 "_emit", "_batch_loader_init", "_batch_loader_append", "_up_with_retry",
@@ -276,7 +278,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         engine_runner.side_effect = [failed_runner, successful_runner]
 
         orchestrator = Orchestrator.__new__(Orchestrator)
-        orchestrator._config = SimpleNamespace(engines=["failed", "successful"])
+        orchestrator._config = SimpleNamespace(engines=["failed", "successful"], refresh_cadences=())
         orchestrator._result = BenchmarkResult()
         orchestrator._benchmark_id = "test"
 

@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from models.config import BenchmarkConfig, is_cloud_engine
@@ -25,7 +26,7 @@ from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, BenchmarkResult, EngineResult
 from services import oat_runner
 from services.source_row_counts import (
-    collect_source_row_counts, load_generation_manifest, validate_against_manifest,
+    activate_refresh_cadence, collect_source_row_counts, load_generation_manifest, validate_against_manifest,
 )
 from services.db import DB_LOCK, get_db
 from services.docker_manager import DockerManager
@@ -129,6 +130,7 @@ class Orchestrator:
         # _run_oat checks this after every experiment and aborts the sweep
         # immediately — a single MV-correctness diff is unrecoverable.
         self._oat_fatal_validation_error: Optional[str] = None
+        self._prepared_cadence = None
         self._current_source_row_counts: Optional[Dict[str, Any]] = None
 
     @property
@@ -258,6 +260,7 @@ class Orchestrator:
             "workload": self._config.workload,
             "refresh_count": self._config.refresh_count,
             "refresh_pct": self._config.refresh_pct,
+            "refresh_cadences": list(self._config.refresh_cadences),
             "batch_1_pct": self._config.batch_1_pct,
             "batch_2_pct": self._config.batch_2_pct,
             "batch_2_days": self._config.batch_2_days,
@@ -515,7 +518,7 @@ class Orchestrator:
 
         self.emit("=== Phase 1: Complete ===")
 
-    def _run_datagen(self, exp_idx: Optional[int] = None) -> None:
+    def _run_datagen(self, exp_idx: Optional[int] = None, *, initial_horizon: int = 2) -> None:
         """Run TPC-DI data generation (idempotent)."""
         self.emit("  [datagen] Building images")
         repo = self._config.repo_dir
@@ -538,7 +541,7 @@ class Orchestrator:
         with self._heartbeat("datagen/build"):
             mgr.build(["tpc-di-gen", "spark-digen-delta"])
 
-        horizon = 2
+        horizon = initial_horizon if self._config.repeated_refresh else 2
         initial_tables = None
         while True:
             mgr.update_env({"DIGEN_INCREMENTAL_BATCHES": str(horizon)})
@@ -594,8 +597,8 @@ class Orchestrator:
                             logger.warning("Could not preserve %s: %s", generator_log, exc)
             if not self._config.repeated_refresh:
                 break
-            plan_path = os.path.join(repo, "mount", "raw", str(self._config.scale_factor),
-                                     "delta", "refresh-plan.json")
+            plan_name = "cadence-plan.json" if self._config.refresh_cadences else "refresh-plan.json"
+            plan_path = os.path.join(repo, "mount", "raw", sf, "delta", plan_name)
             with open(plan_path, encoding="utf-8") as plan_file:
                 plan = json.load(plan_file)
             if initial_tables is None:
@@ -648,6 +651,12 @@ class Orchestrator:
                 str(batch): "100" if batch == 1 else inputs.refresh_pct
                 for batch in range(1, self._config.batch_count + 1)
             }
+            if inputs.refresh_cadences:
+                # The configured percentage applies to each reference round.
+                for round_ in refresh_plan["rounds"]:
+                    counts["configured_insert_pct"][str(round_["batch_num"])] = (
+                        f"{100 * round_['inserted_rows'] / round_['before_rows']:.8g}"
+                    )
             for refresh in counts["refresh_plan"]["rounds"]:
                 for table, rows in refresh["tables"].items():
                     self.emit(
@@ -1256,7 +1265,10 @@ class Orchestrator:
         failed = []
         for name in self._config.engines:
             ec = engine_configs[name]
-            runner = EngineRunner(self._config, ec, self.emit, self._benchmark_id)
+            runner = EngineRunner(
+                self._config, ec, self.emit, self._benchmark_id,
+                built_engine_images=self._cadence_engine_images if self._config.refresh_cadences else None,
+            )
             try:
                 result = runner.run()
             except OpenIvmValidationError as e:
@@ -1307,6 +1319,7 @@ class Orchestrator:
                     self.emit,
                     self._benchmark_id,
                     storage_barrier=storage_barrier,
+                    built_engine_images=self._cadence_engine_images if self._config.refresh_cadences else None,
                 )
                 runners[name] = runner
                 futures[pool.submit(runner.run)] = (name, runner)
@@ -1531,6 +1544,8 @@ class Orchestrator:
         """
         # Compute union of engines so phase1 includes all relevant builds.
         union_engines: List[str] = []
+        self._prepared_cadence = None
+        self._cadence_engine_images: set[str] = set()
         for inp in experiments:
             for e in inp.engines:
                 if e not in union_engines:
@@ -1551,7 +1566,7 @@ class Orchestrator:
             first = experiments[0]
             self._config.scale_factor = first.scale_factor
             self._pre_create_dirs()
-            # Builds only — no datagen here. Each experiment runs its own datagen.
+            # Build shared libraries and the batch loader before preparing sources.
             # The compiler-bench decision comes from the experiments themselves:
             # per-experiment env is applied later, in the loop.
             self._phase1_prep(
@@ -1587,6 +1602,10 @@ class Orchestrator:
 
         ok, pct_free = oat_runner.disk_check_ok(repo, min_free_pct)
         if not ok:
+            if self._prepared_cadence:
+                oat_runner.disk_cleanup_after_experiment(repo, self._prepared_cadence[0], (), emit=self.emit)
+                self._prepared_cadence = None
+                self._cadence_engine_images.clear()
             self.emit(f"  [oat-disk-guard] only {pct_free:.1f}% free (need ≥{min_free_pct:.1f}%) — SKIPPING")
             exp_dict = oat_runner.build_per_experiment_dict(
                 exp_idx=exp_idx, inputs=inputs, result=None,
@@ -1604,6 +1623,8 @@ class Orchestrator:
         status = "completed"
         error: Optional[str] = None
         ran_cleanup = False
+        cadence_key = None
+        cadence_ready = False
         # Initialise the per-experiment result holder BEFORE any operation
         # that can raise — otherwise a failure in `_apply_experiment` /
         # `_init_benchmark_run_record_from_config` would leave the previous
@@ -1631,7 +1652,15 @@ class Orchestrator:
             elif self._compiler_bench_enabled():
                 self.emit("  [datagen] Skipped: compiler-bench uses its own TPC-C data")
             else:
-                self._run_datagen(exp_idx)
+                cadence_key = self._cadence_key(inputs)
+                if cadence_key is None or self._prepared_cadence != cadence_key:
+                    self._prepared_cadence = None
+                    self._run_datagen(exp_idx, initial_horizon=inputs.refresh_horizon)
+                else:
+                    self.emit("  [datagen] Reusing matched-cadence sources")
+                if cadence_key is not None:
+                    delta_dir = Path(repo) / "mount" / "raw" / str(inputs.scale_factor) / "delta"
+                    activate_refresh_cadence(delta_dir, inputs.refresh_count)
                 self._record_source_row_counts(exp_idx, inputs)
 
             # Re-check disk AFTER datagen. SF=1000 may blow the threshold
@@ -1643,6 +1672,8 @@ class Orchestrator:
                     f"disk_free {post_dg_pct:.1f}% < {min_free_pct:.1f}% after datagen — "
                     f"aborting experiment to keep host alive"
                 )
+            self._prepared_cadence = cadence_key
+            cadence_ready = cadence_key is not None
 
             # Translate the corpus before any engine starts, so a translation
             # failure surfaces once here rather than N times mid-run.
@@ -1692,16 +1723,28 @@ class Orchestrator:
                     f"exp-{exp_idx:03d}", "forensics",
                 )
             self._emit_spark_metrics(exp_idx, inputs)
+            next_idx = exp_idx + 1
+            keep_raw = (
+                cadence_ready
+                and not self._oat_fatal_validation_error
+                and next_idx < len(self._experiments)
+                and self._cadence_key(self._experiments[next_idx]) == cadence_key
+            )
             try:
                 oat_runner.disk_cleanup_after_experiment(
                     repo_dir=repo, scale_factor=inputs.scale_factor,
                     engines=inputs.engines, emit=self.emit,
                     failure_archive_dir=archive_dir,
+                    keep_raw=keep_raw,
                 )
                 ran_cleanup = True
             except Exception as ce:
                 self.emit(f"  [oat-cleanup] WARN: {ce}")
                 logger.exception("OAT cleanup failed for exp %d", exp_idx)
+            if not keep_raw:
+                self._prepared_cadence = None
+                if cadence_key is not None:
+                    self._cadence_engine_images.clear()
 
         ended_at = oat_runner.iso_now()
         wall_s = time.time() - exp_t0
@@ -1780,12 +1823,20 @@ class Orchestrator:
             f"cleanup={'ok' if ran_cleanup else 'FAILED'} ==="
         )
 
+    @staticmethod
+    def _cadence_key(inputs: ExperimentInputs):
+        if inputs.refresh_cadences:
+            return (inputs.scale_factor, inputs.workload, inputs.refresh_pct,
+                    inputs.refresh_cadences, inputs.refresh_horizon, "risingwave" in inputs.engines)
+        return None
+
     def _apply_experiment(self, inputs: ExperimentInputs) -> None:
         """Mutate ``self._config`` + ``os.environ`` to match this experiment's knobs."""
         self._config.repeated_refresh = inputs.repeated_refresh
         self._config.workload = inputs.workload
         self._config.refresh_count = inputs.refresh_count
         self._config.refresh_pct = inputs.refresh_pct
+        self._config.refresh_cadences = inputs.refresh_cadences
         self._config.scale_factor = inputs.scale_factor
         self._config.batch_2_days = inputs.batch_2_days
         self._config.batch_1_pct = inputs.batch_1_pct
@@ -1903,6 +1954,9 @@ class Orchestrator:
         self._phase3_oat_chart()
         self._dump_server_log_into_oat_state()
         try:
+            if self._prepared_cadence:
+                oat_runner.disk_cleanup_after_experiment(repo, self._prepared_cadence[0], (), emit=self.emit)
+                self._prepared_cadence = None
             oat_runner.disk_cleanup_datagen_cache(repo, self.emit)
         except OSError as e:
             self.emit(f"  [oat-cleanup] WARN failed to wipe datagen cache: {e}")
@@ -2064,12 +2118,15 @@ class Orchestrator:
                 stats_dir=stats_dir,
                 repeated_refresh=inputs.repeated_refresh,
                 refresh_pct=inputs.refresh_pct,
+                matched_cadence=bool(inputs.refresh_cadences),
             )
             if png:
                 os.makedirs(imgs_dir, exist_ok=True)
                 slug = f"{sf}-{b1.replace('.', '_')}-{b2.replace('.', '_')}-{b3.replace('.', '_')}"
                 if inputs.batch_2_days > 0:
                     slug += f"-{inputs.batch_2_days}days"
+                if inputs.refresh_cadences:
+                    slug += f"-cadence-{inputs.refresh_count}"
                 out_path = os.path.join(imgs_dir, f"scale-factor-{slug}.png")
                 with open(out_path, "wb") as f:
                     f.write(png)

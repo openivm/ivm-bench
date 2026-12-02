@@ -182,6 +182,7 @@ class EngineRunner:
         emit: Callable[[str], None],
         benchmark_id: Optional[str] = None,
         storage_barrier: Optional[Barrier] = None,
+        built_engine_images: Optional[set[str]] = None,
     ) -> None:
         self._config = config
         self._engine = engine_config
@@ -191,6 +192,7 @@ class EngineRunner:
         ])
         self._benchmark_id = benchmark_id
         self._storage_barrier = storage_barrier
+        self._built_engine_images = built_engine_images
         docker_host = os.environ.get("DOCKER_HOST_ADDRESS", "localhost")
         self._docker_host = docker_host
         self._dbt_url = f"http://{docker_host}:{engine_config.port}"
@@ -366,9 +368,9 @@ class EngineRunner:
             # waste time.
             compiler_bench = self._compiler_bench_enabled()
             if name == "materialize-emulator" and (
-                compiler_bench or self._config.repeated_refresh or self._config.workload != "standard"
+                compiler_bench or self._config.workload != "standard"
             ):
-                raise ValueError("Materialize Emulator supports only the standard TPC-DI three-batch workload")
+                raise ValueError("Materialize Emulator supports only the standard TPC-DI workload")
             if (
                 name not in ("duckdb", "duckdb-openivm")
                 and not self._parallel
@@ -377,9 +379,15 @@ class EngineRunner:
                 self._batch_loader_init()
 
             # Start engine stack
-            self._emit(f"[{name}] Building and starting compose stack")
             self._stage = "build"
-            self._engine_mgr.build()
+            if self._built_engine_images is None or name not in self._built_engine_images:
+                self._emit(f"[{name}] Building compose images")
+                self._engine_mgr.build()
+                if self._built_engine_images is not None:
+                    self._built_engine_images.add(name)
+            else:
+                self._emit(f"[{name}] Reusing compose images")
+            self._emit(f"[{name}] Starting compose stack")
             self._stage = "startup"
             self._up_with_retry()
             self._resolve_dbt_server_port()
