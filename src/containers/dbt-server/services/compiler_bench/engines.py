@@ -754,7 +754,21 @@ class _LivyAdapter(EngineAdapter):
             self._execute(_sql(self.name, "spark_insert_parquet", table=table, path=path), timeout_s=1800)
 
     def run_base_query(self, sql: str, *, timeout_s: float) -> None:
-        self._execute(_sql(self.name, "run_base_query", sql=sql), timeout_s=timeout_s)
+        # LIMIT 0 lets Spark discard the query before optimization. EXPLAIN
+        # plans the full SELECT without running it, and can render errors as rows.
+        statement = _sql(self.name, "spark_explain_base_query", sql=sql)
+        rows = self._rows(self._execute(statement, timeout_s=timeout_s))
+        plan = "\n".join(str(row[0]) for row in rows if row and row[0]).strip()
+        header, _, body = plan.partition("\n")
+        first_line = body.strip().split("\n", 1)[0]
+        if (
+            header != "== Physical Plan =="
+            or not first_line
+            or first_line.startswith("Error occurred during query planning")
+            or re.match(r"[\w.]+(?:Exception|Error):", first_line)
+        ):
+            message = first_line or header or "EXPLAIN returned no plan"
+            raise QueryFailed(f"{self.name}: {message[:750]}")
 
     def apply_deltas(self, statements: Sequence[str], *, timeout_s: float) -> None:
         for stmt in statements:

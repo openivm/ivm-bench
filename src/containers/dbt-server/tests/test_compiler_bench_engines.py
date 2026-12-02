@@ -301,7 +301,26 @@ class DuckDBOpenIVMTest(unittest.TestCase):
             self.assertEqual(adapter.maintenance_statements(), [])
 
 
-class SparkOpenIVMClassifyTest(unittest.TestCase):
+class SparkOpenIVMAdapterTest(unittest.TestCase):
+    def test_base_query_probe_does_not_skip_spark_optimization(self):
+        for engine in ("spark", "spark-openivm", "fabric-openivm-jvm-35"):
+            with self.subTest(engine=engine):
+                adapter = get_adapter(engine)
+                response = livy_response(["plan"], [["== Physical Plan ==\nScan ExistingRDD"]])
+                adapter._execute = Mock(return_value=response)
+
+                adapter.run_base_query("SELECT 1", timeout_s=10)
+
+                adapter._execute.assert_called_once_with("EXPLAIN SELECT 1", timeout_s=10)
+
+    def test_base_query_probe_surfaces_explain_planning_error(self):
+        adapter = SparkOpenIVMAdapter.__new__(SparkOpenIVMAdapter)
+        error = "org.apache.spark.sql.AnalysisException: Found conflicting attributes"
+        adapter._execute = Mock(return_value=livy_response(["plan"], [[f"== Physical Plan ==\n{error}"]]))
+
+        with self.assertRaisesRegex(QueryFailed, "Found conflicting attributes"):
+            adapter.run_base_query("SELECT 1", timeout_s=10)
+
     """The EXPLAIN verdict, which the engine returns as one JSON string."""
 
     def _classify(self, response):

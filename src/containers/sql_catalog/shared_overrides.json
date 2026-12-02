@@ -45,6 +45,17 @@
   {
     "category": "inline",
     "engines": [
+      "fabric-openivm-jvm-35",
+      "spark",
+      "spark-openivm"
+    ],
+    "paths": [
+      "compiler_bench/engines/spark_explain_base_query"
+    ]
+  },
+  {
+    "category": "inline",
+    "engines": [
       "spark",
       "spark-openivm"
     ],
