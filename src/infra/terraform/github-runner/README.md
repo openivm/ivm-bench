@@ -33,9 +33,15 @@ without touching the scale set model, so nothing else rolls out. For each instan
 3. Mints a one-hour registration token for the canonical repository and passes it to
    the instance as a protected parameter of a managed Run Command
    (`tools/runner-reimage-vm.sh`), which pulls `ubuntu:22.04`, runs the host-network
-   Docker smoke, re-registers the runner with `--replace`, clears the token from
+   Docker smoke, installs the runner release the repository currently offers
+   (checksum-verified), re-registers the runner with `--replace`, clears the token from
    `/opt/gh-runner/runner.env` and repeats the smoke.
-4. Checks that GitHub lists the same runner name online, then restores its labels.
+4. Checks that GitHub lists the same runner name online on that release, then
+   restores its labels.
+
+A reimage otherwise reinstalls the runner version pinned at the last `apply`. GitHub
+stops queuing jobs to runners that miss a release by 30 days, and auto-update only
+runs once a job arrives, so such a runner shows online and idle but never gets work.
 
 Without `--execute` it only prints the verified plan:
 

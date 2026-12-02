@@ -11,6 +11,8 @@ import { parseArgs, promisify } from 'node:util';
 const ARM = 'https://management.azure.com';
 const GITHUB = 'https://api.github.com';
 const COMPUTE_API = '2024-07-01';
+// The REST API version that reports a runner's software version.
+const RUNNER_VERSION_API = '2026-03-10';
 const QUARANTINE_LABEL = 'runner-reimage-quarantine';
 const RUN_COMMAND_PREFIX = 'runner-reimage-';
 const TOOLS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -19,8 +21,8 @@ const REPO_ROOT = resolve(TOOLS_DIR, '..');
 const USAGE = `Usage: npm run runner:reimage -- --vmss <name> [options]
 
 Reimages each instance of a scale set of GitHub self-hosted runners in turn: drain,
-reimage, re-register with a fresh registration token, Docker smoke, restore labels.
-Without --execute it only prints the verified plan.
+reimage, install the current runner release, re-register with a fresh registration
+token, Docker smoke, restore labels. Without --execute it only prints the verified plan.
 
   --vmss <name>                VM scale set name (required)
   --subscription <id>          Default: AZURE_SUBSCRIPTION_ID, TF_SUBSCRIPTION_ID in .env, az default
@@ -35,7 +37,8 @@ Without --execute it only prints the verified plan.
 `;
 
 type Label = { name: string; type: string };
-export type Runner = { id: number; name: string; os: string; status: string; busy: boolean; labels: Label[] };
+export type Runner = { id: number; name: string; os: string; status: string; busy: boolean; labels: Label[]; version?: string };
+type RunnerRelease = { version: string; url: string; sha256: string };
 export type Job = { id: number; run_id: number; name: string; status: string; runner_id: number | null; runner_name: string | null; started_at: string | null; html_url: string };
 type Instance = { instanceId: string; computerName: string; provisioningState: string; latestModelApplied: boolean };
 export type Target = { instance: Instance; runner?: Runner; restoreLabels: string[]; job?: Job };
@@ -46,7 +49,7 @@ type Options = {
 };
 type Context = {
   subscription: string; vmssId: string; location: string; capacity: number; fingerprint: string;
-  repo: string; repoUrl: string;
+  repo: string; repoUrl: string; release: RunnerRelease;
 };
 type Reply = { status: number; headers: Headers; body: any };
 
@@ -143,17 +146,17 @@ async function armOperation(reply: Reply, what: string, timeoutMinutes: number):
   }
 }
 
-async function github(method: string, path: string, body?: unknown): Promise<Reply> {
+async function github(method: string, path: string, body?: unknown, apiVersion = '2022-11-28'): Promise<Reply> {
   const url = path.startsWith('https://') ? path : `${GITHUB}${path}`;
-  const headers = { authorization: `Bearer ${await githubAuth()}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
+  const headers = { authorization: `Bearer ${await githubAuth()}`, accept: 'application/vnd.github+json', 'x-github-api-version': apiVersion };
   const init = { method, headers, body: body === undefined ? undefined : JSON.stringify(body) };
   return parse(await send(url, init, method !== 'POST'), `GitHub ${method} ${url.replace(GITHUB, '').replace(/\?.*/, '')}`);
 }
 
-async function githubList<T>(path: string, key: string): Promise<T[]> {
+async function githubList<T>(path: string, key: string, apiVersion?: string): Promise<T[]> {
   const items: T[] = [];
   for (let next: string | undefined = path; next; ) {
-    const { headers, body } = await github('GET', next);
+    const { headers, body } = await github('GET', next, undefined, apiVersion);
     items.push(...body[key]);
     next = headers.get('link')?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
   }
@@ -224,12 +227,13 @@ export function parseVmReport(output: string): VmReport {
   return report;
 }
 
-export function reportProblems(report: VmReport, computerName: string, repoUrl: string): string[] {
+export function reportProblems(report: VmReport, computerName: string, repoUrl: string, runnerVersion: string): string[] {
   const problems: string[] = [];
   for (const key of ['pre_smoke_rc', 'bootstrap_rc', 'post_smoke_host_rc', 'post_smoke_default_rc']) {
     if (report.fields[key] !== '0') problems.push(`${key}=${report.fields[key] ?? 'missing'}`);
   }
   if (report.fields.runner_service !== 'active') problems.push(`runner_service=${report.fields.runner_service ?? 'missing'}`);
+  if (report.fields.runner_version !== runnerVersion) problems.push(`runner_version=${report.fields.runner_version ?? 'missing'}, expected ${runnerVersion}`);
   if (report.runner?.agentName !== computerName) problems.push(`registered as ${report.runner?.agentName ?? 'nothing'}, expected ${computerName}`);
   if (!sameUrl(report.runner?.gitHubUrl, repoUrl)) problems.push(`registered to ${report.runner?.gitHubUrl ?? 'nothing'}, expected ${repoUrl}`);
   return problems;
@@ -281,17 +285,32 @@ async function resolveContext(opts: Options, env: Record<string, string>): Promi
   const repo = (await github('GET', `/repos/${requested}`)).body;
   if (repo.permissions && !repo.permissions.admin) throw new UsageError(`the GitHub credential is not an admin of ${repo.full_name}; managing runners requires it`);
   if (repo.full_name.toLowerCase() !== requested.toLowerCase()) log(`Repository ${requested} redirects to ${repo.full_name}; tokens and registration use the canonical one.`);
+  const release = await runnerRelease(repo.full_name);
 
   const context = {
     subscription: armSubscription, vmssId: vmss.id, location: vmss.location, capacity: vmss.sku.capacity,
-    fingerprint: vmssFingerprint(vmss), repo: repo.full_name, repoUrl: repo.html_url,
+    fingerprint: vmssFingerprint(vmss), repo: repo.full_name, repoUrl: repo.html_url, release,
   };
   log(`Subscription  ${subscription.displayName} (${armSubscription})`);
   log(`Scale set     ${vmss.id}`);
   log(`              ${vmss.location}, ${vmss.sku.name} x ${vmss.sku.capacity}, upgrade ${properties.upgradePolicy?.mode}, fingerprint ${context.fingerprint}`);
   log(`Repository    ${repo.full_name} (${repo.html_url}, id ${repo.id})`);
+  log(`Runner        ${release.version}, the release the repository offers (sha256 ${release.sha256.slice(0, 12)}...)`);
   evidence('context', { ...context, subscriptionName: subscription.displayName, repoId: repo.id });
   return context;
+}
+
+// A reimage reinstalls the runner version pinned in the scale set model. GitHub stops
+// queuing jobs to runners that miss a release by 30 days, and auto-update only runs
+// when a job arrives, so each instance gets the current release before it registers.
+async function runnerRelease(repo: string): Promise<RunnerRelease> {
+  const downloads: any[] = (await github('GET', `/repos/${repo}/actions/runners/downloads`)).body;
+  const linux = downloads.find((download) => download.os === 'linux' && download.architecture === 'x64');
+  const version = linux?.filename?.match(/^actions-runner-linux-x64-(\d+\.\d+\.\d+)\.tar\.gz$/)?.[1];
+  if (!version || linux.download_url !== `https://github.com/actions/runner/releases/download/v${version}/${linux.filename}` || !/^[0-9a-f]{64}$/.test(linux.sha256_checksum ?? '')) {
+    throw new Error(`unexpected linux-x64 runner download from ${repo}: ${JSON.stringify(linux)}`);
+  }
+  return { version, url: linux.download_url, sha256: linux.sha256_checksum };
 }
 
 async function activeJobs(repo: string): Promise<Job[]> {
@@ -318,7 +337,7 @@ async function plan(ctx: Context, opts: Options): Promise<Target[]> {
   if (unknown.length) throw new UsageError(`unknown instance ids: ${unknown.join(', ')}`);
   const selected = instances.filter((instance) => wanted.includes(instance.instanceId));
 
-  const runners = await githubList<Runner>(`/repos/${ctx.repo}/actions/runners?per_page=100`, 'runners');
+  const runners = await githubList<Runner>(`/repos/${ctx.repo}/actions/runners?per_page=100`, 'runners', RUNNER_VERSION_API);
   const names = new Set(selected.map((instance) => instance.computerName));
   const stray = runners.filter((runner) => customLabels(runner).includes(QUARANTINE_LABEL) && !names.has(runner.name));
   if (stray.length) throw new UsageError(`${stray.map((runner) => runner.name).join(', ')} still carry ${QUARANTINE_LABEL}; another rollout is running or left them quarantined`);
@@ -345,13 +364,13 @@ async function plan(ctx: Context, opts: Options): Promise<Target[]> {
   const ordered = orderTargets(targets);
   log('Plan (serial; stops at the first failure):');
   for (const [index, { instance, runner, restoreLabels, job }] of ordered.entries()) {
-    const state = runner ? `runner ${runner.id} ${runner.status}${runner.busy ? ' busy' : ''}` : 'no runner';
+    const state = runner ? `runner ${runner.id} v${runner.version ?? '?'} ${runner.status}${runner.busy ? ' busy' : ''}` : 'no runner';
     const work = job ? `, waits for job ${job.id} (started ${job.started_at})` : '';
     log(`  ${index + 1}. instance ${instance.instanceId} ${instance.computerName}: ${state}, labels after [${restoreLabels.join(', ')}]${work}`);
   }
   evidence('plan', {
     execute: opts.execute,
-    targets: ordered.map((t) => ({ instanceId: t.instance.instanceId, computerName: t.instance.computerName, runnerId: t.runner?.id, status: t.runner?.status, busy: t.runner?.busy, labels: t.runner && customLabels(t.runner), restoreLabels: t.restoreLabels, jobId: t.job?.id })),
+    targets: ordered.map((t) => ({ instanceId: t.instance.instanceId, computerName: t.instance.computerName, runnerId: t.runner?.id, version: t.runner?.version, status: t.runner?.status, busy: t.runner?.busy, labels: t.runner && customLabels(t.runner), restoreLabels: t.restoreLabels, jobId: t.job?.id })),
   });
   return ordered;
 }
@@ -421,7 +440,10 @@ async function reregister(ctx: Context, vmPath: string, instanceId: string) {
     location: ctx.location,
     properties: {
       source: { script },
-      parameters: [{ name: 'GH_REPO_URL', value: ctx.repoUrl }, { name: 'RUNNER_LABELS', value: QUARANTINE_LABEL }],
+      parameters: [
+        { name: 'GH_REPO_URL', value: ctx.repoUrl }, { name: 'RUNNER_LABELS', value: QUARANTINE_LABEL },
+        { name: 'RUNNER_VERSION', value: ctx.release.version }, { name: 'RUNNER_URL', value: ctx.release.url }, { name: 'RUNNER_SHA256', value: ctx.release.sha256 },
+      ],
       protectedParameters: [{ name: 'GH_RUNNER_TOKEN', value: token }],
       asyncExecution: false, timeoutInSeconds: 5400, treatFailureAsDeploymentFailure: false,
     },
@@ -444,9 +466,9 @@ async function reregister(ctx: Context, vmPath: string, instanceId: string) {
 async function waitRegistered(ctx: Context, name: string): Promise<Runner> {
   const deadline = Date.now() + 5 * 60_000;
   for (;;) {
-    const runner = (await githubList<Runner>(`/repos/${ctx.repo}/actions/runners?per_page=100`, 'runners')).find((r) => r.name === name);
-    if (runner?.status === 'online') return runner;
-    if (Date.now() > deadline) throw new Error(`${name} is ${runner?.status ?? 'missing'} in ${ctx.repo} five minutes after registering`);
+    const runner = (await githubList<Runner>(`/repos/${ctx.repo}/actions/runners?per_page=100`, 'runners', RUNNER_VERSION_API)).find((r) => r.name === name);
+    if (runner?.status === 'online' && runner.version === ctx.release.version) return runner;
+    if (Date.now() > deadline) throw new Error(`${name} is ${runner?.status ?? 'missing'} on runner ${runner?.version ?? '?'} in ${ctx.repo} five minutes after registering, expected online on ${ctx.release.version}`);
     await sleep(15);
   }
 }
@@ -491,7 +513,7 @@ async function recover(ctx: Context, target: Target, opts: Options) {
     const report = parseVmReport(result.output);
     record('run-command-finished', { runCommand: result.name, state: result.state, exitCode: result.exitCode, report: report.fields, runner: report.runner });
     for (const line of result.output.split('\n').filter((l) => l.startsWith('REPORT '))) log(`  ${line.slice(7)}`);
-    const problems = reportProblems(report, computerName, ctx.repoUrl);
+    const problems = reportProblems(report, computerName, ctx.repoUrl, ctx.release.version);
     if (result.state !== 'Succeeded' || result.exitCode !== 0) problems.unshift(`run command ${result.state} with exit ${result.exitCode}`);
     if (problems.length) throw new Error(`${problems.join('; ')}\n${result.output}${result.error}`);
 
@@ -499,15 +521,16 @@ async function recover(ctx: Context, target: Target, opts: Options) {
     if (registered.id !== report.runner?.agentId) throw new Error(`GitHub lists ${computerName} as runner ${registered.id}, the instance as ${report.runner?.agentId}`);
     if (customLabels(registered).join(',') !== QUARANTINE_LABEL) throw new Error(`${computerName} registered with [${customLabels(registered).join(', ')}]`);
     await setLabels(ctx, registered.id, restoreLabels);
-    const final = (await github('GET', `/repos/${ctx.repo}/actions/runners/${registered.id}`)).body as Runner;
+    const final = (await github('GET', `/repos/${ctx.repo}/actions/runners/${registered.id}`, undefined, RUNNER_VERSION_API)).body as Runner;
     const labels = final.labels.map((label) => label.name);
     if (final.status !== 'online' || customLabels(final).sort().join(',') !== [...restoreLabels].sort().join(',')) {
       throw new Error(`${computerName} ended ${final.status} with labels [${labels.join(', ')}]`);
     }
+    if (final.version !== ctx.release.version) throw new Error(`GitHub reports ${computerName} on runner ${final.version}, expected ${ctx.release.version}`);
     await assertUnchanged(ctx, target.instance);
     const azure = await waitReady(vmPath, 5);
-    record('recovered', { runnerId: final.id, status: final.status, labels, azure });
-    log(`Instance ${instanceId} recovered: runner ${final.id} ${final.status} [${labels.join(', ')}], ${azure.health ?? 'no health probe'}.`);
+    record('recovered', { runnerId: final.id, status: final.status, version: final.version, labels, azure });
+    log(`Instance ${instanceId} recovered: runner ${final.id} v${final.version} ${final.status} [${labels.join(', ')}], ${azure.health ?? 'no health probe'}.`);
   } catch (err) {
     if (!reimaging && runner) {
       await setLabels(ctx, runner.id, previousLabels)

@@ -7,6 +7,8 @@ const repoUrl = 'https://github.com/openivm/ivm-bench';
 const healthy = [
   'REPORT host=ivm-bench-vmss-runner000002 boot=2026-12-03T01:02:03',
   'REPORT pre_smoke_rc=0 pre_smoke_s=1',
+  'REPORT runner_version_before=2.331.0',
+  'REPORT runner_version=2.338.2',
   'REPORT bootstrap_rc=0 bootstrap_state=inactive marker=yes',
   `REPORT runner_json={"agentId":31,"agentName":"ivm-bench-vmss-runner000002","gitHubUrl":"${repoUrl}"}`,
   'REPORT runner_service=active',
@@ -17,16 +19,18 @@ const healthy = [
 test('accepts a registered runner whose Docker smokes passed', () => {
   const report = parseVmReport(`noise\n${healthy}\n`);
   assert.equal(report.runner?.agentId, 31);
-  assert.deepEqual(reportProblems(report, 'ivm-bench-vmss-runner000002', `${repoUrl}/`), []);
+  assert.deepEqual(reportProblems(report, 'ivm-bench-vmss-runner000002', `${repoUrl}/`, '2.338.2'), []);
 });
 
-test('rejects a Docker timeout and a registration to the wrong runner or repository', () => {
+test('rejects a Docker timeout, a stale runner version and a registration to the wrong runner or repository', () => {
   const report = parseVmReport(healthy
     .replace('pre_smoke_rc=0', 'pre_smoke_rc=124')
+    .replace('runner_version=2.338.2', 'runner_version=2.331.0')
     .replace('"agentName":"ivm-bench-vmss-runner000002"', '"agentName":"other"')
     .replace(repoUrl, 'https://github.com/old-owner/ivm-bench'));
-  assert.deepEqual(reportProblems(report, 'ivm-bench-vmss-runner000002', repoUrl), [
+  assert.deepEqual(reportProblems(report, 'ivm-bench-vmss-runner000002', repoUrl, '2.338.2'), [
     'pre_smoke_rc=124',
+    'runner_version=2.331.0, expected 2.338.2',
     'registered as other, expected ivm-bench-vmss-runner000002',
     `registered to https://github.com/old-owner/ivm-bench, expected ${repoUrl}`,
   ]);
