@@ -289,13 +289,17 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
         if not feldera.pause_pipeline():
             raise RuntimeError('could not pause Feldera before source mutation')
     started=time.monotonic()
+    logging.info('Fabric-DS progress: %s batch %s replaying sources to Delta', engine, batch_num)
     replay(manifest,manifest_path.parent,work_dir,batch_num)
     if engine == 'dbspnet' and batch_num == 1:
         write_deltalake(str(work_dir/'sources/__xt_unit'),
                        pa.table({'one':pa.array([1], type=pa.int32())}), mode='error')
     source_s=time.monotonic()-started
     (work_dir/'program.json').write_text(json.dumps(spec,indent=2))
+    if batch_num == 1:
+        logging.info('Fabric-DS progress: %s compiling and deploying pipeline', engine)
     compilation=deploy(spec,engine) if batch_num==1 else {}
+    logging.info('Fabric-DS progress: %s batch %s waiting for pipeline drain', engine, batch_num)
     started=time.monotonic()
     no_changes = batch_num>1 and not any(image and image['rows'] for op in manifest['batches'][batch_num-2]['operations'] for image in (op['before'],op['after']))
     if no_changes:
@@ -317,6 +321,7 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
         drain={'durationS':elapsed,'per_output_completion_s':per_output}
     elapsed=time.monotonic()-started
     profiling=profile.finish({name:None for name in [output['view'] for output in spec['outputs']]})
+    logging.info('Fabric-DS progress: %s batch %s counting model output rows', engine, batch_num)
     rows={}
     with duckdb.connect() as counter:
         for output in spec['outputs']:

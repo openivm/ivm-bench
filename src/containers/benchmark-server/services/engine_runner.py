@@ -1073,6 +1073,7 @@ class EngineRunner:
             data = response.json()
             batch.duration_s = data["duration_s"]
             self._finish_cpu_measurement(batch_num)
+            self._emit(f"[{name}] Extended TPC-DS batch {batch_num}: {batch.duration_s:.3f}s measured")
             batch.extra.update({"workload":"extended-tpcds", "plan_id":data["plan_id"],
                                 "classification_counts":data["classification_counts"],
                                 "engine_result":data, "source_storage":data.get("source_storage", "duckdb_native"),

@@ -59,6 +59,8 @@ class CliConnection:
                 # must fail this run rather than masquerade as a vanilla baseline.
                 self.execute("LOAD openivm")
                 self.execute("SET openivm_cascade_refresh='off'")
+                if os.environ.get("OPENIVM_SHARED_NATIVE_PUBLICATION") == "1":
+                    self.execute("SET openivm_shared_native_publication=true")
             self.engine_version = self.execute("SELECT version()").fetchone()[0]
         except Exception:
             self.session.close()

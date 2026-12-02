@@ -54,6 +54,7 @@ class FeatureFlags:
     openivm_running_windows: bool = False
     openivm_grouped_windows: bool = False
     openivm_compile_cache: bool = False
+    openivm_shared_native_publication: bool = False
     storage_metrics: bool = True
     preserve_raw: bool = False  # no-op inside OAT mode (per-experiment cleanup)
     spark_metrics_capture: bool = True
@@ -88,6 +89,9 @@ class FeatureFlags:
             openivm_running_windows=flag("OPENIVM_RUNNING_WINDOWS", defaults.openivm_running_windows),
             openivm_grouped_windows=flag("OPENIVM_GROUPED_WINDOWS", defaults.openivm_grouped_windows),
             openivm_compile_cache=flag("OPENIVM_COMPILE_CACHE", defaults.openivm_compile_cache),
+            openivm_shared_native_publication=flag(
+                "OPENIVM_SHARED_NATIVE_PUBLICATION", defaults.openivm_shared_native_publication
+            ),
             storage_metrics=flag("STORAGE_METRICS", defaults.storage_metrics),
             preserve_raw=flag("PRESERVE_RAW", defaults.preserve_raw),
             spark_metrics_capture=flag(
@@ -107,6 +111,7 @@ class FeatureFlags:
             "OPENIVM_RUNNING_WINDOWS": str(self.openivm_running_windows).lower(),
             "OPENIVM_GROUPED_WINDOWS": str(self.openivm_grouped_windows).lower(),
             "OPENIVM_COMPILE_CACHE": str(self.openivm_compile_cache).lower(),
+            "OPENIVM_SHARED_NATIVE_PUBLICATION": "1" if self.openivm_shared_native_publication else "0",
             "STORAGE_METRICS": "1" if self.storage_metrics else "0",
             "PRESERVE_RAW": "1" if self.preserve_raw else "0",
             "SPARK_METRICS_CAPTURE": "1" if self.spark_metrics_capture else "0",
@@ -501,6 +506,9 @@ class ExperimentInputs:
             openivm_running_windows=_flag(ff_d.get("openivm_running_windows"), base.feature_flags.openivm_running_windows),
             openivm_grouped_windows=_flag(ff_d.get("openivm_grouped_windows"), base.feature_flags.openivm_grouped_windows),
             openivm_compile_cache=_flag(ff_d.get("openivm_compile_cache"), base.feature_flags.openivm_compile_cache),
+            openivm_shared_native_publication=_flag(
+                ff_d.get("openivm_shared_native_publication"), base.feature_flags.openivm_shared_native_publication
+            ),
             storage_metrics=_flag(ff_d.get("storage_metrics"), base.feature_flags.storage_metrics),
             preserve_raw=_flag(ff_d.get("preserve_raw"), base.feature_flags.preserve_raw),
             spark_metrics_capture=_flag(

@@ -298,7 +298,21 @@ jobs:
         id: benchmark
         env:
           IMDS_RELAY_TEMPORARY_SAS_URL: ${{ secrets.IMDS_RELAY_TEMPORARY_SAS_URL }}
-        run: bash src/.scripts/benchmark.sh
+        run: |
+          (
+            since="$(date -u +%FT%TZ)"
+            while sleep 60; do
+              until="$(date -u +%FT%TZ)"
+              for id in $(docker ps --filter label=com.docker.compose.service=dbt-server --quiet); do
+                docker logs --since "$since" --until "$until" "$id" 2>&1 |
+                  grep -F 'Fabric-DS progress:' || true
+              done
+              since="$until"
+            done
+          ) &
+          progress_pid=$!
+          trap 'kill "$progress_pid" 2>/dev/null || true' EXIT
+          bash src/.scripts/benchmark.sh
 
       - name: "🛡️ Check engine coverage"
         if: ${{ !cancelled() }}

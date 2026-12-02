@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import logging
 import os
 import tempfile
 import time
@@ -20,6 +21,7 @@ from sqlglot.dialects.postgres import Postgres
 from sql_catalog import load_sql
 
 ENGINES = ('materialize-emulator', 'risingwave')
+logger = logging.getLogger(__name__)
 
 
 class NativePostgres(Postgres):
@@ -292,10 +294,12 @@ def replay(connection, manifest, directory, batch, engine):
             fields=manifest['schemas'][table]
             if batch==1:
                 cursor.execute('CREATE TABLE '+ident(table)+' ('+', '.join(ident(c)+' '+source_type(t,engine) for c,t in fields.items())+')')
+            logger.info('Fabric-DS progress: %s batch %s loading %s (%s rows)', engine, batch, table, image['rows'])
             copied=load_image(connection,directory/image['path'],table,fields,engine)
             if copied!=image['rows']:
                 raise ValueError('source image row count mismatch: '+table)
         if engine=='risingwave':cursor.execute(load_sql('risingwave','inline','dbt_server/services_risingwave_sources/flush'))
+        logger.info('Fabric-DS progress: %s batch %s checking source identities', engine, batch)
         for table,_ in images:
             cursor.execute('SELECT count(*)-count(DISTINCT _source_row_id) FROM '+ident(table))
             if cursor.fetchone()[0]:raise ValueError('duplicate physical source identities: '+table)
@@ -326,6 +330,7 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
         source_s=time.monotonic()-started
         started=time.monotonic()
         try:
+            logger.info('Fabric-DS progress: %s batch %s preparing %s views', engine, batch_num, len(queries))
             for name,query in queries.items():
                 start=time.monotonic()
                 if batch_num==1:
@@ -336,12 +341,14 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
             for name in queries:
                 # Materialize's strict-serializable read fences each maintained
                 # output after source writes, including empty outputs.
+                logger.info('Fabric-DS progress: %s batch %s waiting on %s', engine, batch_num, name)
                 cursor.execute('SELECT 1 FROM '+ident(name)+' LIMIT 1');cursor.fetchall()
         except Exception as error:
             (work_dir/f'batch{batch_num}-failure.json').write_text(json.dumps({'model':name,'error':str(error),'model_queries':queries,'completed_models':durations},indent=2))
             raise
         model_s=time.monotonic()-started
         profiling=profile.finish(durations)
+        logger.info('Fabric-DS progress: %s batch %s counting model output rows', engine, batch_num)
         for name in queries:
             cursor.execute('SELECT count(*) FROM '+ident(name));counts[name]=cursor.fetchone()[0]
     state.update(batch_num=batch_num,dirty=False,schema=schema)
