@@ -7,10 +7,12 @@ which read like engine properties rather than a harness bug. A payload-shape
 test is the cheapest thing that would have caught it.
 """
 
+import io
 import os
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -827,7 +829,7 @@ class FelderaIngressCompletionTest(unittest.TestCase):
     def test_push_waits_until_completion_before_returning(self):
         from services.compiler_bench.engines_cloud import FelderaAdapter
 
-        adapter = FelderaAdapter.__new__(FelderaAdapter)
+        adapter = FelderaAdapter()
         adapter._pipeline = "p"
         calls = []
         responses = iter([
@@ -876,231 +878,112 @@ class FelderaIngressCompletionTest(unittest.TestCase):
             adapter.apply_deltas(["INSERT INTO T VALUES (1)"], timeout_s=1)
 
 
-class FelderaDiffReadTest(unittest.TestCase):
-    """Reading the probe's count out of a result row."""
+class FelderaDuckDBVerifyTest(unittest.TestCase):
+    def test_load_keeps_the_native_reference_and_submitted_sql_separate(self):
+        from services.compiler_bench.corpus import load
 
-    def _diff(self, row):
+        with TemporaryDirectory() as directory:
+            base = Path(directory) / "feldera"
+            for subdir in ("queries", "reference_queries"):
+                (base / subdir).mkdir(parents=True)
+            (base / "translation.csv").write_text("query_name,status\ncase,translated\n")
+            (base / "queries" / "case.sql").write_text("SELECT 1 AS submitted\n")
+            (base / "reference_queries" / "case.sql").write_text("SELECT 1 AS native\n")
+            (query,) = load("feldera", root=Path(directory)).queries
+            self.assertEqual(query.sql, "SELECT 1 AS submitted")
+            self.assertEqual(query.source_sql, "SELECT 1 AS native")
+
+    def setUp(self):
+        import duckdb
         from services.compiler_bench.engines_cloud import FelderaAdapter
 
-        return FelderaAdapter._diff_value(row)
-
-    def test_named_diff_column(self):
-        self.assertEqual(self._diff({"diff": 0}), 0)
-        self.assertEqual(self._diff({"diff": 2}), 2)
-
-    def test_case_variants(self):
-        self.assertEqual(self._diff({"DIFF": 3}), 3)
-
-    def test_single_column_row_regardless_of_name(self):
-        # Unambiguous: one column, one value — a naming difference should not
-        # fail the whole verification.
-        self.assertEqual(self._diff({"count(*)": 7}), 7)
-
-    def test_multi_column_row_without_diff_is_unreadable(self):
-        # Ambiguous — guessing which column is the count would risk a wrong
-        # verdict, so this must report rather than pick one.
-        self.assertIsNone(self._diff({"a": 1, "b": 2}))
-
-    def test_null_and_empty(self):
-        self.assertIsNone(self._diff({"diff": None}))
-        self.assertIsNone(self._diff({}))
-
-
-class FelderaMultisetVerifyTest(unittest.TestCase):
-    """Row-multiset comparison, used instead of EXCEPT ALL.
-
-    A Feldera materialized view is a Z-set: once deltas are applied it holds
-    negative-weight (retraction) records, and the ad-hoc engine refuses to
-    process those in a set operation ("Unexpected record with negative weight
-    encountered"). Plain SELECTs work, so both sides are read and diffed here.
-    """
-
-    def _norm(self, rows):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        return FelderaAdapter._normalize(rows)
-
-    def test_equal_multisets_match_regardless_of_row_order(self):
-        a = [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
-        b = [{"x": 3, "y": 4}, {"x": 1, "y": 2}]
-        self.assertEqual(self._norm(a), self._norm(b))
-
-    def test_duplicate_rows_are_significant(self):
-        self.assertNotEqual(self._norm([{"x": 1}, {"x": 1}]), self._norm([{"x": 1}]))
-
-    def test_differing_values_do_not_match(self):
-        self.assertNotEqual(self._norm([{"x": 1}]), self._norm([{"x": 2}]))
-
-    def test_float_drift_within_tolerance_matches(self):
-        self.assertEqual(
-            self._norm([{"x": 1.00000000001}]), self._norm([{"x": 1.00000000002}])
-        )
-
-    def test_float_difference_beyond_tolerance_does_not_match(self):
-        self.assertNotEqual(self._norm([{"x": 1.001}]), self._norm([{"x": 1.002}]))
-
-    def test_empty_sides(self):
-        self.assertEqual(self._norm([]), self._norm([]))
-        self.assertNotEqual(self._norm([{"x": 1}]), self._norm([]))
-
-
-class FelderaDiffReadNumericTest(unittest.TestCase):
-    def test_single_column_error_string_is_not_read_as_a_count(self):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        # This produced "harness error: invalid literal for int()" and was
-        # miscounted as a crash.
-        self.assertIsNone(FelderaAdapter._diff_value({"error": "Execution error: ..."}))
-        self.assertEqual(FelderaAdapter._diff_value({"count": 4}), 4)
-
-
-class FelderaBagCompareSqlTest(unittest.TestCase):
-    """The generated group-and-count comparison.
-
-    Validated against a live pipeline post-delta: matching view -> 0, wrong
-    values -> 4, duplicate-bearing view matching -> 0, and a duplicated base
-    -> 3. That last case is what a plain anti-join would silently pass, which is
-    why this compares per-group counts rather than membership.
-    """
-
-    def _sql(self, columns=("a", "s")):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        return FelderaAdapter.bag_compare_sql("V", "SELECT a, sum(b) AS s FROM T GROUP BY a", list(columns))
-
-    def test_groups_both_sides_by_every_column(self):
-        sql = self._sql()
-        self.assertEqual(sql.count("GROUP BY a, s"), 2)
-        self.assertIn("count(*) AS __n", sql)
-
-    def test_compares_multiplicity_not_membership(self):
-        self.assertIn("v.__n IS DISTINCT FROM q.__n", self._sql())
-
-    def test_full_join_so_either_side_missing_counts(self):
-        sql = self._sql()
-        self.assertIn("FULL JOIN", self._sql())
-
-    def test_join_predicates_are_null_safe_and_parenthesised(self):
-        sql = self._sql()
-        self.assertIn("(v.a IS NOT DISTINCT FROM q.a) AND (v.s IS NOT DISTINCT FROM q.s)", sql)
-
-    def test_no_set_operation_is_used(self):
-        sql = self._sql().upper()
-        for banned in ("EXCEPT", "INTERSECT"):
-            self.assertNotIn(banned, sql)
-
-    def test_single_column_view(self):
-        sql = self._sql(columns=("a",))
-        self.assertIn("GROUP BY a", sql)
-        self.assertIn("(v.a IS NOT DISTINCT FROM q.a)", sql)
-
-class FelderaBagDigestTest(unittest.TestCase):
-    """Join-free bag digest.
-
-    Validated against a live pipeline post-delta; the digests were
-    view=(2,2,5744212106), correct query identical, wrong query
-    (2,2,3892664944) — groups and row count identical, only the checksum
-    differing — and a duplicated base (3,6,...) vs (3,3,...).
-    """
-
-    def _sql(self, relation="V", columns=("a", "s"), column_types=()):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        return FelderaAdapter.bag_digest_sql(
-            relation, list(columns), list(column_types)
-        )
-
-    def test_reports_groups_rows_and_checksum(self):
-        sql = self._sql()
-        for field in ("groups", "rows_total", "checksum"):
-            self.assertIn(f"AS {field}", sql)
-
-    def test_multiplicity_is_inside_the_checksum(self):
-        self.assertIn("sum(__n * __h)", self._sql())
-
-    def test_no_join_and_no_set_operation(self):
-        upper = self._sql().upper()
-        for banned in ("JOIN", "EXCEPT", "INTERSECT", "UNION"):
-            self.assertNotIn(banned, upper)
-
-    def test_hex_prefix_converted_without_a_cast(self):
-        sql = self._sql()
-        self.assertNotIn("0x", sql)
-        self.assertEqual(sql.count("strpos('0123456789abcdef'"), 8)
-        self.assertIn("* 268435456", sql)
-
-    def test_nulls_use_a_sentinel_that_cannot_collide(self):
-        self.assertIn("coalesce(cast(a AS VARCHAR), '\\x00NULL')", self._sql())
-
-    def test_decimal_columns_are_cast_to_one_declared_scale_before_hashing(self):
-        sql = self._sql(
-            columns=("amount",),
-            column_types=({"type": "DECIMAL", "precision": 12, "scale": 2},),
-        )
-        self.assertIn("cast(amount AS DECIMAL(12,2))", sql)
-
-    def test_program_schema_extracts_view_column_types(self):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        body = {
-            "program_info": {
-                "schema": {
-                    "outputs": [
-                        {
-                            "name": "CB_MV_1",
-                            "fields": [
-                                {"name": "id", "columntype": {"type": "INTEGER"}},
-                                {
-                                    "name": "amount",
-                                    "columntype": {
-                                        "type": "DECIMAL",
-                                        "precision": 12,
-                                        "scale": 2,
-                                    },
-                                },
-                            ],
-                        }
-                    ]
-                }
-            }
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "response.parquet"
+        self.producer = duckdb.connect()
+        self.addCleanup(self.producer.close)
+        self.adapter = FelderaAdapter()
+        self.adapter._request = self._request
+        self.adapter._await_ingress = Mock()
+        self.addCleanup(self.adapter.teardown)
+        self.reads = []
+        self.responses = {
+            "a": "SELECT * FROM (VALUES (1), (1), (1), (2)) input(x)",
+            "b": "SELECT * FROM (VALUES (1), (1)) input(x)",
         }
+        self.adapter.setup(Corpus(
+            "feldera", "feldera",
+            queries=[
+                Query("except", "SELECT missing FROM a", True,
+                      source_sql="SELECT x FROM a EXCEPT ALL SELECT x FROM b"),
+                Query("intersect", "SELECT missing FROM a", True,
+                      source_sql="SELECT x FROM a INTERSECT ALL SELECT x FROM b"),
+            ],
+            schema_ddl=["CREATE TABLE A (x INTEGER)", "CREATE TABLE B (x INTEGER)"],
+        ))
 
-        self.assertEqual(
-            FelderaAdapter._program_output_schemas(body),
-            {
-                "cb_mv_1": [
-                    ("id", {"type": "INTEGER"}),
-                    (
-                        "amount",
-                        {"type": "DECIMAL", "precision": 12, "scale": 2},
-                    ),
-                ]
-            },
-        )
+    def _request(self, method, path, *, params=None, stream=False, **kwargs):
+        from requests import Response
 
-    def test_base_query_planner_gap_is_verification_unsupported(self):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
+        response = Response()
+        response.status_code = 200
+        if method != "GET":
+            return response
+        self.assertTrue(path.endswith("/query"))
+        self.assertTrue(stream)
+        self.assertEqual(params["format"], "parquet")
+        # The remote API sees only SELECT * scans. The query definition runs in DuckDB.
+        prefix = "SELECT * FROM "
+        self.assertTrue(params["sql"].startswith(prefix))
+        table = params["sql"][len(prefix):].strip()
+        self.assertIn(table, self.responses)
+        self.reads.append(table)
+        self.producer.sql(self.responses[table]).write_parquet(str(self.path))
+        response.raw = io.BytesIO(self.path.read_bytes())
+        response._content_consumed = False
+        return response
 
-        adapter = FelderaAdapter.__new__(FelderaAdapter)
-        adapter._view_schemas = {"v": [("a", {"type": "INTEGER"})]}
-        adapter._last_verification_error = ""
+    def test_set_operations_preserve_right_hand_multiplicity(self):
+        self.responses["cb_mv_1"] = "SELECT * FROM (VALUES (2), (1)) result(renamed)"
+        self.responses["cb_mv_2"] = "SELECT * FROM (VALUES (1), (1)) result(renamed)"
+        self.assertTrue(self.adapter.verify("cb_mv_1", "SELECT missing FROM a", timeout_s=10))
+        self.assertTrue(self.adapter.verify("cb_mv_2", "SELECT missing FROM a", timeout_s=10))
+        self.assertEqual(self.reads, ["a", "b", "cb_mv_1", "cb_mv_2"])
 
-        def adhoc(sql, *, timeout_s, label="query"):
-            if label == "query-digest":
-                raise QueryFailed(
-                    "feldera: [query-digest] Error during planning: "
-                    "Invalid function 'arg_min'"
-                )
-            return [{"groups": 1, "rows_total": 1, "checksum": 7}]
+        self.responses["cb_mv_1"] = "SELECT 2 AS renamed"
+        self.responses["cb_mv_2"] = "SELECT * FROM (VALUES (1), (1), (1)) result(renamed)"
+        self.assertFalse(self.adapter.verify("cb_mv_1", "SELECT missing FROM a", timeout_s=10))
+        self.assertEqual(self.adapter.verification_error(), "DuckDB reference bag difference count is 1")
+        self.assertFalse(self.adapter.verify("cb_mv_2", "SELECT missing FROM a", timeout_s=10))
+        self.assertEqual(self.adapter.verification_error(), "DuckDB reference bag difference count is 1")
 
-        adapter._adhoc = adhoc
+    def test_fresh_input_snapshot_after_ingress(self):
+        self.responses["cb_mv_1"] = "SELECT * FROM (VALUES (1), (2)) result(x)"
+        self.assertTrue(self.adapter.verify("cb_mv_1", "", timeout_s=10))
+        self.responses["b"] = "SELECT 1 AS x"
+        self.adapter._push("B", [{"delete": {"x": 1}}], timeout_s=10)
+        self.responses["cb_mv_1"] = "SELECT * FROM (VALUES (1), (1), (2)) result(x)"
+        self.assertTrue(self.adapter.verify("cb_mv_1", "", timeout_s=10))
+        self.assertEqual(self.reads, ["a", "b", "cb_mv_1", "b", "cb_mv_1"])
 
+    def test_values_nulls_and_empty_bags(self):
+        self.responses["v"] = "SELECT * FROM (VALUES (NULL), (1)) result(x)"
+        self.assertTrue(self.adapter.verify("v", "SELECT * FROM (VALUES (1), (NULL)) expected(y)", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT * FROM (VALUES (2), (NULL)) expected(y)", timeout_s=10))
+        self.responses["v"] = "SELECT 1 AS x WHERE FALSE"
+        self.assertTrue(self.adapter.verify("v", "SELECT 2 AS y WHERE FALSE", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT 2 AS y", timeout_s=10))
+
+    def test_float_tolerance_preserves_exact_decimal_comparisons(self):
+        self.responses["v"] = "SELECT 1.00000000001::DOUBLE AS x, 1.00000000001::DECIMAL(14,11) AS y"
+        self.assertTrue(self.adapter.verify("v", "SELECT 1.00000000002::DOUBLE, 1.00000000001", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT 1.001::DOUBLE, 1.00000000001", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT 1.00000000002::DOUBLE, 1.00000000002", timeout_s=10))
+
+    def test_unsupported_reference_query_has_no_correctness_verdict(self):
         with self.assertRaises(VerificationUnsupported):
-            adapter.verify("v", "SELECT arg_min(a, b) FROM t", timeout_s=10)
-
-    def test_groups_by_every_column(self):
-        self.assertIn("GROUP BY a, s", self._sql())
-        self.assertIn("GROUP BY a", self._sql(columns=("a",)))
+            self.adapter.verify("v", "SELECT function_only_in_other_engine(x) FROM a", timeout_s=10)
+        self.assertEqual(self.reads, ["a", "b"])
 
 
 class PairedCompilerBenchTest(unittest.TestCase):

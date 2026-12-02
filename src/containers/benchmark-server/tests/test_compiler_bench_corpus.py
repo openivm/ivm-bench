@@ -154,6 +154,8 @@ class ResilientTranslationTest(unittest.TestCase):
                         hashes = {row["submitted_sql_sha256"] for row in csv.DictReader(translated)}
                     self.assertEqual(len(hashes), 2)
                     self.assertIn(" OR ", (dialect_path / "queries" / "stress_000_challenge.sql").read_text())
+            source = paths.root / "feldera" / "reference_queries" / "stress_000_challenge.sql"
+            self.assertIn(conditions["challenge"], source.read_text(encoding="utf-8"))
 
 
 class NativeDuckDBCorpusTest(unittest.TestCase):
