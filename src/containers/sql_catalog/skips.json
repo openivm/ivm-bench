@@ -308,15 +308,6 @@
   {
     "engine": "fabric-openivm-jvm-35",
     "category": "inline",
-    "reason": "The engine does not use this Spark and DuckDB adapter verification probe.",
-    "paths": [
-      "compiler_bench/engines/verify_probe_columns",
-      "compiler_bench/engines/verify_projection_float"
-    ]
-  },
-  {
-    "engine": "fabric-openivm-jvm-35",
-    "category": "inline",
     "reason": "not used by fabric-openivm-jvm-35; only duckdb and duckdb-openivm use the DuckLake source loader.",
     "paths": [
       "dbt_server/services_ducklake_sources/create_empty_staging",

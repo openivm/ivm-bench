@@ -3,6 +3,7 @@
     "category": "inline",
     "engines": [
       "databricks-enzyme",
+      "fabric-openivm-jvm-35",
       "spark",
       "spark-openivm"
     ],
@@ -50,8 +51,6 @@
     ],
     "paths": [
       "compiler_bench/engines/spark_create_database",
-      "compiler_bench/engines/spark_create_delta_table",
-      "compiler_bench/engines/spark_describe",
       "compiler_bench/engines/spark_drop_database",
       "compiler_bench/engines/spark_use_database"
     ]
@@ -122,6 +121,32 @@
     "paths": [
       "bronze/brokerage/brokerage_trade",
       "bronze/brokerage/brokerage_trade_history"
+    ]
+  },
+  {
+    "category": "inline",
+    "engines": [
+      "fabric-openivm-jvm-35",
+      "spark-openivm"
+    ],
+    "paths": [
+      "compiler_bench/engines/spark_openivm_create_mv",
+      "compiler_bench/engines/spark_openivm_drop_mv",
+      "compiler_bench/engines/spark_openivm_explain",
+      "compiler_bench/engines/spark_openivm_query_log",
+      "compiler_bench/engines/spark_openivm_refresh_mv"
+    ]
+  },
+  {
+    "category": "inline",
+    "engines": [
+      "fabric-openivm-jvm-35",
+      "spark",
+      "spark-openivm"
+    ],
+    "paths": [
+      "compiler_bench/engines/spark_create_delta_table",
+      "compiler_bench/engines/spark_describe"
     ]
   }
 ]

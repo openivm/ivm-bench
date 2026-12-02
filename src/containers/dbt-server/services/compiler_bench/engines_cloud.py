@@ -1113,41 +1113,24 @@ class FelderaAdapter(EngineAdapter):
             logger.debug("[%s] pipeline cleanup failed", self.name, exc_info=True)
 
 
-class _FabricAdapter(EngineAdapter):
-    """Fabric Spark engines.
-
-    Not wired yet: the repo drives Fabric through dbt over Livy with an AAD
-    token (services/fabric.py provisions the workspace and mints tokens) and has
-    no direct statement-submission helper for ad-hoc SQL. The compiler bench needs
-    one — a Fabric equivalent of spark_openivm_sources.LivyClient — before these
-    engines can run. Raising here keeps a Fabric run from silently reporting
-    zeros that would read as "no queries incrementalizable".
-    """
+class FabricVanillaAdapter(EngineAdapter):
+    name = "fabric-jvm-35"
 
     def setup(self, corpus: Corpus) -> None:
-        raise EngineCrashed(
-            f"{self.name}: compiler-bench needs a direct Fabric Livy SQL client; "
-            "services/fabric.py only provisions the workspace and mints tokens. "
-            "Wire a Fabric statement-submit helper before enabling this engine."
-        )
-
-
-class FabricOpenIVMAdapter(_FabricAdapter):
-    name = "fabric-openivm-jvm-35"
-
-
-class FabricVanillaAdapter(_FabricAdapter):
-    name = "fabric-jvm-35"
+        raise EngineCrashed("The compiler survey uses the incremental Fabric OpenIVM adapter.")
 
 
 _CLOUD_ADAPTERS = {
     "databricks-enzyme": DatabricksEnzymeAdapter,
     "feldera": FelderaAdapter,
-    "fabric-openivm-jvm-35": FabricOpenIVMAdapter,
     "fabric-jvm-35": FabricVanillaAdapter,
 }
 
 
 def get_adapter(engine: str) -> Optional[EngineAdapter]:
+    if engine == "fabric-openivm-jvm-35":
+        from services.compiler_bench.engines_fabric import FabricOpenIVMAdapter
+
+        return FabricOpenIVMAdapter()
     factory = _CLOUD_ADAPTERS.get(engine)
     return factory() if factory else None

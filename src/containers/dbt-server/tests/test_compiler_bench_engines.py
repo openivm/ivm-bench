@@ -10,6 +10,8 @@ test is the cheapest thing that would have caught it.
 import os
 import sys
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -23,6 +25,7 @@ from services.compiler_bench.engines import (  # noqa: E402
     QueryFailed,
     VerificationUnsupported,
     SparkOpenIVMAdapter,
+    get_adapter,
     _is_float_type,
     _is_fatal,
     _tpcc_table_names,
@@ -201,6 +204,36 @@ class DatabricksEnzymeIdentifierTest(unittest.TestCase):
                 "DROP MATERIALIZED VIEW IF EXISTS `catalog`.`schema`.`mv1_explain`",
             ],
         )
+
+
+class FabricCompilerTest(unittest.TestCase):
+    def test_setup_loads_cdf_tables_from_the_provisioned_lakehouse(self):
+        adapter = get_adapter("fabric-openivm-jvm-35")
+        corpus = Corpus(
+            dialect="spark", engine=adapter.name,
+            schema_ddl=["CREATE TABLE WAREHOUSE (W_ID INT)"],
+            meta={"scale_factor": 3, "query_suite": "pairs"},
+        )
+        provisioned = {
+            "resolved": {"lakehouse_id": "test-lh"},
+            "publish": {"jar_abfss": "abfss://test/openivm.jar"},
+        }
+        with (
+            patch("services.fabric.provision_run", return_value=provisioned) as provision,
+            patch("services.fabric.stage_directory") as stage,
+            patch("services.fabric.onelake_abfss", return_value="abfss://test/Files/compiler-bench/sf3"),
+            patch.dict(os.environ, {"COMPILER_BENCH_TPCC_DATA_DIR": "/data/compiler-bench/data/sf3"}),
+            patch.object(adapter, "_ensure_client"),
+            patch.object(adapter, "_execute", return_value=livy_response([], [])) as execute,
+        ):
+            adapter.setup(corpus)
+            adapter.refresh("cb_mv_1", "SELECT * FROM WAREHOUSE", timeout_s=10)
+        provision.assert_called_once_with(openivm=True)
+        stage.assert_called_once_with(Path("/data/compiler-bench/data/sf3"), "Files/compiler-bench/sf3")
+        statements = [call.args[0] for call in execute.call_args_list]
+        self.assertIn("delta.enableChangeDataFeed", statements[1])
+        self.assertIn("abfss://test/Files/compiler-bench/sf3/WAREHOUSE.parquet", statements[2])
+        self.assertIn("REFRESH MATERIALIZED VIEW cb_mv_1", statements[3])
 
 
 class DuckDBOpenIVMWarningTest(unittest.TestCase):

@@ -733,10 +733,12 @@ class _LivyAdapter(EngineAdapter):
             return [list(r) for r in (payload.get("data") or [])]
         return []
 
+    def _parquet_path(self, corpus: Corpus, table: str) -> str:
+        return f"{_tpcc_data_dir(corpus)}/{table}.parquet"
+
     def setup(self, corpus: Corpus) -> None:
         self._corpus = corpus
         self._ensure_client()
-        data_dir = _tpcc_data_dir(corpus)
         for stmt in corpus.schema_ddl:
             table = _tpcc_table_names([stmt])[0]
             self._execute(_sql(self.name, "spark_drop_table", table=table), timeout_s=300)
@@ -746,14 +748,9 @@ class _LivyAdapter(EngineAdapter):
             # it every CREATE MATERIALIZED VIEW fails. Vanilla Spark does not need
             # it, but both engines get the same table properties so the two are
             # comparing views, not storage configurations.
-            self._execute(
-_sql(self.name, "spark_create_delta_table", stmt=stmt),
-                timeout_s=300,
-            )
-            self._execute(
-_sql(self.name, "spark_insert_parquet", table=table, path=f"{data_dir}/{table}.parquet"),
-                timeout_s=1800,
-            )
+            self._execute(_sql(self.name, "spark_create_delta_table", stmt=stmt), timeout_s=300)
+            path = self._parquet_path(corpus, table)
+            self._execute(_sql(self.name, "spark_insert_parquet", table=table, path=path), timeout_s=1800)
 
     def run_base_query(self, sql: str, *, timeout_s: float) -> None:
         self._execute(_sql(self.name, "run_base_query", sql=sql), timeout_s=timeout_s)
