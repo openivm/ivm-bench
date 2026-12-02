@@ -176,7 +176,15 @@ jobs:
     steps:
       - name: "🧹 Clean Docker-owned files"
         run: |
-          sudo rm -rf mount/ 2>/dev/null || true
+          mount_dir="$GITHUB_WORKSPACE/mount"
+          if [[ -e "$mount_dir" ]]; then
+            sudo -n rm -rf -- "$mount_dir" || true
+            if [[ -e "$mount_dir" ]]; then
+              stale_dir="$(mktemp -d "$RUNNER_TEMP/ivm-bench-stale.XXXXXX")"
+              mv -- "$mount_dir" "$stale_dir/mount"
+              echo "::warning::Moved leftover benchmark files to $stale_dir"
+            fi
+          fi
 
       - uses: actions/checkout@v4
         with:
