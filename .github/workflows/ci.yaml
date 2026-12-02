@@ -129,7 +129,7 @@ on:
         default: "500"
         type: string
       runner_label:
-        description: "Optional custom label for an equivalent benchmark runner"
+        description: "Optional additional label for an Azure benchmark runner"
         default: ""
         type: string
 
@@ -150,7 +150,7 @@ permissions:
 
 jobs:
   benchmark:
-    runs-on: [self-hosted, Linux, X64, "${{ inputs.runner_label || 'ivm-bench-azure' }}"]
+    runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "${{ inputs.runner_label || 'ivm-bench-azure' }}"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '500') }}
 
