@@ -113,14 +113,20 @@ class PresetCoverageTest(unittest.TestCase):
 
     def test_compiler_phases_can_be_selected_without_changing_scale_or_schedule(self):
         preset = REPO / "src/containers/benchmark-server/experiments/compiler-bench-sf3-paper.json"
-        for phase in ("pairs", "coverage"):
+        selections = {
+            "pairs": ("pairs", "pairs-enzyme"),
+            "coverage": ("coverage-duckdb", "coverage-spark", "coverage-feldera", "coverage-enzyme"),
+            "coverage-spark": ("coverage-spark",),
+            "coverage-feldera": ("coverage-feldera",),
+            "coverage-enzyme": ("coverage-enzyme",),
+        }
+        for phase, labels in selections.items():
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
-                prefix = f"compiler-sf3-{phase}"
                 resolved = self.resolve(Path(directory), preset, {
-                    "engines": "", "scale": "", "openivm_validate": "", "prefix": prefix,
+                    "engines": "", "scale": "", "openivm_validate": "", "prefix": f"compiler-sf3-{phase}",
                 })
                 experiments = parse_experiments_json(json.dumps(resolved))
-                self.assertEqual([e.label for e in experiments], [prefix, prefix + "-enzyme"])
+                self.assertEqual([e.label for e in experiments], [f"compiler-sf3-{label}" for label in labels])
                 self.assertTrue(all(e.scale_factor == e.compiler_bench.scale_factor == 3 for e in experiments))
                 self.assertTrue(all(e.schedule == "serial" for e in experiments))
 

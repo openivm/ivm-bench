@@ -35,7 +35,9 @@
       "engines": ["databricks-enzyme"],
       "compiler_bench": {"query_suite": "pairs", "timeout_s": 900}
     },
-    {"label": "compiler-sf3-coverage"},
+    {"label": "compiler-sf3-coverage-duckdb", "engines": ["duckdb-openivm"]},
+    {"label": "compiler-sf3-coverage-spark", "engines": ["spark-openivm"]},
+    {"label": "compiler-sf3-coverage-feldera", "engines": ["feldera"]},
     {
       "label": "compiler-sf3-coverage-enzyme",
       "engines": ["databricks-enzyme"],
