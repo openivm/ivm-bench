@@ -13,6 +13,10 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Timer
 from typing import List, Optional, Sequence
 
 from services.compiler_bench.corpus import Corpus
@@ -46,19 +50,10 @@ _NOT_INCREMENTALIZABLE = "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
 
 
 class DatabricksEnzymeAdapter(EngineAdapter):
-    """Databricks SQL materialized views with REFRESH POLICY INCREMENTAL STRICT.
-
-    Every MV here is backed by its own Lakeflow pipeline, so a full corpus run
-    creates one pipeline per query. That is the dominant cost and the reason
-    `drop_mv` is not best-effort optional — the runner drops after each query.
-
-    The up-front verdict comes from EXPLAIN against a throwaway name, which is
-    planner-only and creates nothing; the observed verdict would require reading
-    pipeline events per update, which costs an API round trip per query, so it is
-    only consulted when EXPLAIN was inconclusive.
-    """
+    """Run strict eligibility probes and collect observed AUTO refresh outcomes."""
 
     name = "databricks-enzyme"
+    source_sql_engine = "databricks-enzyme"
 
     def __init__(self) -> None:
         from services import databricks_enzyme_sources as src
@@ -111,7 +106,7 @@ class DatabricksEnzymeAdapter(EngineAdapter):
         except Exception:
             logger.debug("[%s] dropping connection failed", self.name, exc_info=True)
         try:
-            self._src._execute(_sql(self.name, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema))
+            self._src._execute(_sql(self.source_sql_engine, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema))
         except Exception:
             logger.warning("[%s] could not restore session schema", self.name, exc_info=True)
 
@@ -152,30 +147,30 @@ class DatabricksEnzymeAdapter(EngineAdapter):
     def setup(self, corpus: Corpus) -> None:
         self._corpus = corpus
         self._execute(
-            _sql(self.name, "databricks_create_schema", catalog=self._src.CATALOG, schema=self._schema),
+            _sql(self.source_sql_engine, "databricks_create_schema", catalog=self._src.CATALOG, schema=self._schema),
             timeout_s=120,
         )
-        self._execute(_sql(self.name, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema), timeout_s=60)
+        self._execute(_sql(self.source_sql_engine, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema), timeout_s=60)
         data_dir = self._upload_tpcc_data(corpus)
         for stmt in corpus.schema_ddl:
             table = _tpcc_table_names([stmt])[0]
             self._execute(_shared_sql(self.name, "spark_drop_table", table=self._fq(table)), timeout_s=300)
             # Row tracking is what makes Enzyme able to maintain a view
             # incrementally over this table at all.
-            prefix = _sql(self.name, "databricks_create_table_prefix", table=table)
-            qualified = _sql(self.name, "databricks_create_table_prefix", table=self._fq(table))
+            prefix = _sql(self.source_sql_engine, "databricks_create_table_prefix", table=table)
+            qualified = _sql(self.source_sql_engine, "databricks_create_table_prefix", table=self._fq(table))
             statement = stmt.replace(prefix, qualified, 1)
-            properties = _sql(self.name, "databricks_delta_properties")
+            properties = _sql(self.source_sql_engine, "databricks_delta_properties")
             self._execute(f"{statement} {properties}", timeout_s=600)
             self._execute(
-_sql(self.name, "databricks_insert_parquet", table=self._fq(table), path=f"{data_dir}/{table}.parquet"),
+_sql(self.source_sql_engine, "databricks_insert_parquet", table=self._fq(table), path=f"{data_dir}/{table}.parquet"),
                 timeout_s=1800,
             )
 
     def teardown(self) -> None:
         try:
             self._execute(
-_sql(self.name, "databricks_drop_schema", catalog=self._src.CATALOG, schema=self._schema),
+_sql(self.source_sql_engine, "databricks_drop_schema", catalog=self._src.CATALOG, schema=self._schema),
                 timeout_s=600,
             )
         except Exception:
@@ -187,6 +182,7 @@ _sql(self.name, "databricks_drop_schema", catalog=self._src.CATALOG, schema=self
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
         from services.databricks_enzyme_plan import classify_incrementalization_plan
 
+        self._planner_output = ""
         probe = self._fq(f"{mv_name}_explain")
         try:
             frame = self._execute(
@@ -194,16 +190,21 @@ _sql(self.name, "databricks_explain_mv", probe=probe, sql=sql),
                 timeout_s=timeout_s,
             )
         except QueryFailed as exc:
+            self._planner_output = str(exc)
             if _NOT_INCREMENTALIZABLE in str(exc):
                 return FULL
             raise
         plan = "" if frame is None or frame.empty else "\n".join(
             str(value) for value in frame.iloc[:, 0].tolist()
         ).rstrip()
+        self._planner_output = plan
         classification, error = classify_incrementalization_plan(plan)
         if classification == UNKNOWN:
             raise QueryFailed(f"{self.name}: {error}")
         return classification
+
+    def planner_output(self) -> str:
+        return getattr(self, "_planner_output", "")
 
     def create_mv(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
         self._execute(
@@ -218,9 +219,38 @@ _sql(self.name, "databricks_explain_mv", probe=probe, sql=sql),
                 continue
 
     def refresh(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
+        self._refresh_started_ms = time.time_ns() // 1_000_000
         self._execute(
             _sql(self.name, "databricks_refresh_mv", mv_name=self._fq(mv_name)), timeout_s=timeout_s
         )
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        self._refresh_plan = []
+        if not self._corpus or self._corpus.meta.get("query_suite") != "pairs":
+            return UNKNOWN
+        frame = self._execute(
+            _sql(self.name, "databricks_refresh_plan", mv_name=self._fq(mv_name),
+                 started_ms=self._refresh_started_ms), timeout_s=timeout_s,
+        )
+        if frame is None or frame.empty:
+            return UNKNOWN
+        message, details = frame.iloc[0, :2]
+        self._refresh_plan = [{"message": message, "details": details}]
+        chosen = re.search(r"executed as ([A-Z_]+)", str(message))
+        if not chosen:
+            return UNKNOWN
+        technique = chosen[1]
+        if technique in ("FULL_RECOMPUTE", "COMPLETE_RECOMPUTE"):
+            return FULL
+        if technique in (
+            "ROW_BASED", "PARTITION_OVERWRITE", "WINDOW_FUNCTION",
+            "APPEND_ONLY", "GROUP_AGGREGATE", "GENERIC_AGGREGATE",
+        ):
+            return INCREMENTAL
+        return UNKNOWN
+
+    def maintenance_statements(self) -> Sequence[dict]:
+        return getattr(self, "_refresh_plan", ())
 
     def verify(self, mv_name: str, sql: str, *, timeout_s: float) -> bool:
         frame = self._execute(
@@ -285,21 +315,24 @@ class FelderaAdapter(EngineAdapter):
         #: views that survived the per-view SQL probe and are in the batch program
         self._accepted: dict = {}
         self._rejected: dict = {}
-        self._view_schemas: dict = {}
+        self._reference_resources = ExitStack()
+        self._reference = None
+        self._dirty_sources: set[str] = set()
+        self._source_queries: dict[str, str] = {}
         self._last_verification_error = ""
         self._deployed = False
 
     # ----- HTTP -----
 
     def _request(self, method: str, path: str, *, json_body=None, data=None,
-                 params=None, timeout_s: float = 60.0):
+                 params=None, timeout_s: float = 60.0, stream: bool = False):
         import requests
 
         url = f"{self._base_url.rstrip('/')}{path}"
         try:
             response = requests.request(
                 method, url, json=json_body, data=data, params=params,
-                timeout=max(5.0, timeout_s),
+                timeout=max(5.0, timeout_s), stream=stream,
             )
         except requests.RequestException as exc:
             raise EngineCrashed(f"{self.name}: pipeline-manager unreachable: {exc}") from exc
@@ -413,6 +446,11 @@ class FelderaAdapter(EngineAdapter):
             self._widen_zero_integer_decimals(stmt.rstrip(";"))
             for stmt in corpus.schema_ddl
         ]
+        self._dirty_sources = {table.casefold() for table in _tpcc_table_names(corpus.schema_ddl)}
+        self._source_queries = {
+            f"cb_mv_{index}": query.source_sql
+            for index, query in enumerate(corpus.queries, start=1) if query.source_sql
+        }
         # Clear any pipeline left by an earlier run so its program cannot be
         # mistaken for this one's.
         for pipeline in (self._pipeline, self._SQL_PROBE_PIPELINE):
@@ -502,10 +540,7 @@ class FelderaAdapter(EngineAdapter):
         compile_timeout_s = self._batch_compile_timeout(
             timeout_s, len(self._accepted)
         )
-        compiled = self._await_program(
-            self._pipeline, until=("Success",), timeout_s=compile_timeout_s
-        )
-        self._view_schemas = self._program_output_schemas(compiled)
+        self._await_program(self._pipeline, until=("Success",), timeout_s=compile_timeout_s)
         self._request("POST", f"/v0/pipelines/{self._pipeline}/start", timeout_s=300)
         # Feldera tracks compilation and deployment separately: program_status
         # reaching Success only means the binary is built. Ingesting before
@@ -517,8 +552,6 @@ class FelderaAdapter(EngineAdapter):
 
     def _ingest(self, *, timeout_s: float) -> None:
         """Push the TPC-C CSV into each input table over HTTP."""
-        from pathlib import Path
-
         data_dir = Path(_tpcc_data_dir(self._corpus))
         for table in _tpcc_table_names(self._corpus.schema_ddl):
             csv_path = data_dir / f"{table}.csv"
@@ -551,6 +584,9 @@ class FelderaAdapter(EngineAdapter):
 
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
         # Constant by construction: DBSP has no full-recompute mode.
+        return INCREMENTAL
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return INCREMENTAL
 
     # The delta pool is SQL DML aimed at engines with an UPDATE statement.
@@ -666,6 +702,9 @@ class FelderaAdapter(EngineAdapter):
     def _push(self, table: str, records: Sequence[dict], *, timeout_s: float) -> None:
         if not records:
             return
+        # Invalidate before making the request. A failed completion check may
+        # still leave the input table changed.
+        self._dirty_sources.add(table.casefold())
         body = "\n".join(json.dumps(r) for r in records)
         response = self._request(
             "POST",
@@ -786,332 +825,132 @@ class FelderaAdapter(EngineAdapter):
                 continue
         return rows
 
-    def _adhoc(self, sql: str, *, timeout_s: float, label: str = "query") -> List[dict]:
-        response = self._request(
-            "GET",
-            f"/v0/pipelines/{self._pipeline}/query",
-            params={"sql": sql, "format": "json"},
-            timeout_s=timeout_s,
-        )
-        if response.status_code >= 400:
-            raise QueryFailed(f"{self.name}: [{label}] {response.text[:600]}")
-        rows = self._ndjson_rows(response.text)
-        for row in rows:
-            if isinstance(row, dict) and "error" in row and len(row) == 1:
-                raise QueryFailed(f"{self.name}: [{label}] {str(row['error'])[:600]}")
-        return [r for r in rows if isinstance(r, dict)]
+    def _snapshot(self, relation: str, path: Path, *, deadline: float) -> None:
+        import requests
 
-    @staticmethod
-    def _normalize(rows: Sequence[dict]) -> List[tuple]:
-        """Row multiset, comparable across the two sides.
-
-        Compares by position after sorting each row's columns by name, because
-        the view's column names are engine-sanitised and need not match the
-        query's. Floats are rounded to the same 10 decimals the SQL probes use.
-        """
-        out = []
-        for row in rows:
-            values = []
-            for _, value in sorted(row.items()):
-                if isinstance(value, float):
-                    value = round(value, 10)
-                values.append(value)
-            out.append(tuple(values))
-        return sorted(out, key=repr)
-
-    @staticmethod
-    def _program_output_schemas(body: dict) -> dict:
-        """Materialized-view columns and types from Feldera's compiler output."""
-        outputs = (
-            ((body or {}).get("program_info") or {}).get("schema") or {}
-        ).get("outputs") or []
-        schemas = {}
-        for output in outputs:
-            name = str((output or {}).get("name") or "").lower()
-            if not name:
-                continue
-            schemas[name] = [
-                (str(field.get("name") or ""), field.get("columntype"))
-                for field in ((output or {}).get("fields") or [])
-                if field.get("name")
-            ]
-        return schemas
-
-    def _view_columns(self, mv_name: str, *, timeout_s: float) -> List[str]:
-        """Column names of a view, from a zero-row read."""
-        rows = self._adhoc(
-            # sql-catalog: exempt "describe" is a result label, not executable SQL.
-            _sql(self.name, "feldera_view_columns", mv_name=mv_name), timeout_s=timeout_s, label="describe"
-        )
-        return list(rows[0].keys()) if rows else []
-
-    #: Hex digit -> value via strpos, because DataFusion cannot cast '0xabc' to
-    #: an integer ("Cannot cast string '0xf19fabb5' to value of Int64 type") and
-    #: exposes no hash-to-number function. 8 hex digits fit in a BIGINT.
-    _HEX_DIGITS = "0123456789abcdef"
-    _HEX_PLACE_VALUES = (268435456, 16777216, 1048576, 65536, 4096, 256, 16, 1)
-
-    @classmethod
-    def _hex_prefix_to_int(cls, hex_expr: str) -> str:
-        terms = {
-            f"term_{index}": _sql(
-                cls.name,
-                "feldera_digest_hex_term",
-                digits=cls._HEX_DIGITS,
-                hex_expr=hex_expr,
-                index=index + 1,
-                place=place,
-            )
-            for index, place in enumerate(cls._HEX_PLACE_VALUES)
-        }
-        return _sql(cls.name, "feldera_digest_hex_expression", **terms)
-
-    @staticmethod
-    def _decimal_type_sql(column_type) -> Optional[str]:
-        if isinstance(column_type, str):
-            match = re.match(
-                r"^DECIMAL\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)$",
-                column_type,
-                re.IGNORECASE,
-            )
-            return f"DECIMAL({match.group(1)},{match.group(2)})" if match else None
-        if not isinstance(column_type, dict):
-            return None
-        kind = column_type.get("type") or column_type.get("name")
-        if isinstance(kind, dict):
-            nested = FelderaAdapter._decimal_type_sql(kind)
-            if nested:
-                return nested
-            kind = kind.get("type") or kind.get("name")
-        if str(kind or "").upper() not in ("DECIMAL", "NUMERIC"):
-            return None
-        precision = column_type.get("precision")
-        scale = column_type.get("scale")
-        if precision is None or scale is None:
-            return None
-        return f"DECIMAL({int(precision)},{int(scale)})"
-
-    @classmethod
-    def bag_digest_sql(
-        cls,
-        relation: str,
-        columns: Sequence[str],
-        column_types: Optional[Sequence[object]] = None,
-    ) -> str:
-        """One row summarising a relation as a bag — no join, no set operation.
-
-        Groups by every column, then reduces the groups to three numbers: how
-        many distinct groups, the total row count, and a checksum mixing each
-        group's multiplicity with a hash of its values. Multiplicity is inside
-        the checksum, so a row present twice on one side and once on the other
-        changes it — the property a set-based probe loses.
-
-        Why no join: the group-and-count comparison ran, but its FULL JOIN still
-        hit "Unexpected record with negative weight" on the million-row join
-        views, and the labelled error placed the failure inside that comparison
-        rather than in either read. Aggregates over a Z-set view were measured to
-        survive retractions, so each side is reduced independently here and the
-        two digests are compared outside the engine.
-
-        NULLs are coalesced to a sentinel that cannot collide with the string
-        'NULL', so a NULL column and a literal 'NULL' hash differently.
-        """
-        separator = f"{_sql(cls.name, 'feldera_comma_separator')} "
-        types = list(column_types or [])
-        normalized = []
-        for index, column in enumerate(columns):
-            decimal_type = cls._decimal_type_sql(
-                types[index] if index < len(types) else None
-            )
-            value = (
-                _sql(
-                    cls.name,
-                    "feldera_decimal_cast",
-                    column=column,
-                    decimal_type=decimal_type,
-                )
-                if decimal_type
-                else column
-            )
-            normalized.append(
-                _sql(cls.name, "feldera_digest_normalize", value=value)
-            )
-        parts = separator.join(normalized)
-        hex_expr = _sql(cls.name, "feldera_digest_md5_hex", parts=parts)
-        row_hash = cls._hex_prefix_to_int(hex_expr)
-        return _sql(
-            cls.name,
-            "feldera_bag_digest",
-            relation=relation,
-            columns=separator.join(columns),
-            row_hash=row_hash,
-        )
-
-    @staticmethod
-    def bag_compare_sql(mv_name: str, sql: str, columns: Sequence[str]) -> str:
-        """One query returning the number of rows whose multiplicity differs.
-
-        Group both sides by every column and compare the per-group counts, so
-        this is BAG equality: a row present twice on one side and once on the
-        other is a difference. A plain anti-join would be set equality and would
-        miss exactly that, which matters most for the join-heavy queries where
-        the same row legitimately repeats.
-
-        Deliberately no set operation: a Feldera view is a Z-set and after
-        deltas contains negative-weight records, which the ad-hoc engine refuses
-        inside EXCEPT/INTERSECT. Grouping and joining are fine.
-
-        FULL JOIN so a group missing from either side counts, and NULL-safe
-        equality so grouping columns that are NULL still match each other —
-        plain `=` would leave those groups unjoined and report them as
-        differences.
-        """
-        separator = f"{_sql('feldera', 'feldera_comma_separator')} "
-        cols = separator.join(columns)
-        predicates = [
-            _sql("feldera", "feldera_bag_compare_predicate", column=column)
-            for column in columns
-        ]
-        return _sql(
-            "feldera",
-            "feldera_bag_compare",
-            mv_name=mv_name,
-            sql=sql,
-            columns=cols,
-            predicates=f" {_sql('feldera', 'feldera_and_separator')} ".join(predicates),
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineTimeout(f"{self.name}: validation timed out before reading {relation}")
+        sql = _sql(self.name, "feldera_view_read_all", mv_name=relation)
+        try:
+            with self._request(
+                "GET", f"/v0/pipelines/{self._pipeline}/query",
+                params={"sql": sql, "format": "parquet"}, timeout_s=remaining, stream=True,
+            ) as response:
+                if response.status_code >= 400:
+                    raise QueryFailed(f"{self.name}: could not read {relation}: {response.text[:600]}")
+                with path.open("wb") as output:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if time.monotonic() >= deadline:
+                            raise EngineTimeout(f"{self.name}: validation timed out while reading {relation}")
+                        output.write(chunk)
+        except requests.Timeout as exc:
+            raise EngineTimeout(f"{self.name}: validation timed out while reading {relation}") from exc
+        except requests.RequestException as exc:
+            raise EngineCrashed(f"{self.name}: snapshot transfer failed for {relation}: {exc}") from exc
 
     def verify(self, mv_name: str, sql: str, *, timeout_s: float) -> bool:
-        """Compare view against query inside Feldera, returning one row.
+        import duckdb
 
-        The corpus contains partial-key joins that produce ~1e6 rows at SF3;
-        reading both sides out and diffing them in Python transferred all of
-        that per query and was slow and fragile. This keeps the comparison in
-        the engine and transfers a single count.
-
-        Falls back to reading both sides only when the column list cannot be
-        established, since the grouped form needs the names.
-        """
         self._last_verification_error = ""
-        schema = self._view_schemas.get(mv_name.lower(), [])
-        columns = [name for name, _ in schema]
-        column_types = [column_type for _, column_type in schema]
-        if not columns:
-            columns = self._view_columns(mv_name, timeout_s=timeout_s)
-            column_types = []
-        if not columns:
-            view_rows = self._adhoc(
-                _sql(self.name, "feldera_view_read_all", mv_name=mv_name), timeout_s=timeout_s, label="view-read"
-            )
-            expected_rows = self._adhoc(
-                _sql(self.name, "feldera_base_read_all", sql=sql), timeout_s=timeout_s, label="base-query"
-            )
-            return self._normalize(view_rows) == self._normalize(expected_rows)
-
-        view = self._adhoc(
-            self.bag_digest_sql(mv_name, columns, column_types),
-            timeout_s=timeout_s,
-            label="view-digest",
-        )
+        deadline = time.monotonic() + timeout_s
+        if self._reference is None:
+            self._snapshot_dir = Path(self._reference_resources.enter_context(
+                TemporaryDirectory(prefix="ivm-bench-feldera-")
+            ))
+            self._reference = self._reference_resources.enter_context(duckdb.connect())
+        db = self._reference
+        source_sql = self._source_queries.get(mv_name, sql)
         try:
-            expected = self._adhoc(
-                self.bag_digest_sql(f"({sql}) __cb", columns, column_types),
-                timeout_s=timeout_s,
-                label="query-digest",
-            )
-        except QueryFailed as exc:
-            # Feldera's compiled SQL and ad-hoc query paths use different
-            # planners.  The pipeline can legitimately support a function
-            # (currently arg_min/arg_max and datediff) that the DataFusion
-            # ad-hoc endpoint rejects.  That leaves correctness unmeasured; it
-            # is not evidence that the materialized view itself failed.
-            if "Error during planning:" in str(exc):
-                raise VerificationUnsupported(str(exc)) from exc
-            raise
-        if not view or not expected:
-            raise QueryFailed(f"{self.name}: digest comparison produced no result")
-        keys = ("groups", "rows_total", "checksum")
-        if any(k not in view[0] or k not in expected[0] for k in keys):
-            raise QueryFailed(
-                f"{self.name}: digest missing fields; got {view[0]!r} / {expected[0]!r}"
-            )
-        correct = all(view[0][k] == expected[0][k] for k in keys)
-        if not correct:
-            self._last_verification_error = (
-                f"MV digest {view[0]!r} differs from base-query digest {expected[0]!r}"
-            )
-        return correct
+            for table in sorted(self._dirty_sources):
+                path = self._snapshot_dir / f"{table}.parquet"
+                self._snapshot(table, path, deadline=deadline)
+                db.read_parquet(str(path)).create_view(table, replace=True)
+                self._dirty_sources.remove(table)
+
+            expected_types = db.sql(source_sql).types
+            path = self._snapshot_dir / "__cb_actual.parquet"
+            self._snapshot(mv_name, path, deadline=deadline)
+            actual = db.read_parquet(str(path))
+            if len(actual.columns) != len(expected_types):
+                self._last_verification_error = (
+                    f"Feldera returned {len(actual.columns)} columns; DuckDB expected {len(expected_types)}"
+                )
+                return False
+            actual.create_view("__cb_actual", replace=True)
+            float_types = {"FLOAT", "DOUBLE", "REAL"}
+            columns = [
+                (name, "DOUBLE" if {str(found), str(expected)} & float_types else "")
+                for name, found, expected in zip(actual.columns, actual.types, expected_types)
+            ]
+            probe = _verify_probe("__cb_actual", source_sql, columns, engine="duckdb-openivm")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise EngineTimeout(f"{self.name}: validation timed out before DuckDB comparison")
+            timer = Timer(remaining, db.interrupt)
+            timer.start()
+            try:
+                ((differences,),) = db.execute(probe).fetchall()
+            finally:
+                timer.cancel()
+                timer.join()
+        except duckdb.InterruptException as exc:
+            raise EngineTimeout(f"{self.name}: DuckDB comparison timed out") from exc
+        except (duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException,
+                duckdb.NotImplementedException) as exc:
+            raise VerificationUnsupported(f"{self.name}: DuckDB could not validate the outputs: {exc}") from exc
+        except duckdb.Error as exc:
+            raise QueryFailed(f"{self.name}: DuckDB validation error: {exc}") from exc
+        if differences:
+            self._last_verification_error = f"DuckDB reference bag difference count is {differences}"
+        return differences == 0
 
     def verification_error(self) -> str:
         return self._last_verification_error
 
-    @staticmethod
-    def _diff_value(row):
-        """Read the probe's single count out of a result row.
-
-        The alias survives as `diff` in every shape observed, but a single-column
-        row is unambiguous regardless of what the engine called the column, so
-        fall back to its only value rather than failing on a naming difference.
-        """
-        if not isinstance(row, dict):
-            return row[0] if row else None
-        for key in ("diff", "DIFF", "Diff"):
-            if key in row and row[key] is not None:
-                return row[key]
-        values = [v for v in row.values() if v is not None]
-        if len(row) == 1 and values and isinstance(values[0], (int, float)):
-            # Numeric only: a single-column row holding an error string would
-            # otherwise be returned and then blow up on int(), turning an engine
-            # message into an unattributable harness error.
-            return values[0]
-        return None
-
     def drop_mv(self, mv_name: str) -> None:
         # Views live in the batch program; dropping one would mean recompiling.
         return None
+
+    def plan_artifacts(self) -> dict:
+        if not self._deployed:
+            return {}
+        response = self._request("GET", f"/v0/pipelines/{self._pipeline}/dataflow_graph", timeout_s=120)
+        if response.status_code != 200:
+            raise QueryFailed(f"{self.name}: dataflow graph unavailable: {response.text[:400]}")
+        return {"dataflow_graph": response.json()}
 
     def teardown(self) -> None:
         try:
             self._request("DELETE", f"/v0/pipelines/{self._pipeline}", timeout_s=120)
         except Exception:
             logger.debug("[%s] pipeline cleanup failed", self.name, exc_info=True)
+        finally:
+            self._reference_resources.close()
 
 
-class _FabricAdapter(EngineAdapter):
-    """Fabric Spark engines.
-
-    Not wired yet: the repo drives Fabric through dbt over Livy with an AAD
-    token (services/fabric.py provisions the workspace and mints tokens) and has
-    no direct statement-submission helper for ad-hoc SQL. The compiler bench needs
-    one — a Fabric equivalent of spark_openivm_sources.LivyClient — before these
-    engines can run. Raising here keeps a Fabric run from silently reporting
-    zeros that would read as "no queries incrementalizable".
-    """
+class FabricVanillaAdapter(EngineAdapter):
+    name = "fabric-jvm-35"
 
     def setup(self, corpus: Corpus) -> None:
-        raise EngineCrashed(
-            f"{self.name}: compiler-bench needs a direct Fabric Livy SQL client; "
-            "services/fabric.py only provisions the workspace and mints tokens. "
-            "Wire a Fabric statement-submit helper before enabling this engine."
-        )
-
-
-class FabricOpenIVMAdapter(_FabricAdapter):
-    name = "fabric-openivm-jvm-35"
-
-
-class FabricVanillaAdapter(_FabricAdapter):
-    name = "fabric-jvm-35"
+        raise EngineCrashed("The compiler survey uses the incremental Fabric OpenIVM adapter.")
 
 
 _CLOUD_ADAPTERS = {
     "databricks-enzyme": DatabricksEnzymeAdapter,
     "feldera": FelderaAdapter,
-    "fabric-openivm-jvm-35": FabricOpenIVMAdapter,
     "fabric-jvm-35": FabricVanillaAdapter,
 }
 
 
 def get_adapter(engine: str) -> Optional[EngineAdapter]:
+    if engine == "databricks-openivm":
+        from services.compiler_bench.engines_databricks_openivm import DatabricksOpenIVMAdapter
+
+        return DatabricksOpenIVMAdapter()
+    if engine == "fabric-openivm-jvm-35":
+        from services.compiler_bench.engines_fabric import FabricOpenIVMAdapter
+
+        return FabricOpenIVMAdapter()
     factory = _CLOUD_ADAPTERS.get(engine)
     return factory() if factory else None

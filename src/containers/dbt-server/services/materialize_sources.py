@@ -3,13 +3,14 @@
 import io
 import json
 import math
+import os
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
 import pyarrow as pa
 from deltalake import DeltaTable
-from psycopg2 import sql
+from psycopg2 import connect as pg_connect, sql
 
 from sql_catalog import load_sql
 from services.ducklake_sources import (
@@ -25,6 +26,17 @@ from services.ducklake_sources import (
 COPY_CHUNK_BYTES = 16 * 1024 * 1024
 ARROW_BATCH_ROWS = 256
 
+
+def connect():
+    connection = pg_connect(
+        host=os.environ.get("MATERIALIZE_HOST", "materialize-emulator"),
+        port=int(os.environ.get("MATERIALIZE_PORT", "6875")),
+        user=os.environ.get("MATERIALIZE_USER", "materialize"),
+        dbname=os.environ.get("MATERIALIZE_DATABASE", "materialize"),
+        connect_timeout=10,
+    )
+    connection.autocommit = True
+    return connection
 
 def _materialize_type(value):
     if pa.types.is_boolean(value):

@@ -18,6 +18,9 @@ RUN apt-get update \
 WORKDIR /src
 RUN git clone "${DBSPNET_REPO}" . \
  && git checkout "${DBSPNET_COMMIT}"
+COPY CompilerBenchSession.cs src/DbspNet.Sql/Compiler/CompilerBenchSession.cs
+COPY register-compiler-bench.sh /tmp/register-compiler-bench.sh
+RUN sh /tmp/register-compiler-bench.sh src/DbspNet.Server/Program.cs
 # ReadyToRun: a fresh process (a restart included) starts from precompiled code, not tier-0 JIT
 # (dbsp-net docs/design-durable-state.md, issue #8).
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \

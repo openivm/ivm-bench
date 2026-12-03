@@ -35,7 +35,8 @@ class DatagenEntrypointTest(unittest.TestCase):
         }
         return subprocess.run(
             ["bash", str(REPO / "src/containers/tpc-di-gen/entrypoint.sh")],
-            env=env, text=True, capture_output=True, timeout=15,
+            # The 54-batch fixture generates and hashes files in many subprocesses.
+            env=env, text=True, capture_output=True, timeout=60,
         )
 
     def assert_rejected(self, root, message, output="output/horizon-53", **failures):
