@@ -228,9 +228,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           clean: true
+          ref: a7d33a2f7645543fb6e5bf0eae154beb10f4ff34
 
       - name: "🧪 Run storage collector unit tests"
         run: bash tools/scripts/github/run-unit-tests.sh
+
+      - name: "Copy the pinned mixed-DML experiment"
+        env:
+          DISPATCH_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$DISPATCH_COMMIT"
+          EXPERIMENT=src/containers/benchmark-server/experiments/paper-sf100-mixed-databricks-full.json
+          git show "$DISPATCH_COMMIT:$EXPERIMENT" > "$EXPERIMENT"
 
       - name: "🧬 Resolve experiments file"
         id: experiments
