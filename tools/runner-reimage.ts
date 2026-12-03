@@ -86,6 +86,8 @@ let operationId = '';
 let evidenceFile = '';
 // Cleanup for run commands this rollout could not delete; a later plan refuses while they exist.
 const leftovers: string[] = [];
+// Instances with a run command whose outcome is unknown; nothing else is run on them.
+const unsettledInstances = new Set<string>();
 function evidence(event: string, data: Record<string, unknown> = {}) {
   if (evidenceFile) appendFileSync(evidenceFile, `${JSON.stringify({ at: new Date().toISOString(), operation: operationId, event, ...data })}\n`);
 }
@@ -508,17 +510,22 @@ async function runScript(ctx: Context, instanceId: string, suffix: string, file:
       });
     } catch (err) {
       leftovers.push(cleanup);
+      unsettledInstances.add(instanceId);
       throw err;
     }
     evidence('run-command-submitted', { instanceId, runCommand: name, script: file });
     const deadline = Date.now() + (timeoutMinutes + 10) * 60_000;
     let view: any;
     for (;;) {
-      view = (await arm('GET', `${path}&$expand=instanceView`)).body.properties.instanceView ?? {};
+      view = await arm('GET', `${path}&$expand=instanceView`).then((reply) => reply.body.properties.instanceView ?? {}, (err) => {
+        log(`warning: could not read run command ${name}: ${err.message}`);
+        return {};
+      });
       if (['Succeeded', 'Failed', 'TimedOut', 'Canceled'].includes(view.executionState)) break;
       if (Date.now() > deadline) {
         leftovers.push(cleanup);
-        throw new Error(`run command ${name} still ${view.executionState} after ${timeoutMinutes + 10} min; left in place for inspection`);
+        unsettledInstances.add(instanceId);
+        throw new Error(`run command ${name} still ${view.executionState ?? 'unreadable'} after ${timeoutMinutes + 10} min; left in place for inspection`);
       }
       await sleep(15);
     }
@@ -601,20 +608,28 @@ async function reregister(ctx: Context, instance: Instance): Promise<VmReport> {
 
 const sameLabels = (a: string[], b: string[]) => [...a].sort().join(',') === [...b].sort().join(',');
 
-// A failed or interrupted recovery hands the runner its labels back once it is offline. A
-// reimaged instance is first fenced again, after first boot, which may have registered it.
-// If the runner cannot be verified offline, it keeps only the quarantine label instead, so
-// the repository's workflows do not route to it.
+// A failed or interrupted recovery hands the runner its labels back once it is verified
+// offline. Once a stop has been attempted, the instance is stopped again first; a reimaged
+// one after first boot, which may have registered it. A runner that was not reimaged and
+// still runs a job is as it was before the rollout and gets its labels back too. Otherwise
+// it keeps only the quarantine label, so the repository's workflows do not route to it.
 async function restoreAfterFailure(ctx: Context, instance: Instance, labels: string[], reimaged: boolean, fenced: boolean): Promise<boolean> {
   restoring = true;
   const { instanceId, computerName } = instance;
-  let offline = !reimaged;
-  if (reimaged) {
+  let safe = !reimaged && !fenced;
+  let stillBusy = false;
+  if (unsettledInstances.has(instanceId)) {
+    log(`ERROR: a run command on ${computerName} has an unknown outcome, so it is not stopped again.`);
+    safe = false;
+  } else if (reimaged || fenced) {
     try {
-      const result = await runScript(ctx, instanceId, 'restore', 'runner-reimage-offline.sh', 60, [{ name: 'WAIT_FIRST_BOOT', value: '1' }]);
-      evidence('restore-offline', { instanceId, computerName, state: result.state, exitCode: result.exitCode, report: parseVmReport(result.output).fields, deleted: result.deleted });
-      offline = settled(result);
-      if (!offline) log(`ERROR: could not take ${computerName} offline after the failure: run command ${result.state} with exit ${result.exitCode}\n${result.output}${result.error}`);
+      const result = await runScript(ctx, instanceId, 'restore', 'runner-reimage-offline.sh', reimaged ? 60 : 10,
+        reimaged ? [{ name: 'WAIT_FIRST_BOOT', value: '1' }] : []);
+      const { fields } = parseVmReport(result.output);
+      evidence('restore-offline', { instanceId, computerName, reimaged, state: result.state, exitCode: result.exitCode, report: fields, deleted: result.deleted });
+      stillBusy = !reimaged && result.exitCode === 3 && fields.state === 'busy';
+      safe = settled(result) || stillBusy;
+      if (!safe) log(`ERROR: could not take ${computerName} offline after the failure: run command ${result.state} with exit ${result.exitCode}\n${result.output}${result.error}`);
     } catch (err) {
       log(`ERROR: could not take ${computerName} offline after the failure: ${(err as Error).message}`);
     }
@@ -624,16 +639,17 @@ async function restoreAfterFailure(ctx: Context, instance: Instance, labels: str
     log(`No runner named ${computerName} is registered, so there are no labels to restore.`);
     return false;
   }
-  const wanted = offline ? labels : [QUARANTINE_LABEL];
+  const wanted = safe ? labels : [QUARANTINE_LABEL];
   await setLabels(ctx, runner.id, wanted);
   const now = customLabels((await github('GET', `/repos/${ctx.repo}/actions/runners/${runner.id}`)).body as Runner);
   if (!sameLabels(now, wanted)) throw new Error(`runner ${runner.id} has labels [${now.join(', ')}] after setting [${wanted.join(', ')}]`);
-  evidence('labels-after-failure', { instanceId, computerName, runnerId: runner.id, labels: now, offline });
-  if (!offline) {
+  evidence('labels-after-failure', { instanceId, computerName, runnerId: runner.id, labels: now, safe, stillBusy });
+  if (!safe) {
     log(`ERROR: ${computerName} may be running, so runner ${runner.id} keeps only ${QUARANTINE_LABEL}; jobs that select only self-hosted, Linux or X64 can still reach it.`);
     return false;
   }
-  log(`Restored labels [${labels.join(', ')}] on runner ${runner.id}${reimaged || fenced ? '; it stays offline until a rerun recovers it' : ''}.`);
+  const state = stillBusy ? '; it was not stopped and still runs a job' : reimaged || fenced ? '; it stays offline until a rerun recovers it' : '';
+  log(`Restored labels [${labels.join(', ')}] on runner ${runner.id}${state}.`);
   return true;
 }
 

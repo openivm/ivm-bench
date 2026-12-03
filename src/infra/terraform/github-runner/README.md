@@ -67,9 +67,9 @@ The subscription comes from `--subscription`, `AZURE_SUBSCRIPTION_ID`,
 `TF_SUBSCRIPTION_ID` in `.env` or the `az` default, and the repository from `--repo`,
 `GH_REPO` or the checkout's `origin`. The tool stops at the first instance that fails.
 On a failure or a single Ctrl+C it finishes any Run Command or reimage Azure has
-already accepted, then restores that runner's labels; a node it already took offline
-or reimaged is stopped again first and stays offline until it is fixed and rerun with
-`--instance-ids <id>`. A node that cannot be verified offline keeps only
+already accepted, then restores that runner's labels; a node it tried to take offline or
+reimaged is stopped again first and stays offline until it is fixed and rerun with
+`--instance-ids <id>` (one not yet reimaged that is still running a job is left running). A node that cannot be verified offline keeps only
 `runner-reimage-quarantine`, as does a forced exit (a second Ctrl+C, or killing the
 process); rerun with `--instance-ids <id> --labels <labels>`. A Run Command the tool
 could not delete is printed with its `az vmss run-command delete` command, and the exit

@@ -90,12 +90,24 @@ prepare() {
 }
 
 TMP_ENV=
-# Removes the registration token from disk; fails if any copy is left.
+# Removes the registration token from disk; fails unless every file is verified clean.
 scrub() {
-  [[ -n $TMP_ENV ]] && rm -f "$TMP_ENV"
-  [[ -f $ENV_FILE ]] && sed -i 's/^GH_RUNNER_TOKEN=.*/GH_RUNNER_TOKEN=/' "$ENV_FILE"
-  [[ -f $LOG ]] && perl -pi -e 's/\Q$ENV{GH_RUNNER_TOKEN}\E/[REDACTED]/g' "$LOG"
-  ! grep -qsF -- "$GH_RUNNER_TOKEN" "$ENV_FILE" "$LOG"
+  local rc=0 file
+  if [[ -n $TMP_ENV ]]; then
+    rm -f "$TMP_ENV" || rc=1
+  fi
+  if [[ -f $ENV_FILE ]]; then
+    sed -i 's/^GH_RUNNER_TOKEN=.*/GH_RUNNER_TOKEN=/' "$ENV_FILE" || rc=1
+  fi
+  if [[ -f $LOG ]]; then
+    perl -pi -e 's/\Q$ENV{GH_RUNNER_TOKEN}\E/[REDACTED]/g' "$LOG" || rc=1
+  fi
+  for file in "$ENV_FILE" "$LOG" ${TMP_ENV:+"$TMP_ENV"}; do
+    [[ -e $file ]] || continue
+    grep -qF -- "$GH_RUNNER_TOKEN" "$file"
+    [[ $? == 1 ]] || rc=1
+  done
+  return "$rc"
 }
 
 register() {
@@ -104,8 +116,8 @@ register() {
   [[ $(runner_version) == "$RUNNER_VERSION" ]] || { report error=runner_not_prepared; return 4; }
 
   local rc
-  trap 'scrub' EXIT
-  trap 'scrub; exit 143' HUP INT TERM
+  trap 'scrub || { report token_scrubbed=no; exit 6; }' EXIT
+  trap 'exit 143' HUP INT TERM
   TMP_ENV=$(mktemp /opt/gh-runner/.runner.env.XXXXXX) || return 4
   chmod 600 "$TMP_ENV"
   grep -vE '^(GH_REPO|GH_RUNNER_TOKEN|RUNNER_LABELS|RUNNER_VERSION)=' "$ENV_FILE" >"$TMP_ENV"
@@ -113,11 +125,15 @@ register() {
     "$GH_REPO_URL" "$GH_RUNNER_TOKEN" "$RUNNER_LABELS" "$RUNNER_VERSION" >>"$TMP_ENV"
   mv -f "$TMP_ENV" "$ENV_FILE" || return 4
   TMP_ENV=
+  # The unit stays active after a first boot that registered the runner, and config.sh then
+  # refuses the configured runner; --replace takes over its registration without them.
+  systemctl stop "$UNIT"
   systemctl reset-failed "$UNIT" 2>/dev/null
-  rm -f "$MARKER"
+  rm -f "$MARKER" "$RUNNER_HOME/.runner" "$RUNNER_HOME/.credentials" "$RUNNER_HOME/.credentials_rsaparams"
   timeout 1800 systemctl start "$UNIT"
   rc=$?
   if ! scrub; then
+    trap - EXIT HUP INT TERM
     report token_scrubbed=no
     return 6
   fi
