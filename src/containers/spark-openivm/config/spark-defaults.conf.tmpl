@@ -187,3 +187,10 @@ spark.eventLog.logStageExecutorMetrics=true
 spark.openivm.refresh.windowRunningIncremental.enabled=true
 spark.openivm.refresh.groupedWindowState.enabled=true
 spark.openivm.compile.classificationCache.enabled=true
+
+# Data-dependent refresh skips: consume CDF batches whose commits are no-ops or
+# whose signed rows cancel exactly; skip refreshes with empty source deltas.
+spark.openivm.refresh.noopFastExit.enabled=true
+spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true
+# Rank only the affected partitions' bounded candidates for top-K windows.
+spark.openivm.refresh.boundedRank.enabled=true
