@@ -4,11 +4,15 @@ import { orderTargets, parseVmReport, reportProblems } from './runner-reimage.ts
 import type { Job, Runner, Target } from './runner-reimage.ts';
 
 const repoUrl = 'https://github.com/openivm/ivm-bench';
-const healthy = [
+const expected = { computerName: 'ivm-bench-vmss-runner000002', repoUrl: `${repoUrl}/`, runnerVersion: '2.338.2' };
+const prepared = [
   'REPORT host=ivm-bench-vmss-runner000002 boot=2026-12-03T01:02:03',
   'REPORT pre_smoke_rc=0 pre_smoke_s=1',
   'REPORT runner_version_before=2.331.0',
   'REPORT runner_version=2.338.2',
+].join('\n');
+const registered = [
+  'REPORT token_scrubbed=yes',
   'REPORT bootstrap_rc=0 bootstrap_state=inactive marker=yes',
   `REPORT runner_json={"agentId":31,"agentName":"ivm-bench-vmss-runner000002","gitHubUrl":"${repoUrl}"}`,
   'REPORT runner_service=active',
@@ -16,23 +20,24 @@ const healthy = [
   'REPORT post_smoke_default_rc=0 post_smoke_default_s=1',
 ].join('\n');
 
-test('accepts a registered runner whose Docker smokes passed', () => {
-  const report = parseVmReport(`noise\n${healthy}\n`);
+test('accepts a prepared instance and a registered runner whose Docker smokes passed', () => {
+  assert.deepEqual(reportProblems(parseVmReport(`noise\n${prepared}\n`), 'prepare', expected), []);
+  const report = parseVmReport(`noise\n${registered}\n`);
   assert.equal(report.runner?.agentId, 31);
-  assert.deepEqual(reportProblems(report, 'ivm-bench-vmss-runner000002', `${repoUrl}/`, '2.338.2'), []);
+  assert.deepEqual(reportProblems(report, 'register', expected), []);
 });
 
-test('rejects a Docker timeout, a stale runner version and a registration to the wrong runner or repository', () => {
-  const report = parseVmReport(healthy
-    .replace('pre_smoke_rc=0', 'pre_smoke_rc=124')
-    .replace('runner_version=2.338.2', 'runner_version=2.331.0')
+test('rejects a Docker timeout, a stale runner version, an unscrubbed token and a registration to the wrong runner or repository', () => {
+  const stale = parseVmReport(prepared.replace('pre_smoke_rc=0', 'pre_smoke_rc=124').replace('runner_version=2.338.2', 'runner_version=2.331.0'));
+  assert.deepEqual(reportProblems(stale, 'prepare', expected), ['pre_smoke_rc=124', 'runner_version=2.331.0, expected 2.338.2']);
+  const wrong = parseVmReport(registered
+    .replace('token_scrubbed=yes', 'token_scrubbed=no')
     .replace('"agentName":"ivm-bench-vmss-runner000002"', '"agentName":"other"')
     .replace(repoUrl, 'https://github.com/old-owner/ivm-bench'));
-  assert.deepEqual(reportProblems(report, 'ivm-bench-vmss-runner000002', repoUrl, '2.338.2'), [
-    'pre_smoke_rc=124',
-    'runner_version=2.331.0, expected 2.338.2',
+  assert.deepEqual(reportProblems(wrong, 'register', expected), [
+    'token_scrubbed=no',
     'registered as other, expected ivm-bench-vmss-runner000002',
-    `registered to https://github.com/old-owner/ivm-bench, expected ${repoUrl}`,
+    `registered to https://github.com/old-owner/ivm-bench, expected ${repoUrl}/`,
   ]);
 });
 

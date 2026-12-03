@@ -32,16 +32,23 @@ without touching the scale set model, so nothing else rolls out. For each instan
 2. Stops the runner application through a managed Run Command
    (`tools/runner-reimage-offline.sh`), because jobs that only ask for the built-in
    `self-hosted`, `Linux` or `X64` labels can still reach a quarantined runner. The
-   script freezes the listener, refuses while a job runs, then kills the service.
-3. Reimages that instance only and waits until Azure reports it running and healthy.
-4. Mints a one-hour registration token for the canonical repository and passes it to
-   the instance as a protected parameter of a managed Run Command
-   (`tools/runner-reimage-vm.sh`), which pulls `ubuntu:22.04`, runs the host-network
-   Docker smoke, installs the runner release the repository currently offers
-   (checksum-verified), re-registers the runner with `--replace`, clears the token from
-   `/opt/gh-runner/runner.env` and repeats the smoke.
-5. Checks that GitHub lists the same runner name online on that release, then
-   restores its labels.
+   script freezes the listener, refuses while a job runs, then kills and stops every
+   runner unit, including ones with a queued start, and checks that none is left. It
+   runs even for an instance with no registered runner.
+3. Reimages that instance only and waits until Azure reports it running and, with an
+   Application Health extension, healthy.
+4. Waits for first boot to finish and runs the same stop again, because first boot
+   registers the runner when the token in the scale set model has not expired.
+5. Runs `tools/runner-reimage-vm.sh` twice as a managed Run Command. The first run
+   pulls `ubuntu:22.04`, runs the host-network Docker smoke and installs the runner
+   release the repository currently offers (checksum-verified). Only then is a
+   one-hour registration token minted for the canonical repository and passed as a
+   protected parameter to the second run, which re-registers the runner with
+   `--replace`, removes the token from disk (failing if any copy is left) and repeats
+   the smoke.
+6. Checks that GitHub lists the same runner name online on that release and that
+   Azure still reports the instance healthy, then restores its labels and reads them
+   back.
 
 A reimage otherwise reinstalls the runner version pinned at the last `apply`. GitHub
 stops queuing jobs to runners that miss a release by 30 days, and auto-update only
@@ -59,11 +66,18 @@ npm run runner:reimage -- --vmss ivm-bench-vmss-runner --instance-ids 2 --execut
 The subscription comes from `--subscription`, `AZURE_SUBSCRIPTION_ID`,
 `TF_SUBSCRIPTION_ID` in `.env` or the `az` default, and the repository from `--repo`,
 `GH_REPO` or the checkout's `origin`. The tool stops at the first instance that fails.
-On a failure or a single Ctrl+C it restores that runner's labels; a node it already
-took offline or reimaged stays offline until it is fixed and rerun with
-`--instance-ids <id>`. A reimaged node that is online but cannot be stopped keeps
+On a failure or a single Ctrl+C it finishes any Run Command or reimage Azure has
+already accepted, then restores that runner's labels; a node it already took offline
+or reimaged is stopped again first and stays offline until it is fixed and rerun with
+`--instance-ids <id>`. A node that cannot be verified offline keeps only
 `runner-reimage-quarantine`, as does a forced exit (a second Ctrl+C, or killing the
-process); rerun with `--instance-ids <id> --labels <labels>`. Evidence, without credentials, goes to
+process); rerun with `--instance-ids <id> --labels <labels>`. A Run Command the tool
+could not delete is printed with its `az vmss run-command delete` command, and the exit
+code is non-zero.
+
+Run one rollout per scale set at a time. There is no lock: each instance's recovery
+only refuses to start while another runner carries `runner-reimage-quarantine` or
+another rollout's Run Command exists in the scale set. Evidence, without credentials, goes to
 `.logs/runner-reimage/<vmss>-<time>.jsonl`. It runs unattended once these credentials
 exist on the operator machine; they never reach the runners:
 

@@ -1,19 +1,41 @@
 #!/bin/bash
-# Re-registers a freshly reimaged VMSS runner. tools/runner-reimage.ts runs this as root
-# through an Azure managed Run Command; GH_RUNNER_TOKEN arrives as a protected parameter
-# and GH_REPO_URL, RUNNER_LABELS and the RUNNER_VERSION/URL/SHA256 release as plain ones.
+# Re-registers a freshly reimaged VMSS runner. tools/runner-reimage.ts runs it as root through
+# two managed Run Commands, after runner-reimage-offline.sh has waited for first boot and
+# stopped any runner that boot registered:
+#   PHASE=prepare   Docker smoke, then install the RUNNER_VERSION/URL/SHA256 release.
+#   PHASE=register  GH_RUNNER_TOKEN (protected, minted just before), GH_REPO_URL and
+#                   RUNNER_LABELS go into the module's bootstrap, which registers the runner;
+#                   the token is scrubbed from disk, then Docker is smoked again.
 # Only "REPORT key=value" lines are parsed.
-# Exit codes: 3 Docker failed before registration, 4 install or registration failed,
-# 5 Docker failed after.
+# Exit codes: 3 not ready or Docker failed before registration, 4 install or registration
+# failed, 5 Docker failed after, 6 the token could not be scrubbed.
 set -uo pipefail
 
 ENV_FILE=/opt/gh-runner/runner.env
 UNIT=gh-runner-bootstrap.service
 MARKER=/var/lib/gh-runner/.bootstrap-complete
 LOG=/var/log/gh-runner-bootstrap.log
+# perl reads the token from the environment to redact it.
+export GH_RUNNER_TOKEN="${GH_RUNNER_TOKEN:-}"
 
 report() { echo "REPORT $*"; }
 unit_state() { systemctl show -p ActiveState --value "$1"; }
+
+# Nothing on the instance changes until first boot has finished and no runner is running.
+ready() {
+  [[ $(cloud-init status 2>/dev/null | awk '{print $2}') == done ]] || { report error=cloud_init_unfinished; return 3; }
+  if [[ $(unit_state "$UNIT") == activating ]] || systemctl list-jobs --no-legend 2>/dev/null | grep -F "$UNIT" >/dev/null; then
+    report error=first_bootstrap_unfinished
+    return 3
+  fi
+  if pgrep -f 'bin/Runner[.](Listener|Worker)' >/dev/null; then
+    report error=runner_running
+    return 3
+  fi
+  [[ -f $ENV_FILE ]] || { report error=runner_env_missing; return 3; }
+  RUNNER_USER=$(set -a && . "$ENV_FILE" && echo "${RUNNER_USER:-azureuser}")
+  RUNNER_HOME=/home/$RUNNER_USER/actions-runner
+}
 
 # The repository's Docker readiness check: a bounded host-network container start.
 smoke() {
@@ -40,7 +62,6 @@ install_runner() {
     rm -f "$tarball"
     return 1
   fi
-  systemctl stop 'actions.runner.*' 2>/dev/null
   rm -rf "$RUNNER_HOME"/bin "$RUNNER_HOME"/bin.* "$RUNNER_HOME"/externals "$RUNNER_HOME"/externals.*
   mkdir -p "$RUNNER_HOME"
   tar -xzf "$tarball" -C "$RUNNER_HOME"
@@ -50,51 +71,58 @@ install_runner() {
   return "$rc"
 }
 
-main() {
-  : "${GH_RUNNER_TOKEN:?missing}" "${GH_REPO_URL:?missing}" "${RUNNER_LABELS:?missing}"
+prepare() {
   : "${RUNNER_VERSION:?missing}" "${RUNNER_URL:?missing}" "${RUNNER_SHA256:?missing}"
   report "host=$(hostname) boot=$(uptime -s | tr ' ' T)"
-
-  # First boot runs cloud-init and the bootstrap with the scale set's expired token.
-  timeout 1200 cloud-init status --wait >/dev/null 2>&1
-  report "cloud_init=$(cloud-init status 2>/dev/null | awk '{print $2}')"
-  # runcmd queues the unit with --no-block, so it can still be inactive with a pending job.
-  local i
-  for i in $(seq 1 150); do
-    [[ $(unit_state "$UNIT") == activating ]] || systemctl list-jobs --no-legend 2>/dev/null | grep -F "$UNIT" >/dev/null || break
-    sleep 10
-  done
-  report "first_bootstrap=$(unit_state "$UNIT")"
-
-  [[ -f $ENV_FILE ]] || { report "error=runner_env_missing"; return 3; }
-  RUNNER_USER=$(set -a && . "$ENV_FILE" && echo "${RUNNER_USER:-azureuser}")
-  RUNNER_HOME=/home/$RUNNER_USER/actions-runner
-  command -v docker >/dev/null || { report "error=docker_missing"; return 3; }
+  ready || return
+  command -v docker >/dev/null || { report error=docker_missing; return 3; }
   report "docker_server=$(timeout 10s docker version --format '{{.Server.Version}}' 2>/dev/null)"
-  timeout 600 docker pull -q ubuntu:22.04 >/dev/null || { report "error=image_pull_failed"; return 3; }
+  timeout 600 docker pull -q ubuntu:22.04 >/dev/null || { report error=image_pull_failed; return 3; }
   smoke pre_smoke --network host || return 3
 
   local installed
   installed=$(runner_version)
   report "runner_version_before=${installed:-none}"
   if [[ $installed != "$RUNNER_VERSION" ]]; then
-    install_runner || { report "error=runner_install_failed"; return 4; }
+    install_runner || { report error=runner_install_failed; return 4; }
   fi
   report "runner_version=$(runner_version)"
+}
 
-  local tmp rc
-  tmp=$(mktemp /opt/gh-runner/.runner.env.XXXXXX) || return 4
-  chmod 600 "$tmp"
-  grep -vE '^(GH_REPO|GH_RUNNER_TOKEN|RUNNER_LABELS|RUNNER_VERSION)=' "$ENV_FILE" >"$tmp"
+TMP_ENV=
+# Removes the registration token from disk; fails if any copy is left.
+scrub() {
+  [[ -n $TMP_ENV ]] && rm -f "$TMP_ENV"
+  [[ -f $ENV_FILE ]] && sed -i 's/^GH_RUNNER_TOKEN=.*/GH_RUNNER_TOKEN=/' "$ENV_FILE"
+  [[ -f $LOG ]] && perl -pi -e 's/\Q$ENV{GH_RUNNER_TOKEN}\E/[REDACTED]/g' "$LOG"
+  ! grep -qsF -- "$GH_RUNNER_TOKEN" "$ENV_FILE" "$LOG"
+}
+
+register() {
+  : "${GH_RUNNER_TOKEN:?missing}" "${GH_REPO_URL:?missing}" "${RUNNER_LABELS:?missing}" "${RUNNER_VERSION:?missing}"
+  ready || return
+  [[ $(runner_version) == "$RUNNER_VERSION" ]] || { report error=runner_not_prepared; return 4; }
+
+  local rc
+  trap 'scrub' EXIT
+  trap 'scrub; exit 143' HUP INT TERM
+  TMP_ENV=$(mktemp /opt/gh-runner/.runner.env.XXXXXX) || return 4
+  chmod 600 "$TMP_ENV"
+  grep -vE '^(GH_REPO|GH_RUNNER_TOKEN|RUNNER_LABELS|RUNNER_VERSION)=' "$ENV_FILE" >"$TMP_ENV"
   printf 'GH_REPO=%s\nGH_RUNNER_TOKEN=%s\nRUNNER_LABELS=%s\nRUNNER_VERSION=%s\n' \
-    "$GH_REPO_URL" "$GH_RUNNER_TOKEN" "$RUNNER_LABELS" "$RUNNER_VERSION" >>"$tmp"
-  mv -f "$tmp" "$ENV_FILE"
+    "$GH_REPO_URL" "$GH_RUNNER_TOKEN" "$RUNNER_LABELS" "$RUNNER_VERSION" >>"$TMP_ENV"
+  mv -f "$TMP_ENV" "$ENV_FILE" || return 4
+  TMP_ENV=
   systemctl reset-failed "$UNIT" 2>/dev/null
   rm -f "$MARKER"
   timeout 1800 systemctl start "$UNIT"
   rc=$?
-  sed -i 's/^GH_RUNNER_TOKEN=.*/GH_RUNNER_TOKEN=/' "$ENV_FILE"
-  perl -pi -e 's/\Q$ENV{GH_RUNNER_TOKEN}\E/[REDACTED]/g' "$LOG"
+  if ! scrub; then
+    report token_scrubbed=no
+    return 6
+  fi
+  trap - EXIT HUP INT TERM
+  report token_scrubbed=yes
   report "bootstrap_rc=$rc bootstrap_state=$(unit_state "$UNIT") marker=$([[ -f $MARKER ]] && echo yes || echo no)"
   if ((rc != 0)); then
     tail -n 15 "$LOG"
@@ -109,5 +137,9 @@ main() {
   smoke post_smoke_default || return 5
 }
 
-main 2>&1 | perl -pe 's/\Q$ENV{GH_RUNNER_TOKEN}\E/[REDACTED]/g if length $ENV{GH_RUNNER_TOKEN}'
+case ${PHASE:-} in
+  prepare) prepare 2>&1 ;;
+  register) register 2>&1 | perl -pe 's/\Q$ENV{GH_RUNNER_TOKEN}\E/[REDACTED]/g if length $ENV{GH_RUNNER_TOKEN}' ;;
+  *) echo "REPORT error=unknown_phase" && false ;;
+esac
 exit "${PIPESTATUS[0]}"
