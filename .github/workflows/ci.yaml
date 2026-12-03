@@ -12,7 +12,7 @@
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
-run-name: ${{ (github.event_name == 'push' || inputs.post_merge_profile) && 'CI SF10 + SF100' || '' }}
+run-name: SF100 mixed TPC-DI — Databricks FULL x2
 
 on:
   push:
@@ -192,7 +192,7 @@ jobs:
                 "timeout_minutes": "1440",
                 "publish_dashboard": true
               }]') || fromJSON(format('[{0}]', toJSON(inputs))) }}
-    runs-on: [self-hosted, Linux, X64, ivm-bench-azure]
+    runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "000002"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
     timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '500') }}
 
