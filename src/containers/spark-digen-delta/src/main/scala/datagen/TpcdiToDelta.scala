@@ -151,12 +151,12 @@ object TpcdiToDelta {
     }
     val spark = sparkBuilder.getOrCreate()
 
-    val cadences = sys.env.getOrElse("REFRESH_CADENCES", "").split(",").filter(_.nonEmpty).map(_.toInt).toSeq
+    val rates = sys.env.getOrElse("REFRESH_RATES", "").split(",").filter(_.nonEmpty).map(BigDecimal(_)).toSeq
     val refresh = if (repeated) Some(new RepeatedRefresh(
       spark, deltaPath, augmented, horizon,
       sys.env.getOrElse("REFRESH_COUNT", "20").toInt,
       BigDecimal(sys.env.getOrElse("REFRESH_PCT", "1")),
-      cadences,
+      rates,
     )) else None
 
     def augmentedBatch(df: DataFrame, eventColumn: String, batch: Int): DataFrame = {
@@ -915,7 +915,9 @@ object TpcdiToDelta {
 
       val root = new File(deltaPath)
       writeIcebergBatches(root, "")
-      cadences.foreach(count => writeIcebergBatches(new File(root, s"cadence-$count"), s"cadence${count}_"))
+      rates.map(RepeatedRefresh.rateLabel).foreach { label =>
+        writeIcebergBatches(new File(root, s"rate-$label"), s"rate${label.replace('.', '_')}_")
+      }
       val audit = new File(root, "audit")
       if (deltaExists(audit.getAbsolutePath)) writeIceberg(audit, "common", "audit")
       val tempManifest = new File(deltaPath, ".iceberg-snapshots.json.tmp")

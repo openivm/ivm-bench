@@ -91,13 +91,11 @@ class TpcdiToDeltaTest extends AnyFunSuite {
     assertThrows[IllegalArgumentException] { RepeatedRefresh.budgets(0, 1, BigDecimal(1)) }
     assertThrows[ArithmeticException] { RepeatedRefresh.budgets(Long.MaxValue, 1, BigDecimal(100)) }
     val reference = RepeatedRefresh.budgets(15894129, 20, BigDecimal(1))
-    assert(RepeatedRefresh.coarsen(reference, 1) == Seq(3499739L))
-    assert(RepeatedRefresh.coarsen(reference, 5) == reference.grouped(4).map(_.sum).toSeq)
-    assert(RepeatedRefresh.coarsen(reference, 20) == reference)
+    assert(reference.sum == 3499739L)
   }
 
-  test("matched refresh schedules replay the same ordered slices with duplicate rows intact") {
-    val spark = SparkSession.builder().master("local[1]").appName("matched-cadence-test")
+  test("extended percentage runs share a snapshot and preserve the common prefix with duplicates") {
+    val spark = SparkSession.builder().master("local[1]").appName("shared-refresh-rates-test")
       .config("spark.ui.enabled", "false")
       .config("spark.sql.shuffle.partitions", "1")
       .config("spark.databricks.delta.snapshotPartitions", "1")
@@ -105,28 +103,32 @@ class TpcdiToDeltaTest extends AnyFunSuite {
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
-    val root = java.nio.file.Files.createTempDirectory("cadence-test")
+    val root = java.nio.file.Files.createTempDirectory("shared-refresh-rates")
     try {
       import spark.implicits._
-      val plan = new RepeatedRefresh(spark, root.toString, false, 2, 1, BigDecimal(50), Seq(1, 2, 4))
-      plan.add(Seq(1L, 2L, 3L, 4L).toDF("id"), "date", 1)
-      plan.addNative((1L to 12L).flatMap(id => Seq(id, id)).toDF("t_id"), "trade", 2)
+      val rates = Seq(BigDecimal(1), BigDecimal(5), BigDecimal(20))
+      val horizon = RepeatedRefresh.MaxNativeHorizon
+      val plan = new RepeatedRefresh(spark, root.toString, true, horizon, 2, rates.head, rates)
+      plan.add((1L to 100L).toDF("id"), "date", 1)
+      plan.addNative((1L to 6L).flatMap(id => Seq(id, id))
+        .map(id => (id, java.sql.Timestamp.valueOf("2017-07-08 12:00:00")))
+        .toDF("t_id", "t_dts"), "trade", 2)
       plan.write()
-      // Changing only the active cadence leaves the prepared snapshot intact.
-      new RepeatedRefresh(spark, root.toString, false, 2, 4, BigDecimal(50), Seq(1, 2, 4)).write()
-      assert(spark.read.format("delta").load(s"$root/batch1/date").count() == 4)
-      def load(cadence: Int, batch: Int) =
-        spark.read.format("delta").load(s"$root/cadence-$cadence/batch$batch/trade")
-      val reference = (2 to 5).map(load(4, _))
-      assert(reference.map(_.count()) == Seq(2L, 3L, 5L, 7L))
-      for (cadence <- Seq(1, 2); (slices, index) <- reference.grouped(4 / cadence).zipWithIndex) {
-        val actual = load(cadence, index + 2)
-        val expected = slices.reduce(_.unionByName(_))
-        assert(actual.exceptAll(expected).count() == 0)
-        assert(expected.exceptAll(actual).count() == 0)
-      }
-      java.nio.file.Files.createSymbolicLink(root.resolve("batch2"), java.nio.file.Paths.get("cadence-1/batch2"))
-      assert(spark.read.format("delta").load(s"$root/batch2/trade").count() == 17)
+      new RepeatedRefresh(spark, root.toString, true, horizon, 2, rates(1), rates).write()
+      assert(spark.read.format("delta").load(s"$root/batch1/date").count() == 100)
+      def load(rate: Int, batch: Int) =
+        spark.read.format("delta").load(s"$root/rate-$rate/batch$batch/trade")
+      assert((2 to 3).map(load(1, _).count()) == Seq(1L, 2L))
+      assert((2 to 3).map(load(5, _).count()) == Seq(5L, 6L))
+      val small = load(1, 2).unionByName(load(1, 3))
+      val expected = load(5, 2).orderBy("t_id").limit(3)
+      assert(small.exceptAll(expected).count() == 0)
+      assert(expected.exceptAll(small).count() == 0)
+      assert(!java.nio.file.Files.exists(root.resolve("rate-20")))
+      val group = new com.fasterxml.jackson.databind.ObjectMapper().readTree(root.resolve("refresh-group.json").toFile)
+      assert(group.get("unavailable_rates").get("20").asText().contains("exceed"))
+      java.nio.file.Files.createSymbolicLink(root.resolve("batch2"), java.nio.file.Paths.get("rate-5/batch2"))
+      assert(spark.read.format("delta").load(s"$root/batch2/trade").count() == 5)
     } finally {
       val path = new org.apache.hadoop.fs.Path(root.toString)
       path.getFileSystem(spark.sparkContext.hadoopConfiguration).delete(path, true)

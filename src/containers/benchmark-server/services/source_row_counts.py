@@ -12,15 +12,19 @@ GENERATION_MANIFEST = ".generation-complete"
 GENERATION_FORMAT = "tpc-di-gen/v1"
 
 
-def activate_refresh_cadence(delta_dir: Path, refresh_count: int) -> None:
-    """Expose one immutable cadence under the batch paths used by every engine."""
-    variant = Path(f"cadence-{refresh_count}")
+def activate_refresh_rate(delta_dir: Path, refresh_pct: str, refresh_count: int) -> None:
+    """Expose one immutable refresh schedule under the batch paths used by every engine."""
+    with (delta_dir / "refresh-group.json").open(encoding="utf-8") as handle:
+        unavailable = json.load(handle)["unavailable_rates"]
+    if refresh_pct in unavailable:
+        raise ValueError(unavailable[refresh_pct])
+    variant = Path(f"rate-{refresh_pct}")
     names = [f"batch{batch}" for batch in range(2, refresh_count + 2)]
     plan_name = "refresh-plan.json"
     if not (delta_dir / variant / plan_name).is_file() or any(
         not (delta_dir / variant / name).is_dir() for name in names
     ):
-        raise ValueError(f"incomplete prepared cadence {refresh_count} at {delta_dir}")
+        raise ValueError(f"incomplete prepared refresh schedule {refresh_pct}% at {delta_dir}")
     for path in [*delta_dir.glob("batch*"), delta_dir / plan_name]:
         if path.is_symlink():
             path.unlink()

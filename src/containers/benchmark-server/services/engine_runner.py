@@ -367,10 +367,8 @@ class EngineRunner:
             # staging them would fail on the missing input rather than merely
             # waste time.
             compiler_bench = self._compiler_bench_enabled()
-            if name == "materialize-emulator" and (
-                compiler_bench or self._config.workload != "standard"
-            ):
-                raise ValueError("Materialize Emulator supports only the standard TPC-DI workload")
+            if name == "materialize-emulator" and compiler_bench:
+                raise ValueError("Materialize Emulator supports TPC-DI batch workloads only")
             if (
                 name not in ("duckdb", "duckdb-openivm")
                 and not self._parallel

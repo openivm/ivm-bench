@@ -39,7 +39,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         runner = EngineRunner.__new__(EngineRunner)
         runner._engine = SimpleNamespace(name="materialize-emulator")
         runner._config = SimpleNamespace(
-            repeated_refresh=False, workload="standard", batch_count=3, scale_factor=3,
+            repeated_refresh=True, workload="databricks", batch_count=3, scale_factor=3,
         )
         runner._result = EngineResult(engine="materialize-emulator")
         runner._parallel = False
@@ -278,7 +278,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         engine_runner.side_effect = [failed_runner, successful_runner]
 
         orchestrator = Orchestrator.__new__(Orchestrator)
-        orchestrator._config = SimpleNamespace(engines=["failed", "successful"], refresh_cadences=())
+        orchestrator._config = SimpleNamespace(engines=["failed", "successful"], refresh_rates=())
         orchestrator._result = BenchmarkResult()
         orchestrator._benchmark_id = "test"
 

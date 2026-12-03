@@ -276,7 +276,7 @@ class ExperimentInputs:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
-    refresh_cadences: tuple[int, ...] = ()
+    refresh_rates: tuple[str, ...] = ()
     refresh_horizon: int = 2
     # Legacy three-batch mode: positive values accumulate extended daily data.
     batch_2_days: int = 0
@@ -362,7 +362,7 @@ class ExperimentInputs:
             "workload": self.workload,
             "refresh_count": self.refresh_count,
             "refresh_pct": self.refresh_pct,
-            "refresh_cadences": list(self.refresh_cadences),
+            "refresh_rates": list(self.refresh_rates),
             "refresh_horizon": self.refresh_horizon,
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
@@ -548,7 +548,7 @@ class ExperimentInputs:
             workload=str(d.get("workload", base.workload)),
             refresh_count=d.get("refresh_count", base.refresh_count),
             refresh_pct=str(d.get("refresh_pct", base.refresh_pct)),
-            refresh_cadences=d.get("refresh_cadences", base.refresh_cadences),
+            refresh_rates=d.get("refresh_rates", base.refresh_rates),
             refresh_horizon=d.get("refresh_horizon", base.refresh_horizon),
             scale_factor=int(d.get("scale_factor", base.scale_factor)),
             batch_2_days=int(d.get("batch_2_days", base.batch_2_days)),

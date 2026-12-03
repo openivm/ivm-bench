@@ -2,8 +2,9 @@
   "baseline": {
     "scale_factor": 100,
     "repeated_refresh": true,
-    "workload": "standard",
-    "refresh_cadences": [1, 5, 20],
+    "workload": "databricks",
+    "refresh_count": 20,
+    "refresh_rates": ["1", "5", "20"],
     "refresh_pct": "1",
     "refresh_horizon": 53,
     "engines": [
@@ -21,8 +22,8 @@
     "spark_tunables": {"dbt_threads": 4}
   },
   "experiments": [
-    {"label": "SF100 standard TPC-DI: matched stream, 1 refresh", "refresh_count": 1},
-    {"label": "SF100 standard TPC-DI: matched stream, 5 refreshes", "refresh_count": 5},
-    {"label": "SF100 standard TPC-DI: matched stream, 20 refreshes", "refresh_count": 20}
+    {"label": "SF100 extended TPC-DI: 20 compounded 1% refreshes", "refresh_pct": "1"},
+    {"label": "SF100 extended TPC-DI: 20 compounded 5% refreshes", "refresh_pct": "5"},
+    {"label": "SF100 extended TPC-DI: 20 compounded 20% refreshes", "refresh_pct": "20"}
   ]
 }

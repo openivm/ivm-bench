@@ -388,12 +388,13 @@ def _mutation_statements(batch_num: int) -> tuple[list[str], list[dict]]:
 def append_sources(batch_num: int, flush: bool = True) -> dict:
     batch = f"batch{batch_num}"
     tables = STAGING_CATEGORY_A + STAGING_CATEGORY_B
-    if os.environ.get("REFRESH_CADENCES"):
-        batch = f"cadence{int(os.environ['REFRESH_COUNT'])}_{batch}"
+    if os.environ.get("REFRESH_RATES"):
+        rate = os.environ["REFRESH_PCT"].replace(".", "_")
+        batch = f"rate{rate}_{batch}"
         with (RAW_DELTA_DIR / "refresh-plan.json").open(encoding="utf-8") as handle:
             rounds = json.load(handle)["rounds"]
         if not 2 <= batch_num <= len(rounds) + 1:
-            raise ValueError(f"Unknown matched-cadence batch: {batch_num}")
+            raise ValueError(f"Unknown repeated refresh batch: {batch_num}")
         planned = rounds[batch_num - 2]["tables"]
         tables = [table for table in tables if planned.get(table, {}).get("inserted_rows", 0)]
     else:

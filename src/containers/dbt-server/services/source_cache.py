@@ -40,15 +40,12 @@ def batch_cache_root(cache_root: str, scale_factor: int, batch_num: int) -> str:
         count = int(os.environ.get("REFRESH_COUNT", "20"))
         from decimal import Decimal
         pct = format(Decimal(os.environ.get("REFRESH_PCT", "1")).normalize(), "f")
-        cadences = os.environ.get("REFRESH_CADENCES", "")
-        reference = ""
-        if cadences:
-            reference_count = max(map(int, cadences.split(",")))
-            reference = f"_reference={reference_count}"
-            if batch_num == 1:
-                count = reference_count
+        shared_rates = os.environ.get("REFRESH_RATES", "")
+        if shared_rates and batch_num == 1:
+            return f"{cache_root.rstrip('/')}/sf={scale_factor}/repeated_{workload}_shared/batch1"
+        profile = f"{workload}_shared" if shared_rates else workload
         return (f"{cache_root.rstrip('/')}/sf={scale_factor}/repeated_"
-                f"{workload}_n={count}_pct={pct}{reference}/batch{batch_num}")
+                f"{profile}_n={count}_pct={pct}/batch{batch_num}")
     days = int(os.environ.get("TPCDI_BATCH_2_DAYS", "0"))
     if days > 0:
         batch = "batch1_augmented" if batch_num == 1 else f"batch{batch_num}_augmented_days={days}"

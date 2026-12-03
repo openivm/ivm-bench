@@ -57,15 +57,16 @@ class CloudSourceCacheTest(unittest.TestCase):
         self.assertNotEqual(fourth, extended)
         self.assertNotEqual(fourth, other)
 
-    def test_matched_cadences_share_only_the_initial_source_cache(self):
-        roots = {}
-        for count in (1, 5, 20):
-            with patch.dict(os.environ, {"REPEATED_REFRESH": "1", "TPCDI_WORKLOAD": "standard",
-                                         "REFRESH_CADENCES": "1,5,20", "REFRESH_COUNT": str(count),
-                                         "REFRESH_PCT": "1"}):
-                roots[count] = [batch_cache_root("cache", 10, batch) for batch in (1, 2)]
-        self.assertEqual(len({initial for initial, _ in roots.values()}), 1)
-        self.assertEqual(len({refresh for _, refresh in roots.values()}), 3)
+    def test_shared_rate_sweep_shares_only_the_initial_source_cache(self):
+        first, second = [], []
+        for rate in ("1", "5", "20"):
+            with patch.dict(os.environ, {"REPEATED_REFRESH": "1", "TPCDI_WORKLOAD": "databricks",
+                                         "REFRESH_RATES": "1,5,20", "REFRESH_COUNT": "20",
+                                         "REFRESH_PCT": rate}, clear=False):
+                first.append(source_cache.batch_cache_root("/tmp/cache", 100, 1))
+                second.append(source_cache.batch_cache_root("/tmp/cache", 100, 2))
+        self.assertEqual(len(set(first)), 1)
+        self.assertEqual(len(set(second)), 3)
 
     def test_cache_identity_includes_augmented_window(self):
         with patch.dict(os.environ, {

@@ -18,48 +18,55 @@ from models.result import BatchResult, EngineResult
 from services import oat_runner
 from services.engine_runner import EngineRunner
 from services.oat_runner import apply_experiment_env, generate_results_csv
-from services.source_row_counts import activate_refresh_cadence, collect_source_row_counts
+from services.source_row_counts import activate_refresh_rate, collect_source_row_counts
 from services.orchestrator import Orchestrator
 from services.resource_calc import compute_engine_configs
 
 
 class RepeatedRefreshTest(unittest.TestCase):
-    def test_matched_preset_shares_source_settings_and_selects_each_cadence(self):
-        preset = BENCHMARK_SERVER / "experiments" / "sf100-matched-refresh-cadence.json"
+    def test_extended_sweep_shares_source_settings_and_selects_each_rate(self):
+        preset = BENCHMARK_SERVER / "experiments" / "sf100-extended-tpcdi-compounded.json"
         inputs = parse_experiments_json(preset.read_text())
-        self.assertEqual([experiment.batch_count for experiment in inputs], [2, 6, 21])
-        self.assertEqual(len({Orchestrator._cadence_key(experiment) for experiment in inputs}), 1)
+        self.assertEqual([experiment.batch_count for experiment in inputs], [21, 21, 21])
+        self.assertEqual([experiment.refresh_pct for experiment in inputs], ["1", "5", "20"])
+        self.assertEqual(len({Orchestrator._refresh_group_key(experiment) for experiment in inputs}), 1)
         excluded = {
             "duckdb", "duckdb-openivm", "spark-openivm", "fabric-openivm-jvm-35", "databricks-openivm",
         }
         for experiment in inputs:
             self.assertEqual(experiment.scale_factor, 100)
+            self.assertEqual(experiment.workload, "databricks")
             self.assertCountEqual(experiment.engines, ENGINE_COMPOSE_FILES.keys() - excluded)
             self.assertEqual(experiment.schedule, "serial")
-        self.assertEqual(inputs[0].to_compose_env()["REFRESH_CADENCES"], "1,5,20")
-        for invalid in ([1, 5, 6], [1, 5, 5], [1, True, 5]):
+        self.assertEqual(inputs[0].to_compose_env()["REFRESH_RATES"], "1,5,20")
+        for invalid in ([2, 5, 6], [1, 5, 5], [1, True, 5], [1, "NaN"]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                ExperimentInputs(repeated_refresh=True, refresh_count=1, refresh_cadences=invalid)
+                ExperimentInputs(repeated_refresh=True, refresh_count=1, refresh_rates=invalid)
 
-    def test_switching_matched_cadences_keeps_one_initial_snapshot(self):
+    def test_switching_refresh_rates_preserves_the_initial_snapshot(self):
         with tempfile.TemporaryDirectory() as root:
             delta = Path(root).resolve()
             (delta / "batch1").mkdir()
-            for count in (1, 5, 20):
-                variant = delta / f"cadence-{count}"
+            (delta / "refresh-group.json").write_text(json.dumps({
+                "unavailable_rates": {"20": "needs more than 1200 days"},
+            }))
+            for rate in ("1", "5"):
+                variant = delta / f"rate-{rate}"
                 variant.mkdir()
-                (variant / "refresh-plan.json").write_text(json.dumps({"refresh_count": count}))
-                for batch in range(2, count + 2):
+                (variant / "refresh-plan.json").write_text(json.dumps({"refresh_pct": rate}))
+                for batch in range(2, 22):
                     (variant / f"batch{batch}").mkdir()
-            for count in (20, 1, 5):
-                activate_refresh_cadence(delta, count)
-                self.assertEqual(len(list(delta.glob("batch*"))), count + 1)
-                self.assertEqual(json.loads((delta / "refresh-plan.json").read_text())["refresh_count"], count)
-                self.assertEqual((delta / "batch2").resolve(), delta / f"cadence-{count}" / "batch2")
+            for rate in ("5", "1"):
+                activate_refresh_rate(delta, rate, 20)
+                self.assertEqual(len(list(delta.glob("batch*"))), 21)
+                self.assertEqual(json.loads((delta / "refresh-plan.json").read_text())["refresh_pct"], rate)
+                self.assertEqual((delta / "batch2").resolve(), delta / f"rate-{rate}" / "batch2")
                 self.assertFalse((delta / "batch1").is_symlink())
+            with self.assertRaisesRegex(ValueError, "needs more than 1200 days"):
+                activate_refresh_rate(delta, "20", 20)
 
-    def test_matched_sweep_prepares_once_and_starts_each_arm_fresh(self):
-        preset = BENCHMARK_SERVER / "experiments" / "sf100-matched-refresh-cadence.json"
+    def test_percentage_sweep_prepares_once_and_starts_each_arm_fresh(self):
+        preset = BENCHMARK_SERVER / "experiments" / "sf100-extended-tpcdi-compounded.json"
         with tempfile.TemporaryDirectory() as root:
             orchestrator = Orchestrator(BenchmarkConfig(repo_dir=root))
             orchestrator._experiments = parse_experiments_json(preset.read_text())
@@ -76,7 +83,7 @@ class RepeatedRefreshTest(unittest.TestCase):
                 patch.object(oat_runner, "disk_check_pct_free", return_value=90),
                 patch.object(oat_runner, "disk_cleanup_after_experiment") as cleanup,
                 patch.object(oat_runner, "write_per_experiment_outputs"),
-                patch("services.orchestrator.activate_refresh_cadence") as activate,
+                patch("services.orchestrator.activate_refresh_rate") as activate,
             ):
                 orchestrator._phase0_one_time_prep(orchestrator._experiments)
                 for idx, experiment in enumerate(orchestrator._experiments):
@@ -84,7 +91,7 @@ class RepeatedRefreshTest(unittest.TestCase):
             delta = Path(root) / "mount/raw/100/delta"
             orchestrator._phase1_prep.assert_called_once()
             orchestrator._run_datagen.assert_called_once_with(0, initial_horizon=53)
-            self.assertEqual(activate.call_args_list, [call(delta, count) for count in (1, 5, 20)])
+            self.assertEqual(activate.call_args_list, [call(delta, rate, 20) for rate in ("1", "5", "20")])
             self.assertEqual(orchestrator._run_benchmark_repetitions.call_count, 3)
             self.assertEqual(orchestrator._teardown_existing.call_count, 4)
             self.assertEqual([entry.kwargs["keep_raw"] for entry in cleanup.call_args_list],

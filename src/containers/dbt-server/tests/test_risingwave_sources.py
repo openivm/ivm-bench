@@ -89,10 +89,10 @@ class RisingWaveSourceLoaderTest(unittest.TestCase):
 
         self.assertCountEqual(result, [spec.table for spec in specs])
 
-    def test_matched_cadence_uses_its_own_iceberg_namespace(self):
+    def test_each_refresh_rate_uses_its_own_iceberg_namespace(self):
         with (
             tempfile.TemporaryDirectory() as root,
-            patch.dict("os.environ", {"REFRESH_COUNT": "5", "REFRESH_CADENCES": "1,5,20"}),
+            patch.dict("os.environ", {"REFRESH_COUNT": "20", "REFRESH_RATES": "1,5,20", "REFRESH_PCT": "5"}),
             patch.object(sources, "STAGING_CATEGORY_A", ["trade", "watch_history"]),
             patch.object(sources, "STAGING_CATEGORY_B", []),
             patch.object(sources, "_mutation_statements", return_value=([], [])),
@@ -103,7 +103,7 @@ class RisingWaveSourceLoaderTest(unittest.TestCase):
             (raw / "refresh-plan.json").write_text(json.dumps({"rounds": [round_] * 5}))
             with patch.object(sources, "RAW_DELTA_DIR", raw):
                 sources.append_sources(6, flush=False)
-        load.assert_called_once_with(sources.LoadSpec("staging_trade", "cadence5_batch6", "trade"),
+        load.assert_called_once_with(sources.LoadSpec("staging_trade", "rate5_batch6", "trade"),
                                      create=False)
 
     def test_failed_append_copy_is_not_replayed(self):

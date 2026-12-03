@@ -70,7 +70,7 @@ RESULTS_CSV_FIELDS = (
     "workload",
     "refresh_count",
     "refresh_pct",
-    "refresh_cadences",
+    "refresh_rates",
     "source_rows_before",
     "source_rows_after",
     "schedule",
@@ -751,7 +751,7 @@ def generate_results_csv(state: Dict[str, Any]) -> str:
                         "workload": inputs.get("workload", ""),
                         "refresh_count": inputs.get("refresh_count", ""),
                         "refresh_pct": inputs.get("refresh_pct", ""),
-                        "refresh_cadences": ",".join(map(str, inputs.get("refresh_cadences", []))),
+                        "refresh_rates": ",".join(map(str, inputs.get("refresh_rates", []))),
                         "source_rows_before": (
                             0 if batch_num == 1 and refresh_plan else
                             refresh_rounds.get(batch_num, {}).get("before_rows", "")
