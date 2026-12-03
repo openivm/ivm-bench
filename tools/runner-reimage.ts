@@ -770,8 +770,8 @@ async function main(argv: string[]): Promise<number> {
     for (const command of leftovers) log(`ERROR: a run command may be left on the instance, and a rerun refuses while it exists; remove it with: ${command}`);
     if (leftovers.length) evidence('leftover-run-commands', { commands: leftovers });
   }
-  evidence('rollout-complete', { instances: targets.map((target) => target.instance.instanceId) });
-  log(`All ${targets.length} instance(s) recovered. Evidence: ${evidenceFile}`);
+  evidence('rollout-complete', { instances: targets.map((target) => target.instance.instanceId), leftovers: leftovers.length });
+  log(`All ${targets.length} instance(s) recovered${leftovers.length ? `, but ${leftovers.length} run command(s) above must be removed` : ''}. Evidence: ${evidenceFile}`);
   return leftovers.length ? 1 : 0;
 }
 
