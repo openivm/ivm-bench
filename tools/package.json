@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "fixture": "node dashboard-fixture.mjs",
-    "test": "node --disable-warning=ExperimentalWarning --test dashboard-*.test.*"
+    "test": "node --disable-warning=ExperimentalWarning --test dashboard-*.test.* runner-*.test.*",
+    "runner:reimage": "node --disable-warning=ExperimentalWarning runner-reimage.ts"
   },
   "dependencies": {
     "@azure/storage-blob": "12.34.0",

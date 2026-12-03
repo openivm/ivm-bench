@@ -2,10 +2,10 @@ name: Dashboard producer
 
 on:
   pull_request:
-    paths: ['tools/dashboard-*', 'tools/package*.json', '.github/workflows/dashboard-producer.yaml']
+    paths: ['tools/dashboard-*', 'tools/runner-reimage*', 'tools/package*.json', '.github/workflows/dashboard-producer.yaml']
   push:
     branches: [main]
-    paths: ['tools/dashboard-*', 'tools/package*.json', '.github/workflows/dashboard-producer.yaml']
+    paths: ['tools/dashboard-*', 'tools/runner-reimage*', 'tools/package*.json', '.github/workflows/dashboard-producer.yaml']
   workflow_dispatch:
 
 permissions:
