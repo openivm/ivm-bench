@@ -40,15 +40,17 @@ without touching the scale set model, so nothing else rolls out. For each instan
 4. Waits for first boot to finish and runs the same stop again, because first boot
    registers the runner when the token in the scale set model has not expired.
 5. Runs `tools/runner-reimage-vm.sh` twice as a managed Run Command. The first run
-   pulls `ubuntu:22.04`, runs the host-network Docker smoke and installs the runner
-   release the repository currently offers (checksum-verified). Only then is a
-   one-hour registration token minted for the canonical repository and passed as a
-   protected parameter to the second run, which re-registers the runner with
-   `--replace`, removes the token from disk (failing if any copy is left) and repeats
-   the smoke.
+   pulls `ubuntu:22.04`, runs the host-network Docker smoke, installs the runner
+   release the repository currently offers (checksum-verified) and repeats the smoke
+   on the host and default networks. Only then is a one-hour registration token minted
+   for the canonical repository and passed as a protected parameter to the second run,
+   which re-registers the runner with `--replace` and removes the token from disk
+   (failing if any copy is left). The runner therefore comes online only after every
+   Docker check has passed.
 6. Checks that GitHub lists the same runner name online on that release and that
    Azure still reports the instance healthy, then restores its labels and reads them
-   back.
+   back. In between, a job that asks only for built-in labels can already start on
+   the runner.
 
 A reimage otherwise reinstalls the runner version pinned at the last `apply`. GitHub
 stops queuing jobs to runners that miss a release by 30 days, and auto-update only

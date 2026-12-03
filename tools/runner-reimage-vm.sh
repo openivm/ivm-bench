@@ -2,13 +2,15 @@
 # Re-registers a freshly reimaged VMSS runner. tools/runner-reimage.ts runs it as root through
 # two managed Run Commands, after runner-reimage-offline.sh has waited for first boot and
 # stopped any runner that boot registered:
-#   PHASE=prepare   Docker smoke, then install the RUNNER_VERSION/URL/SHA256 release.
+#   PHASE=prepare   Docker smoke, install the RUNNER_VERSION/URL/SHA256 release, then smoke
+#                   Docker again on the host and default networks.
 #   PHASE=register  GH_RUNNER_TOKEN (protected, minted just before), GH_REPO_URL and
 #                   RUNNER_LABELS go into the module's bootstrap, which registers the runner;
-#                   the token is scrubbed from disk, then Docker is smoked again.
+#                   the token is scrubbed from disk. Registration is last, so the listener
+#                   only comes online once every Docker check has passed.
 # Only "REPORT key=value" lines are parsed.
-# Exit codes: 3 not ready or Docker failed before registration, 4 install or registration
-# failed, 5 Docker failed after, 6 the token could not be scrubbed.
+# Exit codes: 3 not ready or Docker failed before the install, 4 install or registration
+# failed, 5 Docker failed after the install, 6 the token could not be scrubbed.
 set -uo pipefail
 
 ENV_FILE=/opt/gh-runner/runner.env
@@ -87,6 +89,8 @@ prepare() {
     install_runner || { report error=runner_install_failed; return 4; }
   fi
   report "runner_version=$(runner_version)"
+  smoke post_smoke_host --network host || return 5
+  smoke post_smoke_default || return 5
 }
 
 TMP_ENV=
@@ -149,8 +153,6 @@ register() {
   service=$(find /etc/systemd/system -maxdepth 1 -name 'actions.runner.*.service' -printf '%f\n' | head -1)
   report "runner_json=$(sed '1s/^\xEF\xBB\xBF//' "$RUNNER_HOME/.runner" | jq -c '{agentId, agentName, gitHubUrl}')"
   report "runner_service=$(unit_state "${service:-none}")"
-  smoke post_smoke_host --network host || return 5
-  smoke post_smoke_default || return 5
 }
 
 case ${PHASE:-} in

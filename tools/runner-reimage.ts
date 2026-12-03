@@ -254,7 +254,7 @@ export function parseVmReport(output: string): VmReport {
 export type Phase = 'prepare' | 'register';
 export function reportProblems(report: VmReport, phase: Phase, expected: { computerName: string; repoUrl: string; runnerVersion: string }): string[] {
   const problems: string[] = [];
-  const codes = phase === 'prepare' ? ['pre_smoke_rc'] : ['bootstrap_rc', 'post_smoke_host_rc', 'post_smoke_default_rc'];
+  const codes = phase === 'prepare' ? ['pre_smoke_rc', 'post_smoke_host_rc', 'post_smoke_default_rc'] : ['bootstrap_rc'];
   for (const key of codes) {
     if (report.fields[key] !== '0') problems.push(`${key}=${report.fields[key] ?? 'missing'}`);
   }
@@ -587,14 +587,16 @@ function checkReport(result: ScriptResult, phase: Phase, ctx: Context, instance:
   return report;
 }
 
-// Docker is smoked and the runner release installed first. Only then is the registration
-// token minted (one hour, registration only) and handed to the instance as a protected run
-// command parameter, which Azure encrypts and never returns.
+// Docker is smoked, the runner release installed and Docker smoked again first, because the
+// quarantine label does not hide a registered runner from jobs that ask only for built-in
+// labels. Only then is the registration token minted (one hour, registration only) and
+// handed to the instance as a protected run command parameter, which Azure encrypts and
+// never returns.
 async function reregister(ctx: Context, instance: Instance): Promise<VmReport> {
   const release = [
     { name: 'RUNNER_VERSION', value: ctx.release.version }, { name: 'RUNNER_URL', value: ctx.release.url }, { name: 'RUNNER_SHA256', value: ctx.release.sha256 },
   ];
-  log(`Preparing ${instance.computerName}: Docker smoke and runner ${ctx.release.version}...`);
+  log(`Preparing ${instance.computerName}: Docker smokes and runner ${ctx.release.version}...`);
   const prepared = await runScript(ctx, instance.instanceId, 'prepare', 'runner-reimage-vm.sh', 30, [{ name: 'PHASE', value: 'prepare' }, ...release]);
   checkReport(prepared, 'prepare', ctx, instance);
   checkpoint();
