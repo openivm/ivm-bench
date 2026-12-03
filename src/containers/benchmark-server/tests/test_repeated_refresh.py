@@ -25,12 +25,16 @@ from services.resource_calc import compute_engine_configs
 
 class RepeatedRefreshTest(unittest.TestCase):
     def test_matched_preset_shares_source_settings_and_selects_each_cadence(self):
-        preset = BENCHMARK_SERVER / "experiments" / "sf10-matched-refresh-cadence.json"
+        preset = BENCHMARK_SERVER / "experiments" / "sf100-matched-refresh-cadence.json"
         inputs = parse_experiments_json(preset.read_text())
         self.assertEqual([experiment.batch_count for experiment in inputs], [2, 6, 21])
         self.assertEqual(len({Orchestrator._cadence_key(experiment) for experiment in inputs}), 1)
+        excluded = {
+            "duckdb", "duckdb-openivm", "spark-openivm", "fabric-openivm-jvm-35", "databricks-openivm",
+        }
         for experiment in inputs:
-            self.assertCountEqual(experiment.engines, ENGINE_COMPOSE_FILES)
+            self.assertEqual(experiment.scale_factor, 100)
+            self.assertCountEqual(experiment.engines, ENGINE_COMPOSE_FILES.keys() - excluded)
             self.assertEqual(experiment.schedule, "serial")
         self.assertEqual(inputs[0].to_compose_env()["REFRESH_CADENCES"], "1,5,20")
         for invalid in ([1, 5, 6], [1, 5, 5], [1, True, 5]):
@@ -55,7 +59,7 @@ class RepeatedRefreshTest(unittest.TestCase):
                 self.assertFalse((delta / "batch1").is_symlink())
 
     def test_matched_sweep_prepares_once_and_starts_each_arm_fresh(self):
-        preset = BENCHMARK_SERVER / "experiments" / "sf10-matched-refresh-cadence.json"
+        preset = BENCHMARK_SERVER / "experiments" / "sf100-matched-refresh-cadence.json"
         with tempfile.TemporaryDirectory() as root:
             orchestrator = Orchestrator(BenchmarkConfig(repo_dir=root))
             orchestrator._experiments = parse_experiments_json(preset.read_text())
@@ -77,7 +81,7 @@ class RepeatedRefreshTest(unittest.TestCase):
                 orchestrator._phase0_one_time_prep(orchestrator._experiments)
                 for idx, experiment in enumerate(orchestrator._experiments):
                     orchestrator._run_one_oat_experiment(idx, experiment, 10)
-            delta = Path(root) / "mount/raw/10/delta"
+            delta = Path(root) / "mount/raw/100/delta"
             orchestrator._phase1_prep.assert_called_once()
             orchestrator._run_datagen.assert_called_once_with(0, initial_horizon=53)
             self.assertEqual(activate.call_args_list, [call(delta, count) for count in (1, 5, 20)])

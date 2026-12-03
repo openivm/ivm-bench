@@ -67,8 +67,10 @@ behavior is unchanged.
 
 #### Matched refresh cadence
 
-Run `src/containers/benchmark-server/experiments/sf10-matched-refresh-cadence.json`
-as one OAT sweep. It compares 1, 5, and 20 refreshes at SF10. The shared source
+Run `src/containers/benchmark-server/experiments/sf100-matched-refresh-cadence.json`
+as one OAT sweep. It compares 1, 5, and 20 refreshes at SF100 across Spark,
+Fabric, Databricks Enzyme, Feldera, dbsp-net, RisingWave, and Materialize
+Emulator. The shared source
 preparation ranks one insert stream and uses 20 compounded 1% refreshes to
 set the total inserted rows. The five-refresh arm combines consecutive
 groups of four reference refreshes. The one-refresh arm combines all twenty.
@@ -79,9 +81,9 @@ starts fresh for each arm and retains its state between that arm's refreshes.
 largest, which sets the reference schedule. Set `refresh_count` to the arm
 each experiment should execute. Consecutive experiments with matching source
 settings reuse the prepared inputs and the sweep builds its engine images once.
-The preset starts the native generator at the previously measured 53-day
-horizon via `refresh_horizon`. The usual sizing check can extend the horizon
-if the generated reservoir is insufficient.
+The preset starts the native generator at a 53-day horizon via
+`refresh_horizon`, using the prior SF10 measurement as a starting point. The
+sizing check extends the horizon if the SF100 reservoir is insufficient.
 
 Repeated Databricks runs partition `fact_market_history` by `sk_date_id`.
 Its SF10 output has 190 million rows and otherwise occupies one highly
