@@ -58,9 +58,12 @@ npm run runner:reimage -- --vmss ivm-bench-vmss-runner --instance-ids 2 --execut
 
 The subscription comes from `--subscription`, `AZURE_SUBSCRIPTION_ID`,
 `TF_SUBSCRIPTION_ID` in `.env` or the `az` default, and the repository from `--repo`,
-`GH_REPO` or the checkout's `origin`. The tool stops at the first instance that fails
-and leaves it quarantined; fix it, then rerun with
-`--instance-ids <id> --labels <labels>`. Evidence, without credentials, goes to
+`GH_REPO` or the checkout's `origin`. The tool stops at the first instance that fails.
+On a failure or a single Ctrl+C it restores that runner's labels; a node it already
+took offline or reimaged stays offline until it is fixed and rerun with
+`--instance-ids <id>`. A reimaged node that is online but cannot be stopped keeps
+`runner-reimage-quarantine`, as does a forced exit (a second Ctrl+C, or killing the
+process); rerun with `--instance-ids <id> --labels <labels>`. Evidence, without credentials, goes to
 `.logs/runner-reimage/<vmss>-<time>.jsonl`. It runs unattended once these credentials
 exist on the operator machine; they never reach the runners:
 

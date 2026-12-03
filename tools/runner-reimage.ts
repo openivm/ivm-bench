@@ -60,7 +60,9 @@ class UsageError extends Error {}
 
 const log = (message: string) => console.log(`[${new Date().toISOString().slice(11, 19)}Z] ${message}`);
 const stop = new AbortController();
-const sleep = (seconds: number) => delay(seconds * 1000, undefined, { signal: stop.signal });
+// Once a failed recovery starts restoring labels, an interrupt no longer cuts its waits short.
+let restoring = false;
+const sleep = (seconds: number) => delay(seconds * 1000, undefined, restoring ? {} : { signal: stop.signal });
 const customLabels = (runner: Runner) => runner.labels.filter((label) => label.type === 'custom').map((label) => label.name);
 const sameUrl = (a = '', b = '') => a.replace(/\/+$/, '').toLowerCase() === b.replace(/\/+$/, '').toLowerCase();
 const list = (value?: string) => value?.split(',').map((item) => item.trim()).filter(Boolean);
@@ -491,6 +493,27 @@ async function reregister(ctx: Context, instanceId: string) {
   ], [{ name: 'GH_RUNNER_TOKEN', value: token }]);
 }
 
+// A failed or interrupted recovery always hands the runner its labels back. A reimaged node
+// is stopped first, so it stays offline instead of taking jobs before a rerun verifies it.
+async function restoreAfterFailure(ctx: Context, instanceId: string, name: string, labels: string[], reimaged: boolean, stopped: boolean) {
+  restoring = true;
+  const runner = (await githubList<Runner>(`/repos/${ctx.repo}/actions/runners?per_page=100`, 'runners')).find((r) => r.name === name);
+  if (!runner) {
+    log(`No runner named ${name} is registered, so there are no labels to restore.`);
+    return false;
+  }
+  if (reimaged && runner.status === 'online') {
+    const result = await runScript(ctx, instanceId, `${RUN_COMMAND_PREFIX}${operationId.slice(0, 8)}-offline`, 'runner-reimage-offline.sh', 10);
+    if (result.exitCode !== 0 || parseVmReport(result.output).fields.state !== 'offline') {
+      log(`ERROR: ${name} is online after a failed recovery and could not be stopped, so it keeps ${QUARANTINE_LABEL}.`);
+      return false;
+    }
+  }
+  await setLabels(ctx, runner.id, labels);
+  log(`Restored labels [${labels.join(', ')}] on runner ${runner.id}${reimaged || stopped ? '; it stays offline until a rerun recovers it' : ''}.`);
+  return true;
+}
+
 async function waitRegistered(ctx: Context, name: string): Promise<Runner> {
   const deadline = Date.now() + 5 * 60_000;
   for (;;) {
@@ -566,16 +589,14 @@ async function recover(ctx: Context, target: Target, opts: Options) {
     record('recovered', { runnerId: final.id, status: final.status, version: final.version, labels, azure });
     log(`Instance ${instanceId} recovered: runner ${final.id} v${final.version} ${final.status} [${labels.join(', ')}], ${azure.health ?? 'no health probe'}.`);
   } catch (err) {
-    if (!reimaging && runner) {
-      await setLabels(ctx, runner.id, previousLabels)
-        .then(() => log(`Restored labels [${previousLabels.join(', ')}] on runner ${runner!.id}; instance ${instanceId} was not reimaged.`))
-        .catch((restoreErr) => log(`ERROR: could not restore labels on runner ${runner!.id}: ${restoreErr.message}`));
-      if (offlineAttempted) log(`Runner ${runner.id} may stay offline until a rerun with --instance-ids ${instanceId} recovers it.`);
-      record('aborted-before-reimage', { error: String(err), restoredLabels: previousLabels, offlineAttempted });
-    } else {
-      log(`Instance ${instanceId} stays out of scheduling. Once fixed, rerun with --instance-ids ${instanceId} --labels ${restoreLabels.join(',')}.`);
-      record('failed', { error: String(err), restoreLabels });
+    const labelsRestored = await restoreAfterFailure(ctx, instanceId, computerName, restoreLabels, reimaging, offlineAttempted).catch((restoreErr) => {
+      log(`ERROR: could not restore labels on ${computerName}: ${restoreErr.message}`);
+      return false;
+    });
+    if (reimaging || offlineAttempted || !labelsRestored) {
+      log(`Instance ${instanceId}${reimaging ? '' : ' was not reimaged'}. Once fixed, rerun with --instance-ids ${instanceId}${labelsRestored ? '' : ` --labels ${restoreLabels.join(',')}`}.`);
     }
+    record(reimaging ? 'failed' : 'aborted-before-reimage', { error: String(err), restoreLabels, labelsRestored, offlineAttempted });
     throw err;
   }
 }
@@ -592,7 +613,7 @@ async function main(argv: string[]): Promise<number> {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       if (stop.signal.aborted) process.exit(130);
-      log(`${signal}: stopping at the next safe point; send it again to exit at once.`);
+      log(`${signal}: stopping at the next safe point and restoring labels; send it again to exit at once without restoring them.`);
       stop.abort();
     });
   }
