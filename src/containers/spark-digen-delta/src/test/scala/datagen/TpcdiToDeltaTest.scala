@@ -90,6 +90,112 @@ class TpcdiToDeltaTest extends AnyFunSuite {
     assert(RepeatedRefresh.budgets(1, 3, BigDecimal("0.01")) == Seq(1, 1, 1))
     assertThrows[IllegalArgumentException] { RepeatedRefresh.budgets(0, 1, BigDecimal(1)) }
     assertThrows[ArithmeticException] { RepeatedRefresh.budgets(Long.MaxValue, 1, BigDecimal(100)) }
+    val reference = RepeatedRefresh.budgets(15894129, 20, BigDecimal(1))
+    assert(reference.sum == 3499739L)
+  }
+
+  test("extended percentage runs share a snapshot and preserve the common prefix with duplicates") {
+    val spark = SparkSession.builder().master("local[1]").appName("shared-refresh-rates-test")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "1")
+      .config("spark.databricks.delta.snapshotPartitions", "1")
+      .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+      .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .getOrCreate()
+    spark.sparkContext.setLogLevel("ERROR")
+    val root = java.nio.file.Files.createTempDirectory("shared-refresh-rates")
+    try {
+      import spark.implicits._
+      val rates = Seq(BigDecimal(1), BigDecimal(5), BigDecimal(20))
+      val horizon = RepeatedRefresh.MaxNativeHorizon
+      val plan = new RepeatedRefresh(spark, root.toString, true, horizon, 2, rates.head, rates)
+      plan.add((1L to 100L).toDF("id"), "date", 1)
+      plan.addNative((1L to 6L).flatMap(id => Seq(id, id))
+        .map(id => (id, java.sql.Timestamp.valueOf("2017-07-08 12:00:00")))
+        .toDF("t_id", "t_dts"), "trade", 2)
+      plan.write()
+      new RepeatedRefresh(spark, root.toString, true, horizon, 2, rates(1), rates).write()
+      assert(spark.read.format("delta").load(s"$root/batch1/date").count() == 100)
+      def load(rate: Int, batch: Int) =
+        spark.read.format("delta").load(s"$root/rate-$rate/batch$batch/trade")
+      assert((2 to 3).map(load(1, _).count()) == Seq(1L, 2L))
+      assert((2 to 3).map(load(5, _).count()) == Seq(5L, 6L))
+      val small = load(1, 2).unionByName(load(1, 3))
+      val expected = load(5, 2).orderBy("t_id").limit(3)
+      assert(small.exceptAll(expected).count() == 0)
+      assert(expected.exceptAll(small).count() == 0)
+      assert(!java.nio.file.Files.exists(root.resolve("rate-20")))
+      val group = new com.fasterxml.jackson.databind.ObjectMapper().readTree(root.resolve("refresh-group.json").toFile)
+      assert(group.get("unavailable_rates").get("20").asText().contains("exceed"))
+      java.nio.file.Files.createSymbolicLink(root.resolve("batch2"), java.nio.file.Paths.get("rate-5/batch2"))
+      assert(spark.read.format("delta").load(s"$root/batch2/trade").count() == 5)
+    } finally {
+      val path = new org.apache.hadoop.fs.Path(root.toString)
+      path.getFileSystem(spark.sparkContext.hadoopConfiguration).delete(path, true)
+      spark.stop()
+    }
+  }
+
+  test("dense feed preserves original events and keeps independent purchases linked across refresh cuts") {
+    withSpark("dense-refresh-test") { spark =>
+      import spark.implicits._
+      import org.apache.spark.sql.functions._
+      spark.conf.set("spark.sql.shuffle.partitions", 2)
+      val purchase = Seq(
+        (0L, 10L, Timestamp.valueOf("2017-07-08 12:00:00"), 4L, "ACME", 10, 4.5),
+        (1L, 12L, Timestamp.valueOf("2017-07-09 12:00:00"), 5L, "OTHER", 5, 2.0),
+      ).toDF("day", "t_id", "t_dts", "t_ca_id", "t_s_symb", "t_qty", "t_trade_price")
+        .withColumn("cdc_flag", lit("U")).withColumn("cdc_dsn", unix_timestamp($"t_dts"))
+        .withColumn("t_st_id", lit("CMPT")).withColumn("t_tt_id", lit("TMB"))
+        .withColumn("t_is_cash", lit(1.toByte)).withColumn("t_chrg", lit(1.0)).withColumn("t_comm", lit(0.5))
+      val tradeColumns = purchase.columns.filterNot(_ == "day")
+      val trades = purchase.select($"day", lit(4).as("priority"), $"cdc_dsn".as("sequence"),
+        lit("trade").as("table"), to_json(struct(tradeColumns.map(col): _*)).as("payload"))
+      val accounts = Seq((0L, 1, 0L, "account", "{}"), (1L, 1, 0L, "account", "{}"))
+        .toDF("day", "priority", "sequence", "table", "payload")
+      val initial = Seq(100L).toDF("t_id")
+      val pool = trades.unionByName(accounts)
+      val feed = new DenseTradeFeed(spark, pool, initial, purchase.select(tradeColumns.map(col): _*).schema, 4, 13)
+      try {
+        assert(feed.available == 13L)
+        val first = feed.slice(0, 3)
+        val second = feed.slice(3, 5)
+        val last = feed.slice(5, 13)
+        assert(first.count() == 3 && second.count() == 2 && last.count() == 8)
+        assert(first.filter($"table" === "trade").select(get_json_object($"payload", "$.t_id").cast("long"))
+          .as[Long].collect().toSet == Set(10L, 101L))
+        assert(second.select("table").as[String].collect().toSet == Set("holding_history", "cash_transaction"))
+        val split = first.unionByName(second).unionByName(last)
+        val whole = feed.slice(0, 13)
+        assert(whole.exceptAll(split).isEmpty && split.exceptAll(whole).isEmpty)
+        val generatedTrades = whole.filter($"table" === "trade")
+          .select(from_json($"payload", purchase.select(tradeColumns.map(col): _*).schema).as("r")).select("r.*")
+        assert(generatedTrades.filter($"cdc_flag" === "I").select("t_id").as[Long].collect().sorted.toSeq ==
+          Seq(101L, 102L, 103L))
+        val originals = whole.filter($"table" === "account" || get_json_object($"payload", "$.cdc_flag") === "U")
+        val expected = pool.select("table", "payload")
+        assert(expected.exceptAll(originals).isEmpty && originals.exceptAll(expected).isEmpty)
+        val holdings = whole.filter($"table" === "holding_history")
+          .select(get_json_object($"payload", "$.hh_t_id").cast("long").as("t_id"),
+            get_json_object($"payload", "$.hh_after_qty").cast("int").as("qty"))
+        val expectedHoldings = generatedTrades.filter($"cdc_flag" === "I").select($"t_id", $"t_qty".as("qty"))
+        assert(holdings.exceptAll(expectedHoldings).isEmpty && expectedHoldings.exceptAll(holdings).isEmpty)
+        val cash = whole.filter($"table" === "cash_transaction")
+          .select(get_json_object($"payload", "$.ct_ca_id").cast("long").as("account"),
+            get_json_object($"payload", "$.ct_amt").cast("double").as("amount"))
+        val newTrades = generatedTrades.filter($"cdc_flag" === "I")
+        assert(newTrades.select("t_qty").distinct().count() > 1L)
+        assert(newTrades.filter(!$"t_qty".between(10, 10000)).isEmpty)
+        val expectedCash = newTrades.select($"t_ca_id".as("account"),
+          expr("-round(t_qty * t_trade_price + t_chrg + t_comm, 2)").as("amount"))
+        assert(cash.exceptAll(expectedCash).isEmpty && expectedCash.exceptAll(cash).isEmpty)
+      } finally feed.close()
+      val large = new DenseTradeFeed(spark, pool, initial, purchase.select(tradeColumns.map(col): _*).schema,
+        4, 4219352614L)
+      try {
+        assert(large.slice(large.available - 6, large.available).count() == 6L)
+      } finally large.close()
+    }
   }
 
   test("both refresh workloads conserve events, retain order, and leave references static") {

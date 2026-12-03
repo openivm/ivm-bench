@@ -70,6 +70,7 @@ RESULTS_CSV_FIELDS = (
     "workload",
     "refresh_count",
     "refresh_pct",
+    "refresh_rates",
     "source_rows_before",
     "source_rows_after",
     "schedule",
@@ -148,6 +149,7 @@ def disk_cleanup_after_experiment(
     engines: Iterable[str],
     emit: Callable[[str], None] = logger.info,
     failure_archive_dir: Optional[str] = None,
+    keep_raw: bool = False,
 ) -> None:
     """Aggressively wipe per-SF / per-engine state, preserving the audit trail.
 
@@ -186,7 +188,7 @@ def disk_cleanup_after_experiment(
             emit=emit,
         )
 
-    targets: List[str] = [os.path.join(mount, "raw", sf)]
+    targets: List[str] = [] if keep_raw else [os.path.join(mount, "raw", sf)]
     keep_events = os.environ.get("SPARK_METRICS_KEEP_EVENTS", "0") == "1"
     # PRESERVE_RESULTS=1 keeps each engine's Delta output tables under
     # mount/results/<sf>/<engine>/ after the run so they can be diffed for
@@ -749,6 +751,7 @@ def generate_results_csv(state: Dict[str, Any]) -> str:
                         "workload": inputs.get("workload", ""),
                         "refresh_count": inputs.get("refresh_count", ""),
                         "refresh_pct": inputs.get("refresh_pct", ""),
+                        "refresh_rates": ",".join(map(str, inputs.get("refresh_rates", []))),
                         "source_rows_before": (
                             0 if batch_num == 1 and refresh_plan else
                             refresh_rounds.get(batch_num, {}).get("before_rows", "")

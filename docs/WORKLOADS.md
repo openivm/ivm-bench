@@ -24,7 +24,7 @@ The built-in augmented sweeps map 10, 20, 30, 40, and 50 percent of the
 
 Set `repeated_refresh: true` in an experiment to initialize once at the
 requested `scale_factor`, then retain source and engine state across refreshes.
-`workload` selects `standard` or `databricks` (the extended TPC-DI workload).
+Use `workload: "standard"` for basic TPC-DI or `"databricks"` for the extended workload.
 `refresh_count` defaults to **20**, and `refresh_pct` defaults to **1**:
 
 ```json
@@ -53,8 +53,8 @@ initial table counts stay fixed. Extended mode first consumes the existing
 historical daily event window, then native future events if needed. Native customer/account CDC sequence IDs are mapped to the native day's clock
 for the CRM models; the original sequence controls stream cuts. Extended fact
 adapters likewise receive event timestamps in their CDC fields.
-The generator's date-reference horizon limits native extension to 1200 days;
-requests beyond that bound fail explicitly.
+The benchmark caps native extension at 1200 days. DIGen may reject an
+extended horizon earlier if its FINWIRE calendar cannot cover the dates.
 
 Cuts may fall inside a native day. Within a day, customer/account events precede
 trades, and trades precede holdings; events within each source retain sequence
@@ -64,6 +64,26 @@ load; batches 2 through `refresh_count + 1` are the refreshes. Legacy batch
 percentage/day knobs are replaced by this mode's row budgets; mutation knobs
 must remain zero. With `repeated_refresh` omitted, the existing three-batch
 behavior is unchanged.
+
+#### Shared source preparation for the SF100 percentage sweep
+
+Run `src/containers/benchmark-server/experiments/sf100-extended-tpcdi-compounded.json`
+as one OAT job. It compares 20 refreshes at each of 1%, 5%, and 20% of the
+**current** source size. Spark, Fabric, Databricks Enzyme, Feldera, dbsp-net,
+RisingWave, and Materialize Emulator run serially.
+
+`refresh_rates` lists the percentages that share one initial snapshot, ordered
+event stream, and native generation horizon. Each rate starts with fresh
+engine state. Source preparation cuts each rate's batches from the same
+deterministic stream. This preset selects the opt-in `databricks-dense` workload.
+It holds DIGen's horizon at 53 days and keeps the extended TPC-DI starting
+snapshot and original events. If the largest schedule needs more rows, the
+converter adds independent cash market buys at observed purchase timestamps.
+Each new trade gets its own ID, opens a holding lot, and adds a cash debit.
+The original account and security determine where the new rows land. The
+manifest records original and synthetic event counts. This synthetic stress
+workload increases the share of trade, holding, and cash rows compared with the
+regular extended workload.
 
 Repeated Databricks runs partition `fact_market_history` by `sk_date_id`.
 Its SF10 output has 190 million rows and otherwise occupies one highly

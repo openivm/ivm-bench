@@ -7,22 +7,96 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 BENCHMARK_SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARK_SERVER))
 
-from models.config import BenchmarkConfig
+from models.config import BenchmarkConfig, ENGINE_COMPOSE_FILES
 from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, EngineResult
+from services import oat_runner
 from services.engine_runner import EngineRunner
 from services.oat_runner import apply_experiment_env, generate_results_csv
-from services.source_row_counts import collect_source_row_counts
+from services.source_row_counts import activate_refresh_rate, collect_source_row_counts
 from services.orchestrator import Orchestrator
 from services.resource_calc import compute_engine_configs
 
 
 class RepeatedRefreshTest(unittest.TestCase):
+    def test_extended_sweep_shares_source_settings_and_selects_each_rate(self):
+        preset = BENCHMARK_SERVER / "experiments" / "sf100-extended-tpcdi-compounded.json"
+        inputs = parse_experiments_json(preset.read_text())
+        self.assertEqual([experiment.batch_count for experiment in inputs], [21, 21, 21])
+        self.assertEqual([experiment.refresh_pct for experiment in inputs], ["1", "5", "20"])
+        self.assertEqual(len({Orchestrator._refresh_group_key(experiment) for experiment in inputs}), 1)
+        excluded = {
+            "duckdb", "duckdb-openivm", "spark-openivm", "fabric-openivm-jvm-35", "databricks-openivm",
+        }
+        for experiment in inputs:
+            self.assertEqual(experiment.scale_factor, 100)
+            self.assertEqual(experiment.workload, "databricks-dense")
+            self.assertCountEqual(experiment.engines, ENGINE_COMPOSE_FILES.keys() - excluded)
+            self.assertEqual(experiment.schedule, "serial")
+        self.assertEqual(inputs[0].to_compose_env()["REFRESH_RATES"], "1,5,20")
+        for invalid in ([2, 5, 6], [1, 5, 5], [1, True, 5], [1, "NaN"]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ExperimentInputs(repeated_refresh=True, refresh_count=1, refresh_rates=invalid)
+
+    def test_switching_refresh_rates_preserves_the_initial_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            delta = Path(root).resolve()
+            (delta / "batch1").mkdir()
+            (delta / "refresh-group.json").write_text(json.dumps({
+                "unavailable_rates": {"20": "needs more than 1200 days"},
+            }))
+            for rate in ("1", "5"):
+                variant = delta / f"rate-{rate}"
+                variant.mkdir()
+                (variant / "refresh-plan.json").write_text(json.dumps({"refresh_pct": rate}))
+                for batch in range(2, 22):
+                    (variant / f"batch{batch}").mkdir()
+            for rate in ("5", "1"):
+                activate_refresh_rate(delta, rate, 20)
+                self.assertEqual(len(list(delta.glob("batch*"))), 21)
+                self.assertEqual(json.loads((delta / "refresh-plan.json").read_text())["refresh_pct"], rate)
+                self.assertEqual((delta / "batch2").resolve(), delta / f"rate-{rate}" / "batch2")
+                self.assertFalse((delta / "batch1").is_symlink())
+            with self.assertRaisesRegex(ValueError, "needs more than 1200 days"):
+                activate_refresh_rate(delta, "20", 20)
+
+    def test_percentage_sweep_prepares_once_and_starts_each_arm_fresh(self):
+        preset = BENCHMARK_SERVER / "experiments" / "sf100-extended-tpcdi-compounded.json"
+        with tempfile.TemporaryDirectory() as root:
+            orchestrator = Orchestrator(BenchmarkConfig(repo_dir=root))
+            orchestrator._experiments = parse_experiments_json(preset.read_text())
+            orchestrator._oat_run_id = "run"
+            for method in (
+                "_teardown_existing", "_pre_create_dirs", "_clean_mount", "_phase1_prep",
+                "_init_benchmark_run_record_from_config", "_apply_experiment", "_run_datagen",
+                "_record_source_row_counts", "_run_benchmark_repetitions", "_emit_spark_metrics",
+                "_save_benchmark_results", "_oat_write_per_experiment_imgs", "_persist_oat_experiment_row",
+            ):
+                setattr(orchestrator, method, Mock())
+            with (
+                patch.object(oat_runner, "disk_check_ok", return_value=(True, 90)),
+                patch.object(oat_runner, "disk_check_pct_free", return_value=90),
+                patch.object(oat_runner, "disk_cleanup_after_experiment") as cleanup,
+                patch.object(oat_runner, "write_per_experiment_outputs"),
+                patch("services.orchestrator.activate_refresh_rate") as activate,
+            ):
+                orchestrator._phase0_one_time_prep(orchestrator._experiments)
+                for idx, experiment in enumerate(orchestrator._experiments):
+                    orchestrator._run_one_oat_experiment(idx, experiment, 10)
+            delta = Path(root) / "mount/raw/100/delta"
+            orchestrator._phase1_prep.assert_called_once()
+            orchestrator._run_datagen.assert_called_once_with(0, initial_horizon=53)
+            self.assertEqual(activate.call_args_list, [call(delta, rate, 20) for rate in ("1", "5", "20")])
+            self.assertEqual(orchestrator._run_benchmark_repetitions.call_count, 3)
+            self.assertEqual(orchestrator._teardown_existing.call_count, 4)
+            self.assertEqual([entry.kwargs["keep_raw"] for entry in cleanup.call_args_list],
+                             [True, True, False])
+
     def test_extended_spark_profile_includes_post_batch_without_widening_timed_window(self):
         from services.spark_metrics import _write_extended_profile
 
@@ -109,6 +183,7 @@ class RepeatedRefreshTest(unittest.TestCase):
         for repeated, workload, count in (
             (False, "standard", 3), (True, "standard", 21),
             (True, "databricks", 21),
+            (True, "databricks-dense", 21),
         ):
             with self.subTest(repeated=repeated, workload=workload):
                 config = BenchmarkConfig(
@@ -118,7 +193,7 @@ class RepeatedRefreshTest(unittest.TestCase):
                 engine = compute_engine_configs(config)["duckdb-openivm"]
                 runner = EngineRunner(config, engine, Mock())
                 self.assertEqual(len(runner.result.batches), count)
-                self.assertEqual(config.batch_2_days, 1 if workload == "databricks" else 0)
+                self.assertEqual(config.batch_2_days, 0 if workload == "standard" else 1)
         with self.assertRaises(ValueError):
             BenchmarkConfig(repeated_refresh=True, refresh_pct="NaN")
 
@@ -165,7 +240,7 @@ class RepeatedRefreshTest(unittest.TestCase):
     def test_legacy_defaults_and_both_repeated_workloads(self):
         self.assertEqual(BenchmarkConfig().batch_count, 3)
         self.assertFalse(ExperimentInputs().repeated_refresh)
-        for workload, days in (("standard", 0), ("databricks", 1)):
+        for workload, days in (("standard", 0), ("databricks", 1), ("databricks-dense", 1)):
             inputs = parse_experiments_json(json.dumps({"experiments": [{
                 "repeated_refresh": True, "workload": workload,
             }]}))[0]
@@ -189,6 +264,7 @@ class RepeatedRefreshTest(unittest.TestCase):
     def test_runner_initializes_once_and_keeps_all_refresh_results(self):
         runner = EngineRunner.__new__(EngineRunner)
         runner._config = BenchmarkConfig(repeated_refresh=True, refresh_count=4)
+        runner._built_engine_images = set()
         runner._engine = Mock(name="spark")
         runner._engine.name = "spark"
         runner._parallel = False
@@ -206,6 +282,9 @@ class RepeatedRefreshTest(unittest.TestCase):
         runner.run()
         runner._batch_loader_init.assert_called_once()
         self.assertEqual([call.args[0] for call in runner._run_batch.call_args_list], [1, 2, 3, 4, 5])
+        runner.run()
+        runner._engine_mgr.build.assert_called_once()
+        self.assertEqual(runner._up_with_retry.call_count, 2)
         self.assertEqual(len(runner.result.batches), 5)
 
     def test_artifacts_keep_rounds_above_three(self):

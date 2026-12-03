@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -20,6 +21,29 @@ class MaterializeCopyTests(unittest.TestCase):
     def test_nested_decimal_is_not_silently_changed(self):
         with self.assertRaises(TypeError):
             materialize_sources._copy_field({"value": Decimal("12.30")})
+
+    def test_append_accepts_later_refresh_and_rejects_replay(self):
+        connection = MagicMock(autocommit=True)
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchall.side_effect = [
+            [(i, "applied") for i in range(1, count)] for count in (6, 7)
+        ]
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(materialize_sources, "STAGING_CATEGORY_A", ["trade"]),
+            patch.object(materialize_sources, "STAGING_CATEGORY_B", []),
+            patch.object(materialize_sources, "MUTATION_SPECS", []),
+            patch.object(materialize_sources.sql, "Identifier"),
+            patch.object(materialize_sources, "load_sql", return_value="batch state"),
+            patch.object(materialize_sources, "copy_delta_snapshot", return_value=17) as copy,
+        ):
+            raw = Path(root)
+            path = raw / "batch6/trade"
+            path.mkdir(parents=True)
+            materialize_sources.append_source_tables(connection, raw, 6)
+            with self.assertRaisesRegex(RuntimeError, "Cannot apply batch 6"):
+                materialize_sources.append_source_tables(connection, raw, 6)
+            copy.assert_called_once_with(connection, path, "tpcdi", "staging_trade")
 
     def test_chunk_failure_does_not_retry(self):
         batch = pa.RecordBatch.from_pylist([{"id": 1}, {"id": 1}, {"id": 2}])

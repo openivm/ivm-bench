@@ -7,17 +7,23 @@ import org.apache.spark.sql.expressions.Window
 import java.time.LocalDate
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
+import scala.collection.JavaConverters._
 import scala.collection.mutable
 
-/** Partition one generated stream without sampling, key rewriting, or replay.
+/** Partition one ordered stream and optionally add independent synthetic trades.
   * Within a native day, parents (customers/accounts/trades) precede children.
   * CDC sequence order within each source is retained even across refresh cuts.
   */
 class RepeatedRefresh(
     spark: SparkSession, deltaPath: String, augmented: Boolean,
     horizon: Int, refreshCount: Int, refreshPct: BigDecimal,
+    rates: Seq[BigDecimal] = Seq.empty, dense: Boolean = false,
 ) {
-  require(refreshCount >= 1 && refreshPct > 0)
+  require(refreshCount >= 1 && refreshPct > 0 && (!dense || augmented))
+  private val workload = if (dense) "databricks-dense" else if (augmented) "databricks" else "standard"
+  require(rates.distinct.size == rates.size && rates.forall(_ > 0) &&
+    (rates.isEmpty || rates.contains(refreshPct)))
+  private val planFile = new File(deltaPath, if (rates.isEmpty) "refresh-plan.json" else "refresh-group.json")
   private val initial = mutable.LinkedHashMap.empty[String, DataFrame]
   private val streams = mutable.ArrayBuffer.empty[DataFrame]
   private val schemas = mutable.LinkedHashMap.empty[String, StructType]
@@ -81,29 +87,30 @@ class RepeatedRefresh(
     )
   }
 
-  private def save(df: DataFrame, batch: Int, table: String): Unit = {
-    val path = if (table == "audit" && batch == 1) s"$deltaPath/audit"
-      else s"$deltaPath/batch$batch/$table"
+  private def save(df: DataFrame, batch: Int, table: String, root: String = deltaPath): Unit = {
+    val path = if (table == "audit" && batch == 1) s"$root/audit"
+      else s"$root/batch$batch/$table"
     df.write.format("delta").option("delta.enableChangeDataFeed", "true")
       .mode("overwrite").save(path)
   }
 
-  private def manifest(value: Any): Unit = {
+  private def manifest(file: File, value: Any): Unit = {
     val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
     mapper.registerModule(com.fasterxml.jackson.module.scala.DefaultScalaModule)
-    new File(deltaPath).mkdirs()
-    val writer = new PrintWriter(s"$deltaPath/refresh-plan.json")
+    file.getParentFile.mkdirs()
+    val writer = new PrintWriter(file)
     try writer.println(mapper.writeValueAsString(value)) finally writer.close()
   }
 
   def write(): Unit = {
-    val planFile = new File(deltaPath, "refresh-plan.json")
     if (planFile.isFile) {
-      val plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(planFile)
+      val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+      val plan = mapper.readTree(planFile)
       if (plan.get("status").asText() == "ready") {
-        require(plan.get("workload").asText() == (if (augmented) "databricks" else "standard") &&
+        require(plan.get("workload").asText() == workload &&
           plan.get("refresh_count").asInt() == refreshCount &&
-          BigDecimal(plan.get("refresh_pct").asText()) == refreshPct,
+          (if (rates.isEmpty) BigDecimal(plan.get("refresh_pct").asText()) == refreshPct
+           else plan.path("refresh_rates").elements().asScala.map(rate => BigDecimal(rate.asText())).toSeq == rates.sorted),
           "refresh configuration changed; use a fresh DELTA_PATH")
         // DuckLake loads physical Parquet files, so Delta overwrite would
         // leave old inactive files readable as duplicate rows. Reuse the
@@ -118,78 +125,146 @@ class RepeatedRefresh(
       table -> (if (unloadedInitial(table)) 0L else df.count())
     }.toMap
     val initialRows = initialCounts.values.sum
-    val budgets = RepeatedRefresh.budgets(initialRows, refreshCount, refreshPct)
-    val needed = budgets.foldLeft(0L)(Math.addExact)
+    val schedules = (if (rates.isEmpty) Seq(refreshPct) else rates.sorted).map { pct =>
+      val budgets = RepeatedRefresh.budgets(initialRows, refreshCount, pct)
+      (pct, budgets, budgets.foldLeft(0L)(Math.addExact))
+    }
     require(streams.nonEmpty, "generator produced no incremental tables")
-    val pool = streams.reduce(_.unionByName(_)).persist(StorageLevel.DISK_ONLY)
+    val pool = streams.reduce(_.union(_)).persist(StorageLevel.DISK_ONLY)
+    var denseFeed: Option[DenseTradeFeed] = None
     try {
-      val available = pool.count()
+      val nativeRows = pool.count()
+      val target = schedules.map(_._3).max
+      if (dense && nativeRows < target) {
+        denseFeed = Some(new DenseTradeFeed(spark, pool, initial("trade"), schemas("trade"), nativeRows, target))
+      }
+      val available = denseFeed.fold(nativeRows)(_.available)
       val base = Map[String, Any](
-        "workload" -> (if (augmented) "databricks" else "standard"),
-        "refresh_count" -> refreshCount, "refresh_pct" -> refreshPct.toString,
-        "growth_target" -> (BigDecimal(1) + refreshPct / 100).pow(refreshCount).toString,
+        "workload" -> workload,
+        "refresh_count" -> refreshCount,
+        "refresh_rates" -> rates.sorted.map(RepeatedRefresh.rateLabel),
         "generator_incremental_batches" -> horizon,
         "initial_rows" -> initialRows, "initial_tables" -> initialCounts,
-        "available_insert_rows" -> available, "required_insert_rows" -> needed,
+        "available_insert_rows" -> available,
+      ) ++ (if (dense) Map("original_event_rows" -> nativeRows, "synthetic_event_rows" -> (available - nativeRows))
+            else Map.empty)
+      def planInfo(pct: BigDecimal, needed: Long): Map[String, Any] = base ++ Map(
+        "refresh_pct" -> RepeatedRefresh.rateLabel(pct),
+        "growth_target" -> (BigDecimal(1) + pct / 100).pow(refreshCount).toString,
+        "required_insert_rows" -> needed,
       )
-      if (available < needed) {
-        // Use actual native workload density to estimate, then remeasure.
+      val (ready, missing) = schedules.partition(_._3 <= available)
+      val estimates = if (missing.isEmpty) Map.empty[BigDecimal, Int] else {
         val nativeRows = pool.filter(col("day") >= (if (augmented) nativeStart else 0L)).count()
         require(nativeRows > 0, "generator produced no native incremental rows")
-        val extra = (BigDecimal(needed - available) * horizon / nativeRows)
-          .setScale(0, BigDecimal.RoundingMode.CEILING).bigDecimal.intValueExact() + 1
-        manifest(base ++ Map("status" -> "needs_more_data", "next_horizon" -> (horizon + extra)))
-        println(s"=== Reservoir insufficient: $available available, $needed required ===")
+        missing.map { case (pct, _, needed) =>
+          val extra = (BigDecimal(needed - available) * horizon / nativeRows)
+            .setScale(0, BigDecimal.RoundingMode.CEILING).bigDecimal.intValueExact() + 1
+          pct -> (horizon + extra)
+        }.toMap
+      }
+      val extendable = estimates.filter { case (_, days) => days <= RepeatedRefresh.MaxNativeHorizon }
+      if ((rates.isEmpty && missing.nonEmpty) || extendable.nonEmpty) {
+        val next = if (rates.isEmpty) estimates(refreshPct) else extendable.values.max
+        val sizing = if (rates.isEmpty) planInfo(refreshPct, schedules.head._3)
+          else base + ("required_insert_rows" -> missing.filter(row => extendable.contains(row._1)).map(_._3).max)
+        manifest(planFile, sizing ++ Map("status" -> "needs_more_data", "next_horizon" -> next))
+        println(s"=== Reservoir insufficient: $available rows available, extending native horizon to $next ===")
         return
       }
-      // Distributed 64-bit positions; no single-partition row_number window.
-      val sorted = pool.orderBy("day", "priority", "sequence", "payload")
-      val rankSchema = StructType(pool.schema.fields :+ StructField("position", LongType, false))
-      val ranked = spark.createDataFrame(
-        sorted.rdd.zipWithIndex().map { case (row, index) => Row.fromSeq(row.toSeq :+ index) }, rankSchema,
-      ).persist(StorageLevel.DISK_ONLY)
+      val unavailable = missing.map { case (pct, _, needed) =>
+        val label = RepeatedRefresh.rateLabel(pct)
+        val estimate = estimates(pct)
+        val reason = s"$label% over $refreshCount refreshes requires $needed inserts. " +
+          s"The measured reservoir has $available; the estimated $estimate native days exceed " +
+          s"the ${RepeatedRefresh.MaxNativeHorizon}-day generator limit."
+        println(s"=== Unavailable refresh schedule: $reason ===")
+        label -> reason
+      }.toMap
+      if (ready.isEmpty) {
+        manifest(planFile, base ++ Map("status" -> "ready", "unavailable_rates" -> unavailable))
+        return
+      }
+      val ranked = if (denseFeed.isDefined) None else {
+        // Distributed 64-bit positions; no single-partition row_number window.
+        val sorted = pool.orderBy("day", "priority", "sequence", "payload")
+        val rankSchema = StructType(pool.schema.fields :+ StructField("position", LongType, false))
+        Some(spark.createDataFrame(
+          sorted.rdd.zipWithIndex().map { case (row, index) => Row.fromSeq(row.toSeq :+ index) }, rankSchema,
+        ).persist(StorageLevel.DISK_ONLY))
+      }
       try {
-        ranked.count()
+        ranked.foreach(_.count())
         initial.foreach { case (table, df) => save(df, 1, table) }
-        var current = initialCounts
-        var offset = 0L
-        val rounds = budgets.zipWithIndex.map { case (budget, index) =>
-          val slice = ranked.filter(col("position") >= offset && col("position") < offset + budget)
-          val inserts = slice.groupBy("table").count().collect()
-            .map(row => row.getString(0) -> row.getLong(1)).toMap
-          schemas.foreach { case (table, schema) =>
-            val rows = slice.filter(col("table") === table)
-              .select(from_json(col("payload"), schema).alias("row")).select("row.*")
-            // Empty tables are required by cloud loaders for every payload.
-            save(rows, index + 2, table)
-          }
-          val before = current
-          current = (initialCounts.keySet ++ schemas.keySet).map { table =>
-            table -> (current.getOrElse(table, 0L) + inserts.getOrElse(table, 0L))
-          }.toMap
-          val tables = current.keys.toSeq.sorted.map { table =>
-            val counts = Map(
-              "initial_rows" -> initialCounts.getOrElse(table, 0L),
-              "before_rows" -> before.getOrElse(table, 0L),
-              "inserted_rows" -> inserts.getOrElse(table, 0L),
-              "resulting_rows" -> current(table),
-            )
-            println(s"[refresh] round=${index + 1} table=$table initial=${counts("initial_rows")} " +
-              s"before=${counts("before_rows")} inserted=${counts("inserted_rows")} resulting=${counts("resulting_rows")}")
-            table -> counts
-          }.toMap
-          offset += budget
-          Map[String, Any]("round" -> (index + 1), "batch_num" -> (index + 2),
-            "before_rows" -> before.values.sum, "inserted_rows" -> budget,
-            "resulting_rows" -> current.values.sum, "tables" -> tables)
+        def readSlice(start: Long, end: Long): DataFrame = denseFeed match {
+          case Some(feed) => feed.slice(start, end).persist(StorageLevel.DISK_ONLY)
+          case None => ranked.get.filter(col("position") >= start && col("position") < end)
         }
-        manifest(base ++ Map("status" -> "ready", "rounds" -> rounds))
-      } finally ranked.unpersist()
-    } finally pool.unpersist()
+        ready.foreach { case (pct, budgets, needed) =>
+          val root = if (rates.isEmpty) deltaPath else s"$deltaPath/rate-${RepeatedRefresh.rateLabel(pct)}"
+          val rounds = writeRounds(readSlice, budgets, initialCounts, root)
+          manifest(new File(root, "refresh-plan.json"),
+            planInfo(pct, needed) ++ Map("status" -> "ready", "rounds" -> rounds))
+        }
+        if (rates.nonEmpty) {
+          manifest(planFile, base ++ Map("status" -> "ready", "unavailable_rates" -> unavailable))
+        }
+      } finally ranked.foreach(_.unpersist())
+    } finally {
+      denseFeed.foreach(_.close())
+      pool.unpersist()
+    }
+  }
+
+  private def writeRounds(
+      readSlice: (Long, Long) => DataFrame, budgets: Seq[Long], initialCounts: Map[String, Long], root: String,
+  ): Seq[Map[String, Any]] = {
+    var current = initialCounts
+    var offset = 0L
+    budgets.zipWithIndex.map { case (budget, index) =>
+      val slice = readSlice(offset, offset + budget)
+      val inserts = try {
+        val counts = slice.groupBy("table").count().collect()
+          .map(row => row.getString(0) -> row.getLong(1)).toMap
+        require(counts.values.sum == budget, s"Refresh ${index + 1} expected $budget rows but got ${counts.values.sum}")
+        schemas.foreach { case (table, schema) =>
+          val rows = slice.filter(col("table") === table)
+            .select(from_json(col("payload"), schema).alias("row")).select("row.*")
+          // Empty tables are required by cloud loaders for every payload.
+          save(rows, index + 2, table, root)
+        }
+        counts
+      } finally {
+        if (dense) slice.unpersist()
+      }
+      val before = current
+      current = (initialCounts.keySet ++ schemas.keySet).map { table =>
+        table -> (current.getOrElse(table, 0L) + inserts.getOrElse(table, 0L))
+      }.toMap
+      val tables = current.keys.toSeq.sorted.map { table =>
+        val counts = Map(
+          "initial_rows" -> initialCounts.getOrElse(table, 0L),
+          "before_rows" -> before.getOrElse(table, 0L),
+          "inserted_rows" -> inserts.getOrElse(table, 0L),
+          "resulting_rows" -> current(table),
+        )
+        println(s"[refresh] round=${index + 1} table=$table initial=${counts("initial_rows")} " +
+          s"before=${counts("before_rows")} inserted=${counts("inserted_rows")} resulting=${counts("resulting_rows")}")
+        table -> counts
+      }.toMap
+      offset += budget
+      Map[String, Any]("round" -> (index + 1), "batch_num" -> (index + 2),
+        "before_rows" -> before.values.sum, "inserted_rows" -> budget,
+        "resulting_rows" -> current.values.sum, "tables" -> tables)
+    }
   }
 }
 
 object RepeatedRefresh {
+  val MaxNativeHorizon = 1200
+
+  def rateLabel(pct: BigDecimal): String = pct.bigDecimal.stripTrailingZeros().toPlainString
+
   /** Round up to whole rows once per refresh, then compound actual source rows.
     * Static tables contribute to the denominator and never receive inserts.
     */

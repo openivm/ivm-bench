@@ -1,0 +1,29 @@
+{
+  "baseline": {
+    "scale_factor": 100,
+    "repeated_refresh": true,
+    "workload": "databricks-dense",
+    "refresh_count": 20,
+    "refresh_rates": ["1", "5", "20"],
+    "refresh_pct": "1",
+    "refresh_horizon": 53,
+    "engines": [
+      "spark", "feldera", "databricks-enzyme", "fabric-jvm-35",
+      "dbspnet", "risingwave", "materialize-emulator"
+    ],
+    "schedule": "serial",
+    "feature_flags": {
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "storage_metrics": true,
+      "spark_metrics_capture": true
+    },
+    "spark_tunables": {"dbt_threads": 4}
+  },
+  "experiments": [
+    {"label": "SF100 extended TPC-DI (dense trade feed): 20 compounded 1% refreshes", "refresh_pct": "1"},
+    {"label": "SF100 extended TPC-DI (dense trade feed): 20 compounded 5% refreshes", "refresh_pct": "5"},
+    {"label": "SF100 extended TPC-DI (dense trade feed): 20 compounded 20% refreshes", "refresh_pct": "20"}
+  ]
+}

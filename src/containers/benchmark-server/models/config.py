@@ -203,6 +203,7 @@ class BenchmarkConfig:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    refresh_rates: tuple[str, ...] = ()
     batch_2_days: int = 0
     batch_1_pct: str = "1"
     batch_2_pct: str = "0.001"

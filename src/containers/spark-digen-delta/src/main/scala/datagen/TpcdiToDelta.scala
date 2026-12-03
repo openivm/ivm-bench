@@ -101,11 +101,14 @@ object TpcdiToDelta {
     val icebergAccessKey = sys.env.getOrElse("ICEBERG_S3_ACCESS_KEY", "ivmbench")
     val icebergSecretKey = sys.env.getOrElse("ICEBERG_S3_SECRET_KEY", "ivmbench-secret")
     val workload = sys.env.getOrElse("TPCDI_WORKLOAD", "standard")
-    require(!repeated || Set("standard", "databricks")(workload), "TPCDI_WORKLOAD must be standard or databricks")
-    val batch2Days = if (repeated) { if (workload == "databricks") 1 else 0 }
+    val dense = workload == "databricks-dense"
+    require(!repeated || Set("standard", "databricks", "databricks-dense")(workload),
+      "TPCDI_WORKLOAD must be standard, databricks, or databricks-dense")
+    require(!dense || repeated, "databricks-dense requires repeated refreshes")
+    val batch2Days = if (repeated) { if (workload == "standard") 0 else 1 }
       else sys.env.getOrElse("TPCDI_BATCH_2_DAYS", "0").toInt
     require(batch2Days >= 0 && batch2Days <= 364, "TPCDI_BATCH_2_DAYS must be between 0 and 364")
-    val augmented = if (repeated) workload == "databricks"
+    val augmented = if (repeated) workload != "standard"
       else batch2Days > 0
     if (augmented) {
       println(
@@ -151,10 +154,12 @@ object TpcdiToDelta {
     }
     val spark = sparkBuilder.getOrCreate()
 
+    val rates = sys.env.getOrElse("REFRESH_RATES", "").split(",").filter(_.nonEmpty).map(BigDecimal(_)).toSeq
     val refresh = if (repeated) Some(new RepeatedRefresh(
       spark, deltaPath, augmented, horizon,
       sys.env.getOrElse("REFRESH_COUNT", "20").toInt,
       BigDecimal(sys.env.getOrElse("REFRESH_PCT", "1")),
+      rates, dense,
     )) else None
 
     def augmentedBatch(df: DataFrame, eventColumn: String, batch: Int): DataFrame = {
@@ -899,16 +904,23 @@ object TpcdiToDelta {
         manifest(key) = identity
       }
 
+      def writeIcebergBatches(directory: File, namespacePrefix: String): Unit = {
+        Option(directory.listFiles()).getOrElse(Array.empty[File])
+          .filter(f => f.isDirectory && !Files.isSymbolicLink(f.toPath) && f.getName.matches("batch[0-9]+"))
+          .sortBy(_.getName)
+          .foreach { batch =>
+            Option(batch.listFiles()).getOrElse(Array.empty[File])
+              .filter(f => f.isDirectory && deltaExists(f.getAbsolutePath))
+              .sortBy(_.getName)
+              .foreach(f => writeIceberg(f, namespacePrefix + batch.getName, f.getName))
+          }
+      }
+
       val root = new File(deltaPath)
-      Option(root.listFiles()).getOrElse(Array.empty[File])
-        .filter(f => f.isDirectory && f.getName.matches("batch[0-9]+"))
-        .sortBy(_.getName)
-        .foreach { batch =>
-          Option(batch.listFiles()).getOrElse(Array.empty[File])
-            .filter(f => f.isDirectory && deltaExists(f.getAbsolutePath))
-            .sortBy(_.getName)
-            .foreach(f => writeIceberg(f, batch.getName, f.getName))
-        }
+      writeIcebergBatches(root, "")
+      rates.map(RepeatedRefresh.rateLabel).foreach { label =>
+        writeIcebergBatches(new File(root, s"rate-$label"), s"rate${label.replace('.', '_')}_")
+      }
       val audit = new File(root, "audit")
       if (deltaExists(audit.getAbsolutePath)) writeIceberg(audit, "common", "audit")
       val tempManifest = new File(deltaPath, ".iceberg-snapshots.json.tmp")
