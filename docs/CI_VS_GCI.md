@@ -9,13 +9,13 @@
 | Workflow | When | What | Knobs |
 |---|---|---|---|
 | [`gci.yaml`](../.github/workflows/gci.yaml) | Non-draft same-repo PR or trusted manual dispatch | Affected-engine SF10 on PRs; both scales by default on dispatch | `gci-full` PR label; `trusted_branch` opt-in; optional `sf100_only` dispatch |
-| [`ci.yaml`](../.github/workflows/ci.yaml) | Every push to `main`, manual dispatch, or reusable call | On `main`: one five-engine SF100 run and dashboard publication. On dispatch: the same trusted profile or a custom benchmark | `trusted_sf100` for the fixed profile; otherwise the usual experiments file or per-engine knobs |
+| [`ci.yaml`](../.github/workflows/ci.yaml) | Every push to `main`, manual dispatch, or reusable call | On `main`: independent SF10 and SF100 runs, each publishing to the dashboard. On dispatch: the same trusted profile or a custom benchmark | `post_merge_profile` for the fixed profile; otherwise the usual experiments file or per-engine knobs |
 
 CI is the only workflow triggered by a push to `main`. To verify and publish
-the identical SF100 profile from a trusted same-repository branch before merging:
+the identical SF10 and SF100 profile from a trusted same-repository branch before merging:
 
 ```bash
-gh workflow run ci.yaml --ref <trusted-branch> -f trusted_sf100=true
+gh workflow run ci.yaml --ref <trusted-branch> -f post_merge_profile=true
 ```
 
 ### Affected engines
@@ -69,10 +69,10 @@ was selected and the unit tests pass.
   Unclassified files run the full suite.
 
 Configurable CI fails unless every requested engine completes every batch.
-The fixed CI SF100 profile and GCI (including PR runs) accept explicitly recorded engine crashes at their respective
+The fixed CI post-merge profile and GCI (including PR runs) accept explicitly recorded engine crashes at their respective
 scales, but requires every requested engine to be accounted for. Setup, build,
 correctness validation (when enabled), missing/invalid outputs and publication failures remain
-fatal. When both scales are dispatched in GCI they use independent runners/mounts, concurrency keys and
+fatal. When both scales run, in GCI or CI, they use independent runners/mounts,
 artifact names, a 24-hour timeout each, and `fail-fast: false`.
 Run anything
 else, such as cloud engines or the cost-model sweep, through CI. For cloud
@@ -122,8 +122,8 @@ on their respective cloud services; the local Docker containers orchestrate
 those runs.
 
 GCI is the SF10 gate for the eight local engines listed above. PRs run the
-affected subset; pushes to `main` skip SF10 and run exactly
-`spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100. The other three engines
+affected subset. Pushes to `main` run CI instead: all eight local engines at
+SF10 and exactly `spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100. The other three engines
 are excluded from SF100, not recorded as failed or given fictitious timings.
 The selected engines retain the preset's existing knobs and failure policy,
 except that SF100 skips OpenIVM validation unless GCI is dispatched with

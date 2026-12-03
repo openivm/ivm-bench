@@ -3,15 +3,16 @@
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 # - Runs ad hoc with a temporary Relay HTTPS sender URL in manual-run:
 #     gh workflow run ci.yaml --ref <branch> -f experiments_file=<path>
-# - Main pushes run only the five-engine SF100 dashboard benchmark.
+# - Main pushes run two independent dashboard benchmarks: SF10 (eight local
+#   engines, OpenIVM validation on) and SF100 (five engines, validation off).
 # - Other dispatches can select local and cloud engines using the inputs below.
 # - Active main runs are not cancelled.
-# - Strict by default; GCI and the SF100 profile accept recorded engine failures.
+# - Strict by default; GCI and the post-merge profile accept recorded engine failures.
 # - Also the engine behind gci.yaml (workflow_call): keep both entry points working.
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
-run-name: ${{ (github.event_name == 'push' || inputs.trusted_sf100) && 'CI SF100' || '' }}
+run-name: ${{ (github.event_name == 'push' || inputs.post_merge_profile) && 'CI SF10 + SF100' || '' }}
 
 on:
   push:
@@ -55,8 +56,8 @@ on:
         type: string
   workflow_dispatch:
     inputs:
-      trusted_sf100:
-        description: "Run the fixed post-merge SF100 profile and publish this trusted branch (ignores other inputs)"
+      post_merge_profile:
+        description: "Run the fixed post-merge SF10 and SF100 profile and publish this trusted branch (ignores other inputs)"
         type: boolean
         default: false
       pr_number:
@@ -157,7 +158,7 @@ on:
         type: string
 
 concurrency:
-  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.trusted_sf100 && format('sf100-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}
+  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -167,23 +168,30 @@ permissions:
 
 jobs:
   benchmark:
-    name: benchmark
-    # One job, with either the fixed dashboard settings or the caller's inputs.
+    name: ${{ matrix.config.experiments_scale_factor && format('benchmark SF{0}', matrix.config.experiments_scale_factor) || 'benchmark' }}
+    # Either one job per fixed post-merge scale or one job with the caller's inputs.
     # workflow_call requires experiments_file, including when its caller handles a push.
     strategy:
+      fail-fast: false
       matrix:
-        config:
-          - >-
-            ${{ ((github.event_name == 'push' && !inputs.experiments_file) || inputs.trusted_sf100)
-                && fromJSON('{
-                  "experiments_file": "src/containers/benchmark-server/experiments/gci-sf10-local-engines.json",
-                  "experiments_scale_factor": "100",
-                  "experiments_engines": "spark,spark-openivm,duckdb,duckdb-openivm,feldera",
-                  "experiments_openivm_validate": "false",
-                  "allow_engine_failures": true,
-                  "timeout_minutes": "1440",
-                  "publish_dashboard": true
-                }') || inputs }}
+        config: >-
+          ${{ ((github.event_name == 'push' && !inputs.experiments_file) || inputs.post_merge_profile)
+              && fromJSON('[{
+                "experiments_file": "src/containers/benchmark-server/experiments/gci-sf10-local-engines.json",
+                "experiments_scale_factor": "10",
+                "experiments_openivm_validate": "true",
+                "allow_engine_failures": true,
+                "timeout_minutes": "1440",
+                "publish_dashboard": true
+              }, {
+                "experiments_file": "src/containers/benchmark-server/experiments/gci-sf10-local-engines.json",
+                "experiments_scale_factor": "100",
+                "experiments_engines": "spark,spark-openivm,duckdb,duckdb-openivm,feldera",
+                "experiments_openivm_validate": "false",
+                "allow_engine_failures": true,
+                "timeout_minutes": "1440",
+                "publish_dashboard": true
+              }]') || fromJSON(format('[{0}]', toJSON(inputs))) }}
     runs-on: [self-hosted, Linux, X64, ivm-bench-azure]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
     timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '500') }}
@@ -419,7 +427,7 @@ jobs:
            ((github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
             github.repository == 'openivm/ivm-bench' &&
             (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-             (github.event_name == 'workflow_dispatch' && (inputs.trusted_branch || inputs.trusted_sf100) &&
+             (github.event_name == 'workflow_dispatch' && (inputs.trusted_branch || inputs.post_merge_profile) &&
               startsWith(github.ref, 'refs/heads/')))))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -262,7 +262,7 @@ class PresetCoverageTest(unittest.TestCase):
             if "push" in (triggers := yaml.load(path.read_text(), Loader=yaml.BaseLoader)["on"])
         }
         self.assertEqual(push_triggers, {"ci.yaml": {"branches": ["main"]}})
-        self.assertEqual(ci["on"]["workflow_dispatch"]["inputs"]["trusted_sf100"]["default"], "false")
+        self.assertEqual(ci["on"]["workflow_dispatch"]["inputs"]["post_merge_profile"]["default"], "false")
         self.assertLessEqual(len(ci["on"]["workflow_dispatch"]["inputs"]), 25)
         self.assertIn("experiments_engines", ci["on"]["workflow_call"]["inputs"])
         gci_inputs = gci["jobs"]["engines"]["with"]
@@ -298,16 +298,16 @@ class PresetCoverageTest(unittest.TestCase):
         )
         self.assertIn("github.event_name == 'push'", publish["if"])
 
-    def test_post_merge_profile_matches_the_existing_sf100_dashboard_run(self):
-        ci = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
-        config, = ci["jobs"]["benchmark"]["strategy"]["matrix"]["config"]
-        profile = json.loads(re.search(r"fromJSON\('([^']+)'\)", config).group(1))
-        sf100, = self.scale_matrix("workflow_dispatch", sf100_only=True)
-        self.assertEqual(profile, {
-            "experiments_file": GCI_PRESET, "experiments_scale_factor": str(sf100["scale"]),
-            "experiments_engines": sf100["engines"], "experiments_openivm_validate": sf100["openivm_validate"],
+    def test_post_merge_profile_matches_the_full_gci_scale_matrix(self):
+        strategy = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)["jobs"]["benchmark"]["strategy"]
+        self.assertEqual(strategy["fail-fast"], "false")
+        profiles = json.loads(re.search(r"fromJSON\('([^']+)'\)", strategy["matrix"]["config"]).group(1))
+        self.assertEqual(profiles, [{
+            "experiments_file": GCI_PRESET, "experiments_scale_factor": str(row["scale"]),
+            **({"experiments_engines": row["engines"]} if row["engines"] else {}),
+            "experiments_openivm_validate": row["openivm_validate"],
             "allow_engine_failures": True, "timeout_minutes": "1440", "publish_dashboard": True,
-        })
+        } for row in self.scale_matrix("workflow_dispatch")])
 
     def test_dashboard_publisher_records_main_push_provenance(self):
         with tempfile.TemporaryDirectory() as directory:

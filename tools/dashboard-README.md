@@ -32,9 +32,10 @@ A remote Parquet source needs `HEAD`, `GET`, byte ranges, and a strong ETag. Cro
 
 ## Publishing
 
-Full same-repository GCI runs and CI's fixed SF100 profile invoke `tools/dashboard-ci.sh`
+Full same-repository GCI runs and CI's fixed post-merge profile invoke `tools/dashboard-ci.sh`
 after coverage passes. Ordinary PRs retain affected-engine SF10 selection. Main pushes
-publish only SF100, with exactly `spark,spark-openivm,duckdb,duckdb-openivm,feldera`.
+publish SF10 with eight local engines and SF100 with exactly
+`spark,spark-openivm,duckdb,duckdb-openivm,feldera`, as independent jobs.
 Default manual GCI dispatches also run eight engines at SF10. SF100 skips OpenIVM correctness validation unless a GCI dispatch
 opts in with `-f sf100_openivm_validate=true`; SF10 always validates. The other three engines are excluded from SF100, not
 exported as failures. Recorded crashes in the selected engines are accepted at
@@ -61,8 +62,8 @@ and null error, not additional failures. Single-repetition runs are required for
 this policy so failed attempts cannot be averaged into fictitious measurements.
 
 Full same-repository PR runs publish SF10 before merge; affected-engine subsets
-do not publish. To publish the post-merge SF100 profile before merge, run
-`gh workflow run ci.yaml --ref <trusted-branch> -f trusted_sf100=true`.
+do not publish. To publish the post-merge SF10 and SF100 profile before merge, run
+`gh workflow run ci.yaml --ref <trusted-branch> -f post_merge_profile=true`.
 Manual pre-merge GCI dispatches also require an explicit trust flag:
 
 ```bash
