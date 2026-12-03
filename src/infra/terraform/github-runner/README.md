@@ -29,14 +29,18 @@ without touching the scale set model, so nothing else rolls out. For each instan
 
 1. Replaces the runner's custom labels with `runner-reimage-quarantine`, so no new
    job is routed to it, and waits until it has held no job for a full minute.
-2. Reimages that instance only and waits until Azure reports it running and healthy.
-3. Mints a one-hour registration token for the canonical repository and passes it to
+2. Stops the runner application through a managed Run Command
+   (`tools/runner-reimage-offline.sh`), because jobs that only ask for the built-in
+   `self-hosted`, `Linux` or `X64` labels can still reach a quarantined runner. The
+   script freezes the listener, refuses while a job runs, then kills the service.
+3. Reimages that instance only and waits until Azure reports it running and healthy.
+4. Mints a one-hour registration token for the canonical repository and passes it to
    the instance as a protected parameter of a managed Run Command
    (`tools/runner-reimage-vm.sh`), which pulls `ubuntu:22.04`, runs the host-network
    Docker smoke, installs the runner release the repository currently offers
    (checksum-verified), re-registers the runner with `--replace`, clears the token from
    `/opt/gh-runner/runner.env` and repeats the smoke.
-4. Checks that GitHub lists the same runner name online on that release, then
+5. Checks that GitHub lists the same runner name online on that release, then
    restores its labels.
 
 A reimage otherwise reinstalls the runner version pinned at the last `apply`. GitHub

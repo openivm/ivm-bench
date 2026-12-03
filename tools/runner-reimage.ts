@@ -21,8 +21,9 @@ const REPO_ROOT = resolve(TOOLS_DIR, '..');
 const USAGE = `Usage: npm run runner:reimage -- --vmss <name> [options]
 
 Reimages each instance of a scale set of GitHub self-hosted runners in turn: drain,
-reimage, install the current runner release, re-register with a fresh registration
-token, Docker smoke, restore labels. Without --execute it only prints the verified plan.
+take the runner offline, reimage, install the current runner release, re-register with
+a fresh registration token, Docker smoke, restore labels. Without --execute it only
+prints the verified plan.
 
   --vmss <name>                VM scale set name (required)
   --subscription <id>          Default: AZURE_SUBSCRIPTION_ID, TF_SUBSCRIPTION_ID in .env, az default
@@ -52,6 +53,8 @@ type Context = {
   repo: string; repoUrl: string; release: RunnerRelease;
 };
 type Reply = { status: number; headers: Headers; body: any };
+type Param = { name: string; value: string };
+type ScriptResult = { name: string; deleted: boolean; state: string; exitCode: number; output: string; error: string };
 
 class UsageError extends Error {}
 
@@ -429,38 +432,63 @@ async function waitReady(vmPath: string, timeoutMinutes: number) {
   }
 }
 
-// Registration token: one hour, registration only, minted just in time and handed to
-// the instance as a protected Run Command parameter (encrypted, never returned by Azure).
-async function reregister(ctx: Context, vmPath: string, instanceId: string) {
-  const name = `${RUN_COMMAND_PREFIX}${operationId.slice(0, 8)}`;
-  const path = `${vmPath}/runCommands/${name}?api-version=${COMPUTE_API}`;
-  const script = readFileSync(join(TOOLS_DIR, 'runner-reimage-vm.sh'), 'utf8').replace(/\r\n/g, '\n');
-  const { token } = (await github('POST', `/repos/${ctx.repo}/actions/runners/registration-token`)).body;
+async function runScript(ctx: Context, instanceId: string, name: string, file: string, timeoutMinutes: number,
+  parameters: Param[] = [], protectedParameters: Param[] = []): Promise<ScriptResult> {
+  const path = `${ctx.vmssId}/virtualMachines/${instanceId}/runCommands/${name}?api-version=${COMPUTE_API}`;
+  const script = readFileSync(join(TOOLS_DIR, file), 'utf8').replace(/\r\n/g, '\n');
   await arm('PUT', path, {
     location: ctx.location,
     properties: {
-      source: { script },
-      parameters: [
-        { name: 'GH_REPO_URL', value: ctx.repoUrl }, { name: 'RUNNER_LABELS', value: QUARANTINE_LABEL },
-        { name: 'RUNNER_VERSION', value: ctx.release.version }, { name: 'RUNNER_URL', value: ctx.release.url }, { name: 'RUNNER_SHA256', value: ctx.release.sha256 },
-      ],
-      protectedParameters: [{ name: 'GH_RUNNER_TOKEN', value: token }],
-      asyncExecution: false, timeoutInSeconds: 5400, treatFailureAsDeploymentFailure: false,
+      source: { script }, parameters, protectedParameters,
+      asyncExecution: false, timeoutInSeconds: timeoutMinutes * 60, treatFailureAsDeploymentFailure: false,
     },
   });
-  evidence('run-command-submitted', { instanceId, runCommand: name });
-  log(`Run command ${name} submitted; waiting for first boot, Docker smoke and registration...`);
-  const deadline = Date.now() + 100 * 60_000;
+  evidence('run-command-submitted', { instanceId, runCommand: name, script: file });
+  const deadline = Date.now() + (timeoutMinutes + 10) * 60_000;
   let view: any;
   for (;;) {
     view = (await arm('GET', `${path}&$expand=instanceView`)).body.properties.instanceView ?? {};
     if (['Succeeded', 'Failed', 'TimedOut', 'Canceled'].includes(view.executionState)) break;
-    if (Date.now() > deadline) throw new Error(`run command ${name} still ${view.executionState} after 100 min; left in place for inspection`);
-    await sleep(20);
+    if (Date.now() > deadline) throw new Error(`run command ${name} still ${view.executionState} after ${timeoutMinutes + 10} min; left in place for inspection`);
+    await sleep(15);
   }
-  await arm('DELETE', path).then((reply) => armOperation(reply, `deleting run command ${name}`, 10))
-    .catch((err) => log(`warning: run command ${name} was not deleted: ${err.message}`));
-  return { name, state: view.executionState as string, exitCode: view.exitCode as number, output: (view.output ?? '') as string, error: (view.error ?? '') as string };
+  const deleted = await arm('DELETE', path).then((reply) => armOperation(reply, `deleting run command ${name}`, 10)).then(() => true, (err) => {
+    log(`warning: run command ${name} was not deleted: ${err.message}`);
+    return false;
+  });
+  return { name, deleted, state: view.executionState, exitCode: view.exitCode, output: view.output ?? '', error: view.error ?? '' };
+}
+
+// A runner that looks idle on GitHub can still be handed a job through its built-in labels,
+// so the runner application is stopped on the instance; the script refuses while a job runs.
+async function takeOffline(ctx: Context, instanceId: string, runner: Runner, opts: Options) {
+  const name = `${RUN_COMMAND_PREFIX}${operationId.slice(0, 8)}-offline`;
+  for (let attempt = 1; ; attempt++) {
+    const result = await runScript(ctx, instanceId, name, 'runner-reimage-offline.sh', 10);
+    const { fields } = parseVmReport(result.output);
+    evidence('take-offline', { instanceId, runnerId: runner.id, attempt, state: result.state, exitCode: result.exitCode, report: fields, deleted: result.deleted });
+    if (result.exitCode === 0 && fields.state === 'offline') {
+      if (!result.deleted) throw new Error(`run command ${name} must be removed before the reimage`);
+      return;
+    }
+    if (attempt >= 5 || !['busy', 'unknown'].includes(fields.state)) {
+      throw new Error(`could not take ${runner.name} offline: run command ${result.state} with exit ${result.exitCode}\n${result.output}${result.error}`);
+    }
+    log(`Runner ${runner.id} reported ${fields.state} when taken offline; waiting until it is idle again.`);
+    await waitIdle(ctx, runner, opts);
+  }
+}
+
+// Registration token: one hour, registration only, minted just in time and handed to
+// the instance as a protected Run Command parameter (encrypted, never returned by Azure).
+async function reregister(ctx: Context, instanceId: string) {
+  const name = `${RUN_COMMAND_PREFIX}${operationId.slice(0, 8)}`;
+  const { token } = (await github('POST', `/repos/${ctx.repo}/actions/runners/registration-token`)).body;
+  log(`Run command ${name}: waiting for first boot, Docker smoke and registration...`);
+  return runScript(ctx, instanceId, name, 'runner-reimage-vm.sh', 90, [
+    { name: 'GH_REPO_URL', value: ctx.repoUrl }, { name: 'RUNNER_LABELS', value: QUARANTINE_LABEL },
+    { name: 'RUNNER_VERSION', value: ctx.release.version }, { name: 'RUNNER_URL', value: ctx.release.url }, { name: 'RUNNER_SHA256', value: ctx.release.sha256 },
+  ], [{ name: 'GH_RUNNER_TOKEN', value: token }]);
 }
 
 async function waitRegistered(ctx: Context, name: string): Promise<Runner> {
@@ -482,6 +510,7 @@ async function recover(ctx: Context, target: Target, opts: Options) {
   const previousLabels = runner ? customLabels(runner) : [];
   const restoreLabels = runner && !previousLabels.includes(QUARANTINE_LABEL) ? previousLabels : target.restoreLabels;
   let reimaging = false;
+  let offlineAttempted = false;
   try {
     await assertUnchanged(ctx, target.instance);
     if (runner) {
@@ -489,7 +518,12 @@ async function recover(ctx: Context, target: Target, opts: Options) {
       record('drained', { runnerId: runner.id, previousLabels, restoreLabels });
       log(`Drained runner ${runner.id}: labels [${previousLabels.join(', ')}] replaced by ${QUARANTINE_LABEL}.`);
       await waitIdle(ctx, runner, opts);
-      log(`Runner ${runner.id} is idle and holds no job.`);
+      offlineAttempted = true;
+      await takeOffline(ctx, instanceId, runner, opts);
+      const late = (await activeJobs(ctx.repo)).filter((job) => job.runner_id === runner!.id || job.runner_name === runner!.name);
+      if (late.length) throw new Error(`job ${late[0].id} was assigned to ${computerName} while it was taken offline: ${late[0].html_url}`);
+      record('offline', { runnerId: runner.id });
+      log(`Runner ${runner.id} is offline: its listener is stopped and it holds no job.`);
     }
     await assertUnchanged(ctx, target.instance);
 
@@ -509,7 +543,7 @@ async function recover(ctx: Context, target: Target, opts: Options) {
       }
     }
 
-    const result = await reregister(ctx, vmPath, instanceId);
+    const result = await reregister(ctx, instanceId);
     const report = parseVmReport(result.output);
     record('run-command-finished', { runCommand: result.name, state: result.state, exitCode: result.exitCode, report: report.fields, runner: report.runner });
     for (const line of result.output.split('\n').filter((l) => l.startsWith('REPORT '))) log(`  ${line.slice(7)}`);
@@ -536,7 +570,8 @@ async function recover(ctx: Context, target: Target, opts: Options) {
       await setLabels(ctx, runner.id, previousLabels)
         .then(() => log(`Restored labels [${previousLabels.join(', ')}] on runner ${runner!.id}; instance ${instanceId} was not reimaged.`))
         .catch((restoreErr) => log(`ERROR: could not restore labels on runner ${runner!.id}: ${restoreErr.message}`));
-      record('aborted-before-reimage', { error: String(err), restoredLabels: previousLabels });
+      if (offlineAttempted) log(`Runner ${runner.id} may stay offline until a rerun with --instance-ids ${instanceId} recovers it.`);
+      record('aborted-before-reimage', { error: String(err), restoredLabels: previousLabels, offlineAttempted });
     } else {
       log(`Instance ${instanceId} stays out of scheduling. Once fixed, rerun with --instance-ids ${instanceId} --labels ${restoreLabels.join(',')}.`);
       record('failed', { error: String(err), restoreLabels });
