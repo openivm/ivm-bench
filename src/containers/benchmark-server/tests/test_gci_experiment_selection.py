@@ -112,8 +112,6 @@ class PresetCoverageTest(unittest.TestCase):
 
     def test_scale_matrix_preserves_pr_selection_and_supports_sf100_only_dispatch(self):
         for event, only, engines, validate, scales in (
-            ("push", False, "", False, [10, 100]),
-            ("push", True, "feldera", True, [10, 100]),
             ("workflow_dispatch", False, "", False, [10, 100]),
             ("workflow_dispatch", True, "", False, [100]),
             ("workflow_dispatch", True, "", True, [100]),
@@ -133,7 +131,7 @@ class PresetCoverageTest(unittest.TestCase):
                         self.assertEqual(row["openivm_validate"], "true")
 
     def test_ci_resolves_the_scale_matrix_without_changing_other_preset_knobs(self):
-        rows = self.scale_matrix("push") + self.scale_matrix("workflow_dispatch", True, sf100_validate=True)
+        rows = self.scale_matrix("workflow_dispatch") + self.scale_matrix("workflow_dispatch", True, sf100_validate=True)
         for row in rows:
             with self.subTest(scale=row["scale"], validate=row["openivm_validate"]), \
                     tempfile.TemporaryDirectory() as directory:
@@ -216,7 +214,7 @@ class PresetCoverageTest(unittest.TestCase):
 
     def test_ci_inline_default_engines_cover_every_engine(self):
         ci = (WORKFLOWS / "ci.yaml").read_text(encoding="utf-8")
-        defaults = re.findall(r"inputs\.engines \|\| '([^']+)'", ci)
+        defaults = re.findall(r"matrix\.config\.engines \|\| '([^']+)'", ci)
         defaults += re.findall(r'(?ms)^      engines:\n.*?default: "([^"]+)"', ci)
         self.assertEqual(len(defaults), 2)
         for default in defaults:
@@ -251,14 +249,20 @@ class PresetCoverageTest(unittest.TestCase):
     def test_workflow_triggers_keep_pr_main_and_manual_paths_separate(self):
         gci = yaml.load((WORKFLOWS / "gci.yaml").read_text(), Loader=yaml.BaseLoader)
         ci = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(set(gci["on"]), {"pull_request", "push", "workflow_dispatch"})
-        self.assertEqual(gci["on"]["push"], {"branches": ["main"]})
+        self.assertEqual(set(gci["on"]), {"pull_request", "workflow_dispatch"})
         self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["trusted_branch"]["default"], "false")
         self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["sf100_only"]["default"], "false")
         self.assertEqual(gci["on"]["workflow_dispatch"]["inputs"]["sf100_openivm_validate"]["default"], "false")
         self.assertIn("synchronize", gci["on"]["pull_request"]["types"])
         self.assertIn("ready_for_review", gci["on"]["pull_request"]["types"])
-        self.assertEqual(set(ci["on"]), {"workflow_dispatch", "workflow_call"})
+        self.assertEqual(set(ci["on"]), {"push", "workflow_dispatch", "workflow_call"})
+        push_triggers = {
+            path.name: triggers["push"]
+            for path in WORKFLOWS.glob("*.y*ml")
+            if "push" in (triggers := yaml.load(path.read_text(), Loader=yaml.BaseLoader)["on"])
+        }
+        self.assertEqual(push_triggers, {"ci.yaml": {"branches": ["main"]}})
+        self.assertEqual(ci["on"]["workflow_dispatch"]["inputs"]["trusted_sf100"]["default"], "false")
         self.assertLessEqual(len(ci["on"]["workflow_dispatch"]["inputs"]), 25)
         self.assertIn("experiments_engines", ci["on"]["workflow_call"]["inputs"])
         gci_inputs = gci["jobs"]["engines"]["with"]
@@ -286,15 +290,24 @@ class PresetCoverageTest(unittest.TestCase):
         self.assertTrue(gate["if"].startswith("always()"))
 
     def test_each_main_push_runs_and_publishes_in_its_own_concurrency_group(self):
-        for name in ("gci.yaml", "ci.yaml"):
-            workflow = yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
-            with self.subTest(workflow=name):
-                self.assertIn("format('push-{0}', github.run_id)", workflow["concurrency"]["group"])
+        workflow = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
+        self.assertIn("format('push-{0}', github.run_id)", workflow["concurrency"]["group"])
         publish = next(
             step for step in yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
             ["jobs"]["benchmark"]["steps"] if step.get("name") == "Publish dashboard snapshot"
         )
         self.assertIn("github.event_name == 'push'", publish["if"])
+
+    def test_post_merge_profile_matches_the_existing_sf100_dashboard_run(self):
+        ci = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
+        config, = ci["jobs"]["benchmark"]["strategy"]["matrix"]["config"]
+        profile = json.loads(re.search(r"fromJSON\('([^']+)'\)", config).group(1))
+        sf100, = self.scale_matrix("workflow_dispatch", sf100_only=True)
+        self.assertEqual(profile, {
+            "experiments_file": GCI_PRESET, "experiments_scale_factor": str(sf100["scale"]),
+            "experiments_engines": sf100["engines"], "experiments_openivm_validate": sf100["openivm_validate"],
+            "allow_engine_failures": True, "timeout_minutes": "1440", "publish_dashboard": True,
+        })
 
     def test_dashboard_publisher_records_main_push_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
