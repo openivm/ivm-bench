@@ -143,6 +143,10 @@ on:
         description: "Skip remaining OAT experiments when free disk drops below this %"
         default: "10"
         type: string
+      runner_label:
+        description: "Self-hosted benchmark runner label (empty: any Azure benchmark runner)"
+        default: ""
+        type: string
       timeout_minutes:
         description: "Job timeout in minutes"
         default: "500"
@@ -159,7 +163,7 @@ permissions:
 
 jobs:
   benchmark:
-    runs-on: [self-hosted, Linux, X64, ivm-bench-azure]
+    runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "${{ inputs.runner_label || 'ivm-bench-azure' }}"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '500') }}
 
