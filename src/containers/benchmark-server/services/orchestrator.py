@@ -542,6 +542,10 @@ class Orchestrator:
             mgr.build(["tpc-di-gen", "spark-digen-delta"])
 
         horizon = initial_horizon if self._config.repeated_refresh else 2
+        datagen_timeout = 21600 if self._config.refresh_rates else 7200
+        if self._config.workload == "databricks-dense":
+            # The shared payload includes billions of rows and may also need Iceberg copies.
+            datagen_timeout = 86400
         initial_tables = None
         while True:
             mgr.update_env({"DIGEN_INCREMENTAL_BATCHES": str(horizon)})
@@ -567,7 +571,7 @@ class Orchestrator:
                         # Explicitly attach both services: dependency output is
                         # otherwise hidden while Compose waits for the generator.
                         mgr.up(
-                            services=["tpc-di-gen", "spark-digen-delta"], detach=False, timeout=21600 if self._config.refresh_rates else 7200,
+                            services=["tpc-di-gen", "spark-digen-delta"], detach=False, timeout=datagen_timeout,
                             stream_callback=capture,
                         )
                     digen_exit = mgr.get_exit_code("tpc-di-gen")

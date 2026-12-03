@@ -18,8 +18,10 @@ def refresh_env(config):
 
 
 def validate_refresh(config):
-    if config.workload not in {"standard", "databricks"}:
-        raise ValueError("workload must be standard or databricks")
+    if config.workload not in {"standard", "databricks", "databricks-dense"}:
+        raise ValueError("workload must be standard, databricks, or databricks-dense")
+    if config.workload == "databricks-dense" and not config.repeated_refresh:
+        raise ValueError("databricks-dense requires repeated refreshes")
     try:
         count = int(config.refresh_count)
         if isinstance(config.refresh_count, bool) or count != Decimal(str(config.refresh_count)):
@@ -56,4 +58,4 @@ def validate_refresh(config):
             raise ValueError("repeated refresh cannot be combined with compiler/cost model benchmarks")
         config.batch_1_pct = "100"
         # The existing dbt adapters use this flag to interpret trade CDC events.
-        config.batch_2_days = 1 if config.workload == "databricks" else 0
+        config.batch_2_days = 0 if config.workload == "standard" else 1

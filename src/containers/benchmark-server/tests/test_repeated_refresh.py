@@ -35,7 +35,7 @@ class RepeatedRefreshTest(unittest.TestCase):
         }
         for experiment in inputs:
             self.assertEqual(experiment.scale_factor, 100)
-            self.assertEqual(experiment.workload, "databricks")
+            self.assertEqual(experiment.workload, "databricks-dense")
             self.assertCountEqual(experiment.engines, ENGINE_COMPOSE_FILES.keys() - excluded)
             self.assertEqual(experiment.schedule, "serial")
         self.assertEqual(inputs[0].to_compose_env()["REFRESH_RATES"], "1,5,20")
@@ -183,6 +183,7 @@ class RepeatedRefreshTest(unittest.TestCase):
         for repeated, workload, count in (
             (False, "standard", 3), (True, "standard", 21),
             (True, "databricks", 21),
+            (True, "databricks-dense", 21),
         ):
             with self.subTest(repeated=repeated, workload=workload):
                 config = BenchmarkConfig(
@@ -192,7 +193,7 @@ class RepeatedRefreshTest(unittest.TestCase):
                 engine = compute_engine_configs(config)["duckdb-openivm"]
                 runner = EngineRunner(config, engine, Mock())
                 self.assertEqual(len(runner.result.batches), count)
-                self.assertEqual(config.batch_2_days, 1 if workload == "databricks" else 0)
+                self.assertEqual(config.batch_2_days, 0 if workload == "standard" else 1)
         with self.assertRaises(ValueError):
             BenchmarkConfig(repeated_refresh=True, refresh_pct="NaN")
 
@@ -239,7 +240,7 @@ class RepeatedRefreshTest(unittest.TestCase):
     def test_legacy_defaults_and_both_repeated_workloads(self):
         self.assertEqual(BenchmarkConfig().batch_count, 3)
         self.assertFalse(ExperimentInputs().repeated_refresh)
-        for workload, days in (("standard", 0), ("databricks", 1)):
+        for workload, days in (("standard", 0), ("databricks", 1), ("databricks-dense", 1)):
             inputs = parse_experiments_json(json.dumps({"experiments": [{
                 "repeated_refresh": True, "workload": workload,
             }]}))[0]

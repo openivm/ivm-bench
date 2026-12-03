@@ -2,7 +2,7 @@
   "baseline": {
     "scale_factor": 100,
     "repeated_refresh": true,
-    "workload": "databricks",
+    "workload": "databricks-dense",
     "refresh_count": 20,
     "refresh_rates": ["1", "5", "20"],
     "refresh_pct": "1",
@@ -22,8 +22,8 @@
     "spark_tunables": {"dbt_threads": 4}
   },
   "experiments": [
-    {"label": "SF100 extended TPC-DI: 20 compounded 1% refreshes", "refresh_pct": "1"},
-    {"label": "SF100 extended TPC-DI: 20 compounded 5% refreshes", "refresh_pct": "5"},
-    {"label": "SF100 extended TPC-DI: 20 compounded 20% refreshes", "refresh_pct": "20"}
+    {"label": "SF100 extended TPC-DI (dense trade feed): 20 compounded 1% refreshes", "refresh_pct": "1"},
+    {"label": "SF100 extended TPC-DI (dense trade feed): 20 compounded 5% refreshes", "refresh_pct": "5"},
+    {"label": "SF100 extended TPC-DI (dense trade feed): 20 compounded 20% refreshes", "refresh_pct": "20"}
   ]
 }

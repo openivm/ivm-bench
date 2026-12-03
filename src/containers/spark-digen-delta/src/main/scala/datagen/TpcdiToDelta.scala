@@ -101,11 +101,14 @@ object TpcdiToDelta {
     val icebergAccessKey = sys.env.getOrElse("ICEBERG_S3_ACCESS_KEY", "ivmbench")
     val icebergSecretKey = sys.env.getOrElse("ICEBERG_S3_SECRET_KEY", "ivmbench-secret")
     val workload = sys.env.getOrElse("TPCDI_WORKLOAD", "standard")
-    require(!repeated || Set("standard", "databricks")(workload), "TPCDI_WORKLOAD must be standard or databricks")
-    val batch2Days = if (repeated) { if (workload == "databricks") 1 else 0 }
+    val dense = workload == "databricks-dense"
+    require(!repeated || Set("standard", "databricks", "databricks-dense")(workload),
+      "TPCDI_WORKLOAD must be standard, databricks, or databricks-dense")
+    require(!dense || repeated, "databricks-dense requires repeated refreshes")
+    val batch2Days = if (repeated) { if (workload == "standard") 0 else 1 }
       else sys.env.getOrElse("TPCDI_BATCH_2_DAYS", "0").toInt
     require(batch2Days >= 0 && batch2Days <= 364, "TPCDI_BATCH_2_DAYS must be between 0 and 364")
-    val augmented = if (repeated) workload == "databricks"
+    val augmented = if (repeated) workload != "standard"
       else batch2Days > 0
     if (augmented) {
       println(
@@ -156,7 +159,7 @@ object TpcdiToDelta {
       spark, deltaPath, augmented, horizon,
       sys.env.getOrElse("REFRESH_COUNT", "20").toInt,
       BigDecimal(sys.env.getOrElse("REFRESH_PCT", "1")),
-      rates,
+      rates, dense,
     )) else None
 
     def augmentedBatch(df: DataFrame, eventColumn: String, batch: Int): DataFrame = {

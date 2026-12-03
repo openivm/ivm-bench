@@ -10,16 +10,17 @@ import org.apache.spark.storage.StorageLevel
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 
-/** Partition one generated stream without sampling, key rewriting, or replay.
+/** Partition one ordered stream and optionally add independent synthetic trades.
   * Within a native day, parents (customers/accounts/trades) precede children.
   * CDC sequence order within each source is retained even across refresh cuts.
   */
 class RepeatedRefresh(
     spark: SparkSession, deltaPath: String, augmented: Boolean,
     horizon: Int, refreshCount: Int, refreshPct: BigDecimal,
-    rates: Seq[BigDecimal] = Seq.empty,
+    rates: Seq[BigDecimal] = Seq.empty, dense: Boolean = false,
 ) {
-  require(refreshCount >= 1 && refreshPct > 0)
+  require(refreshCount >= 1 && refreshPct > 0 && (!dense || augmented))
+  private val workload = if (dense) "databricks-dense" else if (augmented) "databricks" else "standard"
   require(rates.distinct.size == rates.size && rates.forall(_ > 0) &&
     (rates.isEmpty || rates.contains(refreshPct)))
   private val planFile = new File(deltaPath, if (rates.isEmpty) "refresh-plan.json" else "refresh-group.json")
@@ -106,7 +107,7 @@ class RepeatedRefresh(
       val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
       val plan = mapper.readTree(planFile)
       if (plan.get("status").asText() == "ready") {
-        require(plan.get("workload").asText() == (if (augmented) "databricks" else "standard") &&
+        require(plan.get("workload").asText() == workload &&
           plan.get("refresh_count").asInt() == refreshCount &&
           (if (rates.isEmpty) BigDecimal(plan.get("refresh_pct").asText()) == refreshPct
            else plan.path("refresh_rates").elements().asScala.map(rate => BigDecimal(rate.asText())).toSeq == rates.sorted),
@@ -130,16 +131,23 @@ class RepeatedRefresh(
     }
     require(streams.nonEmpty, "generator produced no incremental tables")
     val pool = streams.reduce(_.union(_)).persist(StorageLevel.DISK_ONLY)
+    var denseFeed: Option[DenseTradeFeed] = None
     try {
-      val available = pool.count()
+      val nativeRows = pool.count()
+      val target = schedules.map(_._3).max
+      if (dense && nativeRows < target) {
+        denseFeed = Some(new DenseTradeFeed(spark, pool, initial("trade"), schemas("trade"), nativeRows, target))
+      }
+      val available = denseFeed.fold(nativeRows)(_.available)
       val base = Map[String, Any](
-        "workload" -> (if (augmented) "databricks" else "standard"),
+        "workload" -> workload,
         "refresh_count" -> refreshCount,
         "refresh_rates" -> rates.sorted.map(RepeatedRefresh.rateLabel),
         "generator_incremental_batches" -> horizon,
         "initial_rows" -> initialRows, "initial_tables" -> initialCounts,
         "available_insert_rows" -> available,
-      )
+      ) ++ (if (dense) Map("original_event_rows" -> nativeRows, "synthetic_event_rows" -> (available - nativeRows))
+            else Map.empty)
       def planInfo(pct: BigDecimal, needed: Long): Map[String, Any] = base ++ Map(
         "refresh_pct" -> RepeatedRefresh.rateLabel(pct),
         "growth_target" -> (BigDecimal(1) + pct / 100).pow(refreshCount).toString,
@@ -177,42 +185,57 @@ class RepeatedRefresh(
         manifest(planFile, base ++ Map("status" -> "ready", "unavailable_rates" -> unavailable))
         return
       }
-      // Distributed 64-bit positions; no single-partition row_number window.
-      val sorted = pool.orderBy("day", "priority", "sequence", "payload")
-      val rankSchema = StructType(pool.schema.fields :+ StructField("position", LongType, false))
-      val ranked = spark.createDataFrame(
-        sorted.rdd.zipWithIndex().map { case (row, index) => Row.fromSeq(row.toSeq :+ index) }, rankSchema,
-      ).persist(StorageLevel.DISK_ONLY)
+      val ranked = if (denseFeed.isDefined) None else {
+        // Distributed 64-bit positions; no single-partition row_number window.
+        val sorted = pool.orderBy("day", "priority", "sequence", "payload")
+        val rankSchema = StructType(pool.schema.fields :+ StructField("position", LongType, false))
+        Some(spark.createDataFrame(
+          sorted.rdd.zipWithIndex().map { case (row, index) => Row.fromSeq(row.toSeq :+ index) }, rankSchema,
+        ).persist(StorageLevel.DISK_ONLY))
+      }
       try {
-        ranked.count()
+        ranked.foreach(_.count())
         initial.foreach { case (table, df) => save(df, 1, table) }
+        def readSlice(start: Long, end: Long): DataFrame = denseFeed match {
+          case Some(feed) => feed.slice(start, end).persist(StorageLevel.DISK_ONLY)
+          case None => ranked.get.filter(col("position") >= start && col("position") < end)
+        }
         ready.foreach { case (pct, budgets, needed) =>
           val root = if (rates.isEmpty) deltaPath else s"$deltaPath/rate-${RepeatedRefresh.rateLabel(pct)}"
-          val rounds = writeRounds(ranked, budgets, initialCounts, root)
+          val rounds = writeRounds(readSlice, budgets, initialCounts, root)
           manifest(new File(root, "refresh-plan.json"),
             planInfo(pct, needed) ++ Map("status" -> "ready", "rounds" -> rounds))
         }
         if (rates.nonEmpty) {
           manifest(planFile, base ++ Map("status" -> "ready", "unavailable_rates" -> unavailable))
         }
-      } finally ranked.unpersist()
-    } finally pool.unpersist()
+      } finally ranked.foreach(_.unpersist())
+    } finally {
+      denseFeed.foreach(_.close())
+      pool.unpersist()
+    }
   }
 
   private def writeRounds(
-      ranked: DataFrame, budgets: Seq[Long], initialCounts: Map[String, Long], root: String,
+      readSlice: (Long, Long) => DataFrame, budgets: Seq[Long], initialCounts: Map[String, Long], root: String,
   ): Seq[Map[String, Any]] = {
     var current = initialCounts
     var offset = 0L
     budgets.zipWithIndex.map { case (budget, index) =>
-      val slice = ranked.filter(col("position") >= offset && col("position") < offset + budget)
-      val inserts = slice.groupBy("table").count().collect()
-        .map(row => row.getString(0) -> row.getLong(1)).toMap
-      schemas.foreach { case (table, schema) =>
-        val rows = slice.filter(col("table") === table)
-          .select(from_json(col("payload"), schema).alias("row")).select("row.*")
-        // Empty tables are required by cloud loaders for every payload.
-        save(rows, index + 2, table, root)
+      val slice = readSlice(offset, offset + budget)
+      val inserts = try {
+        val counts = slice.groupBy("table").count().collect()
+          .map(row => row.getString(0) -> row.getLong(1)).toMap
+        require(counts.values.sum == budget, s"Refresh ${index + 1} expected $budget rows but got ${counts.values.sum}")
+        schemas.foreach { case (table, schema) =>
+          val rows = slice.filter(col("table") === table)
+            .select(from_json(col("payload"), schema).alias("row")).select("row.*")
+          // Empty tables are required by cloud loaders for every payload.
+          save(rows, index + 2, table, root)
+        }
+        counts
+      } finally {
+        if (dense) slice.unpersist()
       }
       val before = current
       current = (initialCounts.keySet ++ schemas.keySet).map { table =>
