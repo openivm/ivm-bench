@@ -239,7 +239,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$DISPATCH_COMMIT"
-          EXPERIMENT=src/containers/benchmark-server/experiments/paper-sf100-mixed-duckdb.json
+          EXPERIMENT=src/containers/benchmark-server/experiments/paper-sf100-mixed-spark.json
           git show "$DISPATCH_COMMIT:$EXPERIMENT" > "$EXPERIMENT"
 
       - name: "🧬 Resolve experiments file"
