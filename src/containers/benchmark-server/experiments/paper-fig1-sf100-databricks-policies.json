@@ -1,0 +1,32 @@
+{
+  "baseline": {
+    "scale_factor": 100,
+    "workload": "standard",
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "schedule": "serial",
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "databricks_dbt_threads": 8,
+    "feature_flags": {
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "storage_metrics": true,
+      "spark_metrics_capture": true,
+      "preserve_raw": false
+    }
+  },
+  "experiments": [
+    {
+      "label": "paper-fig1-sf100-databricks-full",
+      "databricks_refresh_policy": "FULL"
+    },
+    {
+      "label": "paper-fig1-sf100-enzyme-auto",
+      "databricks_refresh_policy": "AUTO"
+    }
+  ]
+}

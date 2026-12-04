@@ -12,7 +12,7 @@
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
-run-name: SF100 mixed TPC-DI — Spark x2
+run-name: Figure 1 SF100 — Databricks FULL and Enzyme AUTO x2
 
 on:
   push:
@@ -192,7 +192,7 @@ jobs:
                 "timeout_minutes": "1440",
                 "publish_dashboard": true
               }]') || fromJSON(format('[{0}]', toJSON(inputs))) }}
-    runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "000002"]
+    runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "000001"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
     timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '500') }}
 
@@ -233,13 +233,13 @@ jobs:
       - name: "🧪 Run storage collector unit tests"
         run: bash tools/scripts/github/run-unit-tests.sh
 
-      - name: "Copy the pinned mixed-DML experiment"
+      - name: "Copy the Figure 1 Databricks experiment"
         env:
           DISPATCH_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$DISPATCH_COMMIT"
-          EXPERIMENT=src/containers/benchmark-server/experiments/paper-sf100-mixed-spark.json
+          EXPERIMENT=src/containers/benchmark-server/experiments/paper-fig1-sf100-databricks-policies.json
           git show "$DISPATCH_COMMIT:$EXPERIMENT" > "$EXPERIMENT"
 
       - name: "🧬 Resolve experiments file"
