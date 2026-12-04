@@ -297,7 +297,7 @@ class FelderaAdapter(EngineAdapter):
     _COMPILE_POLL_S = 5.0
     _SQL_PROBE_PIPELINE = "compiler_bench_probe"
     _BATCH_COMPILE_MIN_S = 1800.0
-    _BATCH_COMPILE_PER_VIEW_S = 8.0
+    _BATCH_COMPILE_PER_VIEW_S = 3.0
 
     @classmethod
     def _batch_compile_timeout(cls, requested_s: float, view_count: int) -> float:
@@ -537,8 +537,9 @@ class FelderaAdapter(EngineAdapter):
         # 30-minute ceiling was enough for 500 views (~10 minutes) but could
         # abort a healthy full-corpus compile.  Scale the allowance while
         # retaining the same 30-minute floor for smaller validation runs.
-        compile_timeout_s = self._batch_compile_timeout(
-            timeout_s, len(self._accepted)
+        compile_timeout_s = max(
+            self._batch_compile_timeout(timeout_s, len(self._accepted)),
+            float(os.environ.get("FELDERA_COMPILER_BENCH_RUST_TIMEOUT_S", "0")),
         )
         self._await_program(self._pipeline, until=("Success",), timeout_s=compile_timeout_s)
         self._request("POST", f"/v0/pipelines/{self._pipeline}/start", timeout_s=300)

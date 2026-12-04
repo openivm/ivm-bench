@@ -26,6 +26,7 @@ services:
     mem_limit: ${DBT_SERVER_MEM:-8g}
     environment:
       FELDERA_URL: "http://pipeline-manager:8080"
+      FELDERA_COMPILER_BENCH_RUST_TIMEOUT_S: "18000"
       FELDERA_MAX_RSS_MB: "${FELDERA_MAX_RSS_MB:-0}"
       FELDERA_POLL_TIMEOUT_S: "${FELDERA_POLL_TIMEOUT_S:-36000}"
     volumes:
