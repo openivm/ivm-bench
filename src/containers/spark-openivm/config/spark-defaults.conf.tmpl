@@ -197,7 +197,7 @@ spark.openivm.refresh.boundedRank.enabled=true
 # Apply window single-pass refreshes as a MERGE of changed rows only.
 spark.openivm.refresh.windowDiffWrite.enabled=false
 # Give Catalyst the same bounded date predicate on the source of REPLACE WHERE.
-spark.openivm.refresh.windowSourceDatePrune.enabled=true
+spark.openivm.refresh.windowSourceDatePrune.enabled=false
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
 spark.openivm.refresh.selectiveBroadcast.enabled=false
