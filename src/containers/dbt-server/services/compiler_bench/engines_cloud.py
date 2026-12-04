@@ -297,7 +297,7 @@ class FelderaAdapter(EngineAdapter):
     _COMPILE_POLL_S = 5.0
     _SQL_PROBE_PIPELINE = "compiler_bench_probe"
     _BATCH_COMPILE_MIN_S = 1800.0
-    _BATCH_COMPILE_PER_VIEW_S = 3.0
+    _BATCH_COMPILE_PER_VIEW_S = 8.0
 
     @classmethod
     def _batch_compile_timeout(cls, requested_s: float, view_count: int) -> float:
