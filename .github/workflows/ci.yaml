@@ -12,7 +12,7 @@
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
-run-name: SF100 mixed TPC-DI — Databricks FULL x2
+run-name: SF100 mixed TPC-DI — DuckDB x2
 
 on:
   push:
@@ -239,7 +239,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$DISPATCH_COMMIT"
-          EXPERIMENT=src/containers/benchmark-server/experiments/paper-sf100-mixed-databricks-full.json
+          EXPERIMENT=src/containers/benchmark-server/experiments/paper-sf100-mixed-duckdb.json
           git show "$DISPATCH_COMMIT:$EXPERIMENT" > "$EXPERIMENT"
 
       - name: "🧬 Resolve experiments file"
