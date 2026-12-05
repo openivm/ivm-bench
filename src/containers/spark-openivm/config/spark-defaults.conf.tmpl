@@ -187,3 +187,42 @@ spark.eventLog.logStageExecutorMetrics=true
 spark.openivm.refresh.windowRunningIncremental.enabled=true
 spark.openivm.refresh.groupedWindowState.enabled=true
 spark.openivm.compile.classificationCache.enabled=true
+
+# Data-dependent refresh skips: consume CDF batches whose commits are no-ops or
+# whose signed rows cancel exactly; skip refreshes with empty source deltas.
+spark.openivm.refresh.noopFastExit.enabled=true
+spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true
+# Rank only the affected partitions' bounded candidates for top-K windows.
+spark.openivm.refresh.boundedRank.enabled=true
+# Keep stored rank-one winners and compare them with append-only candidates,
+# from intercepted appends or from an insert-only change feed.
+spark.openivm.refresh.windowTopOneAppend.enabled=true
+# Recompute only the MAX_BY groups selected from signed source keys.
+spark.openivm.refresh.maxByKeyedRecompute.enabled=true
+# Maintain append-only MAX_BY groups from their stored winners.
+spark.openivm.refresh.maxByStoredWinners.enabled=true
+# Append row-local projections over insert-only sources without signed-delta aggregation.
+spark.openivm.refresh.appendOnlyProjection.enabled=true
+# Apply aggregate group replacements in one keyed MERGE.
+spark.openivm.refresh.atomicGroupRecompute.enabled=true
+# Repair left-join projections from signed source keys.
+spark.openivm.refresh.leftJoinAffectedKeys.enabled=true
+# Fold counted DISTINCT staging and target writes into one pass.
+spark.openivm.refresh.countedDistinctWrites.enabled=true
+# Append new DISTINCT keys with an anti-join against the target.
+spark.openivm.refresh.distinctPresence.enabled=true
+# Reuse the signed cascade for group recompute writes.
+spark.openivm.refresh.signedGroupApply.enabled=true
+# Maintain append-only DISTINCT unions from source changes.
+spark.openivm.refresh.appendDistinctUnion.enabled=true
+# Skip UNION DISTINCT refreshes whose projected changes cancel.
+spark.openivm.refresh.unionProjectedNetZero.enabled=true
+# Append positive signed projections without recounting the target.
+spark.openivm.refresh.reusePositiveProjection.enabled=true
+# Fuse terminal grouped snapshot differences into one MERGE.
+spark.openivm.refresh.terminalCurrentDiffMerge.enabled=true
+# Merge append-only changes into consumed public aggregates.
+spark.openivm.refresh.appendPublicAggregate.enabled=true
+# Broadcast-hint refresh join sides whose Delta tables are proven small; the
+# scoped AQE broadcast disable stays in place.
+spark.openivm.refresh.selectiveBroadcast.enabled=false
