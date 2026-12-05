@@ -194,10 +194,13 @@ spark.openivm.refresh.noopFastExit.enabled=true
 spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true
 # Rank only the affected partitions' bounded candidates for top-K windows.
 spark.openivm.refresh.boundedRank.enabled=true
-# Keep stored rank-one winners and compare them with append-only candidates.
+# Keep stored rank-one winners and compare them with append-only candidates,
+# from intercepted appends or from an insert-only change feed.
 spark.openivm.refresh.windowTopOneAppend.enabled=true
 # Recompute only the MAX_BY groups selected from signed source keys.
 spark.openivm.refresh.maxByKeyedRecompute.enabled=true
+# Maintain append-only MAX_BY groups from their stored winners.
+spark.openivm.refresh.maxByStoredWinners.enabled=true
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
 spark.openivm.refresh.selectiveBroadcast.enabled=false
