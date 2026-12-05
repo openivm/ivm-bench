@@ -12,7 +12,7 @@
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
-run-name: Figure 6 SF100 standard TPC-DI — DuckDB full refresh x2
+run-name: Figure 6 SF100 standard TPC-DI — Spark full refresh x2
 
 on:
   push:
