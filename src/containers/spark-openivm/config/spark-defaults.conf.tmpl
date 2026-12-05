@@ -201,6 +201,12 @@ spark.openivm.refresh.windowTopOneAppend.enabled=true
 spark.openivm.refresh.maxByKeyedRecompute.enabled=true
 # Maintain append-only MAX_BY groups from their stored winners.
 spark.openivm.refresh.maxByStoredWinners.enabled=true
+# Append row-local projections over insert-only sources without signed-delta aggregation.
+spark.openivm.refresh.appendOnlyProjection.enabled=true
+# Apply aggregate group replacements in one keyed MERGE.
+spark.openivm.refresh.atomicGroupRecompute.enabled=true
+# Repair left-join projections from signed source keys.
+spark.openivm.refresh.leftJoinAffectedKeys.enabled=true
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
 spark.openivm.refresh.selectiveBroadcast.enabled=false
