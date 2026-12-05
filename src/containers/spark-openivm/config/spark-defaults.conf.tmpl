@@ -223,6 +223,13 @@ spark.openivm.refresh.reusePositiveProjection.enabled=true
 spark.openivm.refresh.terminalCurrentDiffMerge.enabled=true
 # Merge append-only changes into consumed public aggregates.
 spark.openivm.refresh.appendPublicAggregate.enabled=true
+# Codex's follow-ups, matching the dbt-insights raw SF100 flag set.
+spark.openivm.refresh.countedDistinctProjection.enabled=true
+spark.openivm.refresh.reuseSignedGroupCascade.enabled=true
+spark.openivm.refresh.appendSignedDistinctUnion.enabled=true
+spark.openivm.refresh.terminalUnionApply.enabled=true
+spark.openivm.refresh.stagedRowPresence.enabled=true
+spark.openivm.refresh.terminalProjectionScratch.enabled=true
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
 spark.openivm.refresh.selectiveBroadcast.enabled=false
