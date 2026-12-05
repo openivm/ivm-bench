@@ -219,6 +219,10 @@ spark.openivm.refresh.appendDistinctUnion.enabled=true
 spark.openivm.refresh.unionProjectedNetZero.enabled=true
 # Append positive signed projections without recounting the target.
 spark.openivm.refresh.reusePositiveProjection.enabled=true
+# Fuse terminal grouped snapshot differences into one MERGE.
+spark.openivm.refresh.terminalCurrentDiffMerge.enabled=true
+# Merge append-only changes into consumed public aggregates.
+spark.openivm.refresh.appendPublicAggregate.enabled=true
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
 spark.openivm.refresh.selectiveBroadcast.enabled=false
