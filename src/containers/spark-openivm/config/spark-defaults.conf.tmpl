@@ -207,6 +207,18 @@ spark.openivm.refresh.appendOnlyProjection.enabled=true
 spark.openivm.refresh.atomicGroupRecompute.enabled=true
 # Repair left-join projections from signed source keys.
 spark.openivm.refresh.leftJoinAffectedKeys.enabled=true
+# Fold counted DISTINCT staging and target writes into one pass.
+spark.openivm.refresh.countedDistinctWrites.enabled=true
+# Append new DISTINCT keys with an anti-join against the target.
+spark.openivm.refresh.distinctPresence.enabled=true
+# Reuse the signed cascade for group recompute writes.
+spark.openivm.refresh.signedGroupApply.enabled=true
+# Maintain append-only DISTINCT unions from source changes.
+spark.openivm.refresh.appendDistinctUnion.enabled=true
+# Skip UNION DISTINCT refreshes whose projected changes cancel.
+spark.openivm.refresh.unionProjectedNetZero.enabled=true
+# Append positive signed projections without recounting the target.
+spark.openivm.refresh.reusePositiveProjection.enabled=true
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
 spark.openivm.refresh.selectiveBroadcast.enabled=false
