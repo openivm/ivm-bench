@@ -2,14 +2,13 @@
 # GCI: GATED CHECK-IN
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 # - Non-draft same-repo PRs keep the SF10 affected-engine selection.
-# - Main pushes and explicit trusted dispatches publish independent SF10
-#   (eight engines) and SF100 (five engines) runs, including recorded failures.
+# - Explicit trusted dispatches publish independent SF10 (eight engines)
+#   and SF100 (five engines) runs, including recorded failures.
 # - PRs run only the engines their diff can affect (tools/scripts/github/
 #   select-engines.py + engine-impact.json). Shared/framework or unclassified
 #   paths, or most local engines affected, run every local engine. Label a PR
 #   `gci-full` and re-run to force the full suite.
-# - Main pushes and dispatches run the full set for each scale and publish the
-#   dashboard; dispatch can select SF100 alone. Each main push queues.
+# - Main pushes go directly to ci.yaml, not through this PR gate.
 # - OpenIVM validation always runs at SF10; SF100 skips it unless dispatched
 #   with sf100_openivm_validate.
 # - Affected-engine PR subsets never publish the dashboard.
@@ -21,8 +20,6 @@ name: GCI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       trusted_branch:
@@ -39,8 +36,8 @@ on:
         default: false
 
 concurrency:
-  group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('push-{0}', github.run_id) || format('manual-{0}-{1}', github.ref, inputs.sf100_only && 'sf100' || 'both') }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('manual-{0}-{1}', github.ref, inputs.sf100_only && 'sf100' || 'both') }}
+  cancel-in-progress: true
 
 permissions:
   pull-requests: write
@@ -52,11 +49,10 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
-      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' &&
        github.repository == 'openivm/ivm-bench' &&
        (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-        (github.event_name == 'workflow_dispatch' && inputs.trusted_branch &&
-         startsWith(github.ref, 'refs/heads/'))))
+        (inputs.trusted_branch && startsWith(github.ref, 'refs/heads/'))))
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.select.outputs.mode }}
