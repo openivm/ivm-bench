@@ -77,7 +77,7 @@ FROM eclipse-temurin:17-jdk AS spark-ext-builder
 
 ARG UBUNTU_MIRROR=http://archive.ubuntu.com/ubuntu
 ARG OPENIVM_SPARK_REPO=https://github.com/mdrakiburrahman/openivm-spark.git
-ARG OPENIVM_SPARK_COMMIT=952c0aa010ed3570c52f207fe1c0c98acf405c1b
+ARG OPENIVM_SPARK_COMMIT=5ac1d2ffa05d2b6ec4c8c73e3c3653feb26a8d90
 ARG SBT_VERSION=1.9.7
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -139,7 +139,7 @@ RUN test -s /tmp/openivm-extension.jar && \
 # -----------------------------------------------------------------------------
 FROM ubuntu:22.04
 
-ARG OPENIVM_SPARK_COMMIT=952c0aa010ed3570c52f207fe1c0c98acf405c1b
+ARG OPENIVM_SPARK_COMMIT=5ac1d2ffa05d2b6ec4c8c73e3c3653feb26a8d90
 LABEL org.openivm.spark.commit="${OPENIVM_SPARK_COMMIT}"
 
 # Cache-bust key: hash of the Dockerfile, toolchain image and any optional patches. The orchestrator
