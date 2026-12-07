@@ -217,8 +217,6 @@ spark.openivm.refresh.signedGroupApply.enabled=true
 spark.openivm.refresh.appendDistinctUnion.enabled=true
 # Skip UNION DISTINCT refreshes whose projected changes cancel.
 spark.openivm.refresh.unionProjectedNetZero.enabled=true
-# Append positive signed projections without recounting the target.
-spark.openivm.refresh.reusePositiveProjection.enabled=true
 # Fuse terminal grouped snapshot differences into one MERGE.
 spark.openivm.refresh.terminalCurrentDiffMerge.enabled=true
 # Merge append-only changes into consumed public aggregates.
