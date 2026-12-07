@@ -220,6 +220,9 @@ jobs:
       - name: "🧹 Clean Docker-owned files"
         run: |
           sudo rm -rf mount/ 2>/dev/null || true
+          # A cancelled run skips Docker cleanup and can leave root-owned outputs that
+          # actions/checkout cannot delete.
+          sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null || true
 
       - uses: actions/checkout@v4
         with:
