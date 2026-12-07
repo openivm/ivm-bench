@@ -230,7 +230,7 @@ spark.openivm.refresh.stagedRowPresence.enabled=true
 spark.openivm.refresh.terminalProjectionScratch.enabled=true
 # Replace only the window partitions the changed sources reach when the native
 # program recomputes the whole target.
-spark.openivm.refresh.windowActiveKeys.enabled=true
+spark.openivm.refresh.windowActiveKeys.enabled=false
 spark.openivm.refresh.windowDuplicateInserts.enabled=true
 # Broadcast-hint refresh join sides whose Delta tables are proven small; the
 # scoped AQE broadcast disable stays in place.
