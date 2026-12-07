@@ -27,6 +27,27 @@ jobs:
           echo "SAVED=$saved" >> "$GITHUB_ENV"
           printf '%s\n' 'Preserved OAT checkpoints:'
           find "$saved/mount/oat-state" -maxdepth 3 -type f \( -name '*outputs.json' -o -name '*results.csv' -o -name 'inputs.json' \) -print
+      - name: Export per-batch checkpoints from SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$SAVED"
+          database="$SAVED/mount/benchmark-state/benchmark.db"
+          test -f "$database"
+          sudo python3 - "$database" <<'PYTHON' > "$SAVED/compounded-checkpoints.json"
+          import json
+          import sqlite3
+          import sys
+          import urllib.parse
+          uri = "file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro"
+          with sqlite3.connect(uri, uri=True) as db:
+              db.row_factory = sqlite3.Row
+              result = {
+                  table: [dict(row) for row in db.execute("SELECT * FROM " + table)]
+                  for table in ("oat_runs", "oat_experiments", "benchmark_runs", "engine_batches")
+              }
+              json.dump(result, sys.stdout)
+          PYTHON
       - name: Package OAT evidence
         shell: bash
         run: |
@@ -37,7 +58,7 @@ jobs:
             if [[ -d mount/results ]]; then
               find mount/results -maxdepth 6 -type f -name '*.json' -print0
             fi
-            find . -maxdepth 1 -type f -name 'ci-experiments*.json' -print0
+            find . -maxdepth 1 -type f \( -name 'ci-experiments*.json' -o -name compounded-checkpoints.json \) -print0
           } | tar --ignore-failed-read -czf "$RUNNER_TEMP/compounded-47078258815.tar.gz" --null -T -
           test -s "$RUNNER_TEMP/compounded-47078258815.tar.gz"
       - name: Upload the partial results
