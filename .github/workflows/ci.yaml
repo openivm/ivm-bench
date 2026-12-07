@@ -193,6 +193,17 @@ jobs:
       OAT_MIN_FREE_PCT: ${{ inputs.oat_min_free_pct || '10' }}
 
     steps:
+      - name: Preserve the interrupted SF100 checkpoint if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          saved="$(dirname "$GITHUB_WORKSPACE")/saved-compounded-sf100-47078258815"
+          if [[ ! -d "$saved/mount" ]]; then
+            test -f "$GITHUB_WORKSPACE/mount/benchmark-state/benchmark.db"
+            mkdir -p "$saved"
+            mv "$GITHUB_WORKSPACE/mount" "$saved/mount"
+          fi
+
       - name: "🧹 Clean Docker-owned files"
         run: |
           sudo rm -rf mount/ 2>/dev/null || true
