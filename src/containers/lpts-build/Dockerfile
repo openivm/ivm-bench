@@ -25,9 +25,8 @@
 #  OpenIVM's pinned submodules (DuckDB v2.0.1). A
 #  mismatch fails at LOAD with an extension-version error.
 #
-#  LPTS_COMMIT matches the revision embedded in OpenIVM. This standalone build
-#  owns target-SQL corpus translation; OpenIVM uses the same source for its
-#  internal refresh rewrite.
+#  LPTS_COMMIT pins standalone target-SQL corpus translation. OpenIVM's
+#  internal refresh rewrite uses the LPTS submodule pinned by OPENIVM_COMMIT.
 # =============================================================================
 
 # Build on ubuntu:22.04 (GLIBC 2.35) — NOT 24.04 (GLIBC 2.39). The extension is
@@ -45,7 +44,7 @@ ARG LPTS_REPO=https://github.com/cwida/lpts.git
 #   - dialect-valid aggregates, types, intervals, and virtual-column handling.
 #     DuckDB's count_star(), synthetic rowid, and target-specific syntax are
 #     rejected by Databricks/Spark/Calcite unless rendered for that target.
-ARG LPTS_COMMIT=536f13ea468c072de82edf819376ccc60aa34f97
+ARG LPTS_COMMIT=8dda19ab315dadc7f7c6ed12cacb4be6483a7ddb
 ARG DUCKDB_COMMIT=8d78114e90a53823803660bf821f6073ac87da8c
 ARG EXTENSION_CI_TOOLS_COMMIT=c286b12cee2aa16b714e76d0b46e530fcdb6dc05
 # Must be the tag DUCKDB_COMMIT corresponds to. A loadable extension records the
@@ -119,7 +118,7 @@ RUN build/release/duckdb -unsigned -noheader -list -c \
 FROM debian:bookworm-slim
 
 # Keep in step with the builder-stage pin above; this only feeds the label.
-ARG LPTS_COMMIT=536f13ea468c072de82edf819376ccc60aa34f97
+ARG LPTS_COMMIT=8dda19ab315dadc7f7c6ed12cacb4be6483a7ddb
 LABEL org.lpts.commit="${LPTS_COMMIT}"
 
 # Cache-bust key: hash of the WHOLE Dockerfile, mirroring the duckdb-openivm and
