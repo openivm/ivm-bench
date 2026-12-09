@@ -88,17 +88,9 @@ on:
         description: "% of batch 2 data"
         default: "1"
         type: string
-      batch_2_insert_pct:
-        description: "% of batch 2 inserts (overrides batch_2_pct)"
-        default: ""
-        type: string
       batch_3_pct:
         description: "% of batch 3 data"
         default: "2"
-        type: string
-      batch_3_insert_pct:
-        description: "% of batch 3 inserts (overrides batch_3_pct)"
-        default: ""
         type: string
       batch_2_update_pct:
         description: "% of existing staging rows to update before batch 2 insert"
@@ -152,13 +144,17 @@ on:
         description: "Skip remaining OAT experiments when free disk drops below this %"
         default: "10"
         type: string
+      runner_label:
+        description: "Self-hosted benchmark runner label (empty: any Azure benchmark runner)"
+        default: ""
+        type: string
       timeout_minutes:
         description: "Job timeout in minutes"
         default: "500"
         type: string
 
 concurrency:
-  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}
+  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}${{ inputs.runner_label && format('-runner-{0}', inputs.runner_label) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -192,7 +188,7 @@ jobs:
                 "timeout_minutes": "1440",
                 "publish_dashboard": true
               }]') || fromJSON(format('[{0}]', toJSON(inputs))) }}
-    runs-on: [self-hosted, Linux, X64, ivm-bench-azure]
+    runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "${{ inputs.runner_label || 'ivm-bench-azure' }}"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
     timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '500') }}
 
@@ -202,11 +198,11 @@ jobs:
       SCALE_FACTOR: ${{ matrix.config.experiments_scale_factor || matrix.config.scale_factor || '10' }}
       BENCHMARK_RUNS: ${{ matrix.config.benchmark_runs || '1' }}
       BATCH_1_INSERT_PCT: ${{ matrix.config.batch_1_pct || '100' }}
-      BATCH_2_INSERT_PCT: ${{ matrix.config.batch_2_insert_pct || matrix.config.batch_2_pct || '1' }}
-      BATCH_3_INSERT_PCT: ${{ matrix.config.batch_3_insert_pct || matrix.config.batch_3_pct || '2' }}
+      BATCH_2_INSERT_PCT: ${{ matrix.config.batch_2_pct || '1' }}
+      BATCH_3_INSERT_PCT: ${{ matrix.config.batch_3_pct || '2' }}
       BATCH_1_PCT: ${{ matrix.config.batch_1_pct || '100' }}
-      BATCH_2_PCT: ${{ matrix.config.batch_2_insert_pct || matrix.config.batch_2_pct || '1' }}
-      BATCH_3_PCT: ${{ matrix.config.batch_3_insert_pct || matrix.config.batch_3_pct || '2' }}
+      BATCH_2_PCT: ${{ matrix.config.batch_2_pct || '1' }}
+      BATCH_3_PCT: ${{ matrix.config.batch_3_pct || '2' }}
       BATCH_2_UPDATE_PCT: ${{ matrix.config.batch_2_update_pct || '0' }}
       BATCH_2_DELETE_PCT: ${{ matrix.config.batch_2_delete_pct || '0' }}
       BATCH_3_UPDATE_PCT: ${{ matrix.config.batch_3_update_pct || '0' }}
@@ -224,6 +220,9 @@ jobs:
       - name: "🧹 Clean Docker-owned files"
         run: |
           sudo rm -rf mount/ 2>/dev/null || true
+          # A cancelled run skips Docker cleanup and can leave root-owned outputs that
+          # actions/checkout cannot delete.
+          sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null || true
 
       - uses: actions/checkout@v4
         with:

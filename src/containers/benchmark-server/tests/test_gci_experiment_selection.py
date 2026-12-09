@@ -244,7 +244,12 @@ class PresetCoverageTest(unittest.TestCase):
             self.assertNotIn("runner", ci["on"][trigger]["inputs"])
         self.assertEqual(ci["jobs"]["benchmark"]["runs-on"], [
             "self-hosted", "Linux", "X64", "ivm-bench-azure",
+            "${{ inputs.runner_label || 'ivm-bench-azure' }}",
         ])
+        runner_label = ci["on"]["workflow_dispatch"]["inputs"]["runner_label"]
+        self.assertEqual(runner_label["default"], "")
+        self.assertNotIn("runner_label", ci["on"]["workflow_call"]["inputs"])
+        self.assertIn("inputs.runner_label && format('-runner-{0}', inputs.runner_label) || ''", ci["concurrency"]["group"])
 
     def test_workflow_triggers_keep_pr_main_and_manual_paths_separate(self):
         gci = yaml.load((WORKFLOWS / "gci.yaml").read_text(), Loader=yaml.BaseLoader)
