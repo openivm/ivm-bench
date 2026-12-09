@@ -638,6 +638,7 @@ def prepare(
     engines: Sequence[str],
     scale_factor: int = 3,
     limit: int = 0,
+    query_offset: int = 0,
     force: bool = False,
     query_suite: str = "coverage",
 ) -> dict:
@@ -669,17 +670,19 @@ def prepare(
             "image must be rebuilt to export benchmark/queries (see its entrypoint)"
         )
 
+    if limit < 0 or query_offset < 0:
+        raise ValueError("compiler-bench limit and query offset must be nonnegative")
     queries = read_corpus(paths.corpus_src)
     if query_suite == "pairs":
-        if limit % 2:
-            raise ValueError("paired compiler-bench limit must be even")
+        if limit % 2 or query_offset % 2:
+            raise ValueError("paired compiler-bench limit and query offset must be even")
         queries = _read_pairs(queries)
     elif query_suite == "coverage":
         queries = [query for query in queries if query.meta.get("suite") != "stress"]
     else:
         raise ValueError(f"unknown compiler-bench query suite {query_suite!r}")
-    if limit:
-        queries = queries[:limit]
+    stop = query_offset + limit if limit else None
+    queries = queries[query_offset:stop]
     if not queries:
         raise RuntimeError(f"no queries found in {paths.corpus_src}")
 

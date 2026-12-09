@@ -159,6 +159,24 @@ class ResilientTranslationTest(unittest.TestCase):
 
 
 class NativeDuckDBCorpusTest(unittest.TestCase):
+    def test_coverage_shards_partition_the_ordered_corpus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = CorpusPaths.from_repo(directory)
+            paths.duckdb_bin.parent.mkdir(parents=True)
+            paths.duckdb_bin.touch()
+            paths.corpus_src.mkdir(parents=True)
+            for i in reversed(range(5)):
+                (paths.corpus_src / f"query_{i:04d}.sql").write_text(f"SELECT {i};\n")
+            results = []
+            for offset in range(0, 5, 2):
+                meta = prepare(repo_dir=directory, engines=["duckdb"],
+                               query_offset=offset, limit=2)
+                with (paths.root / "duckdb" / "translation.csv").open() as stream:
+                    names = [row["query_name"] for row in csv.DictReader(stream)]
+                self.assertEqual(len(names), meta["query_count"])
+                results.extend(names)
+            self.assertEqual(results, [f"query_{i:04d}" for i in range(5)])
+
     def test_duckdb_uses_source_sql_without_lpts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

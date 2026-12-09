@@ -610,6 +610,8 @@ class EngineRunner:
         engine_dir = self._engine.name + ("-ducklake" if options.ducklake else "")
         if options.query_suite == "pairs":
             engine_dir += "-pairs"
+        if options.query_offset is not None:
+            engine_dir += f"-offset-{options.query_offset}-limit-{options.limit or 'all'}"
         out_dir = os.path.join(
             self._config.repo_dir, "mount", "compiler-bench", "results", engine_dir,
         )

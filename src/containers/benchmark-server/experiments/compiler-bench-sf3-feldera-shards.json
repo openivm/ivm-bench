@@ -1,0 +1,73 @@
+{
+  "_comment": [
+    "Partition the original 2,505-query coverage corpus in order. Each Feldera program starts from the same SF3 source data."
+  ],
+  "baseline": {
+    "scale_factor": 3,
+    "engines": [
+      "feldera"
+    ],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 90,
+      "verify": true,
+      "delta_batch_size": 10,
+      "limit": 400
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-coverage-feldera-0000",
+      "compiler_bench": {
+        "query_offset": 0
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-feldera-0400",
+      "compiler_bench": {
+        "query_offset": 400
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-feldera-0800",
+      "compiler_bench": {
+        "query_offset": 800
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-feldera-1200",
+      "compiler_bench": {
+        "query_offset": 1200
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-feldera-1600",
+      "compiler_bench": {
+        "query_offset": 1600
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-feldera-2000",
+      "compiler_bench": {
+        "query_offset": 2000
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-feldera-2400",
+      "compiler_bench": {
+        "query_offset": 2400,
+        "limit": 105
+      }
+    }
+  ]
+}
