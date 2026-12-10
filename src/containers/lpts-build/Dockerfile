@@ -44,7 +44,7 @@ ARG LPTS_REPO=https://github.com/cwida/lpts.git
 #   - dialect-valid aggregates, types, intervals, and virtual-column handling.
 #     DuckDB's count_star(), synthetic rowid, and target-specific syntax are
 #     rejected by Databricks/Spark/Calcite unless rendered for that target.
-ARG LPTS_COMMIT=8dda19ab315dadc7f7c6ed12cacb4be6483a7ddb
+ARG LPTS_COMMIT=e9a4b39b17191b7c7df5a75ba320642d76bf89d8
 ARG DUCKDB_COMMIT=8d78114e90a53823803660bf821f6073ac87da8c
 ARG EXTENSION_CI_TOOLS_COMMIT=c286b12cee2aa16b714e76d0b46e530fcdb6dc05
 # Must be the tag DUCKDB_COMMIT corresponds to. A loadable extension records the
@@ -118,7 +118,7 @@ RUN build/release/duckdb -unsigned -noheader -list -c \
 FROM debian:bookworm-slim
 
 # Keep in step with the builder-stage pin above; this only feeds the label.
-ARG LPTS_COMMIT=8dda19ab315dadc7f7c6ed12cacb4be6483a7ddb
+ARG LPTS_COMMIT=e9a4b39b17191b7c7df5a75ba320642d76bf89d8
 LABEL org.lpts.commit="${LPTS_COMMIT}"
 
 # Cache-bust key: hash of the WHOLE Dockerfile, mirroring the duckdb-openivm and
