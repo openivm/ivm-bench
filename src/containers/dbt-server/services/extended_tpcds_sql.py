@@ -299,7 +299,14 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                     if not verdict['eligible'] and not static:
                         raise ValueError(f"{name} is not incrementalizable: {verdict['refresh_type_name']} ({verdict['reason']})")
                     previous = {'preflight':verdict,'classification':'incremental' if verdict['eligible'] else 'static'}
-                clause = ' REFRESH POLICY '+policy if connection.engine == 'databricks-enzyme' else ''
+                if connection.engine == 'databricks-enzyme':
+                    clause = ' REFRESH POLICY '+policy
+                elif connection.engine == 'spark-openivm' and previous.get('classification') == 'incremental':
+                    # Strict runs must stay incremental: the engine rejects any
+                    # runtime full refresh instead of silently running one.
+                    clause = ' REFRESH POLICY INCREMENTAL STRICT'
+                else:
+                    clause = ''
                 connection.execute(f'CREATE MATERIALIZED VIEW {target}{clause} AS {query}')
             else:
                 if connection.engine == 'databricks-enzyme' and previous.get('refresh_policy',policy) != policy:
