@@ -215,6 +215,7 @@ class CompilerBenchOptions:
     delta_batch_size: int = 10
     query_suite: str = "coverage"   # coverage | pairs
     query_offset: Optional[int] = None  # zero-based offset into the sorted suite
+    workers: int = 1
     #: Back the base tables with DuckLake instead of plain DuckDB tables. Only the
     #: DuckDB-family engines have a DuckLake mode; others ignore it. This is the
     #: storage the timed duckdb / duckdb-openivm benchmark actually uses, so it is
@@ -227,6 +228,7 @@ class CompilerBenchOptions:
             "COMPILER_BENCH_SCALE_FACTOR": str(self.scale_factor),
             "COMPILER_BENCH_TIMEOUT_S": str(self.timeout_s),
             "COMPILER_BENCH_LIMIT": str(self.limit),
+            "COMPILER_BENCH_WORKERS": str(self.workers),
             "COMPILER_BENCH_QUERY_OFFSET": "" if self.query_offset is None else str(self.query_offset),
             "COMPILER_BENCH_VERIFY": "1" if self.verify else "0",
             "COMPILER_BENCH_CLASSIFY_ONLY": "1" if self.classify_only else "0",
@@ -258,6 +260,7 @@ class CompilerBenchOptions:
             scale_factor=_num("COMPILER_BENCH_SCALE_FACTOR", defaults.scale_factor, int),
             timeout_s=_num("COMPILER_BENCH_TIMEOUT_S", defaults.timeout_s, float),
             limit=_num("COMPILER_BENCH_LIMIT", defaults.limit, int),
+            workers=_num("COMPILER_BENCH_WORKERS", defaults.workers, int),
             query_offset=_num("COMPILER_BENCH_QUERY_OFFSET", defaults.query_offset, int),
             verify=_flag("COMPILER_BENCH_VERIFY", defaults.verify),
             classify_only=_flag(
@@ -504,6 +507,7 @@ class ExperimentInputs:
             scale_factor=int(cb_d.get("scale_factor", cb_base.scale_factor)),
             timeout_s=float(cb_d.get("timeout_s", cb_base.timeout_s)),
             limit=int(cb_d.get("limit", cb_base.limit)),
+            workers=int(cb_d.get("workers", cb_base.workers)),
             query_offset=int(query_offset) if query_offset is not None else None,
             verify=_flag(cb_d.get("verify"), cb_base.verify),
             classify_only=_flag(

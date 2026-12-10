@@ -529,6 +529,7 @@ class EngineRunner:
         self._emit(
             f"[{name}] compiler-bench: sf={options.scale_factor} "
             f"timeout={options.timeout_s:.0f}s limit={options.limit or 'all'} "
+            f"workers={options.workers} "
             f"storage={'ducklake' if options.ducklake else 'native'}"
         )
 
@@ -539,6 +540,7 @@ class EngineRunner:
             f"{name} compiler-bench start",
             json={
                 "limit": options.limit,
+                "workers": options.workers,
                 "ducklake": options.ducklake,
                 "timeout_s": options.timeout_s,
                 "delta_batch_size": options.delta_batch_size,

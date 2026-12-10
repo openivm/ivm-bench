@@ -630,6 +630,37 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class EnzymeCoverageWorkersTest(unittest.TestCase):
+    def test_worker_schemas_and_subsets_are_disjoint(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from handlers import compiler_bench
+
+        queries = [Query(f"q{i}", f"SELECT {i}", True) for i in range(7)]
+        corpus = Corpus(dialect="spark", engine="databricks-enzyme", queries=queries)
+        seen = {}
+
+        def run_shard(chunk, options, suffix, volume):
+            self.assertTrue(options["verify"])
+            self.assertEqual(volume, "/Volumes/test/tpcc")
+            seen[suffix] = [query.name for query in chunk.queries]
+            return [SimpleNamespace(query_name=query.name) for query in chunk.queries]
+
+        with patch.object(compiler_bench, "ProcessPoolExecutor",
+                          side_effect=lambda max_workers, **_: ThreadPoolExecutor(max_workers)), \
+             patch.object(compiler_bench, "_enzyme_shard", side_effect=run_shard), \
+             patch.object(compiler_bench, "_set"), \
+             patch("services.compiler_bench.engines_cloud.DatabricksEnzymeAdapter") as adapter:
+            adapter.return_value._upload_tpcc_data.return_value = "/Volumes/test/tpcc"
+            result = compiler_bench._run_parallel_enzyme("0123456789", corpus, {"verify": True}, 4)
+
+        adapter.return_value._upload_tpcc_data.assert_called_once_with(corpus)
+        self.assertEqual(sorted(seen), [f"_01234567_{i}" for i in range(4)])
+        self.assertCountEqual([name for names in seen.values() for name in names],
+                              [query.name for query in queries])
+        self.assertEqual([row.query_name for row in result], [query.name for query in queries])
+
+
 class FelderaChunkedProbeTest(unittest.TestCase):
     """Chunked pre-filter: accept whole chunks, bisect only what fails.
 

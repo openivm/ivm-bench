@@ -1,0 +1,40 @@
+{
+  "_comment": [
+    "Pilot the first 100 SF3 coverage definitions using four isolated Databricks schemas on one GCI runner. Each worker starts with its own copy of the SF3 tables."
+  ],
+  "baseline": {
+    "scale_factor": 3,
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 90,
+      "verify": true,
+      "delta_batch_size": 10
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-coverage-enzyme-verify-pilot",
+      "compiler_bench": {
+        "query_offset": 0,
+        "limit": 100,
+        "workers": 4,
+        "verify": true,
+        "classify_only": false,
+        "timeout_s": 900
+      }
+    }
+  ]
+}

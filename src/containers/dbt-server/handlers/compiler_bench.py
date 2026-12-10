@@ -11,6 +11,9 @@ import logging
 import os
 import threading
 import uuid
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import replace
+from multiprocessing import get_context
 from typing import Dict
 
 from flask import Blueprint, Flask, jsonify, request
@@ -26,6 +29,8 @@ from services.compiler_bench import (
     summary_to_row,
 )
 
+from services.compiler_bench.runner import summarize
+
 logger = logging.getLogger(__name__)
 
 bp = Blueprint("compiler_bench", __name__)
@@ -39,6 +44,38 @@ def _set(run_id: str, **fields) -> None:
         _RUNS.setdefault(run_id, {}).update(fields)
 
 
+def _enzyme_shard(corpus, options, schema_suffix, volume_path):
+    from services.compiler_bench.engines_cloud import DatabricksEnzymeAdapter
+
+    adapter = DatabricksEnzymeAdapter(schema_suffix=schema_suffix, tpcc_volume_path=volume_path)
+    runner = CompilerBenchRunner(adapter, corpus, **options)
+    try:
+        runner.run()
+    except Exception:
+        adapter.teardown()
+        raise
+    return runner.results
+
+
+def _run_parallel_enzyme(run_id, corpus, options, workers):
+    from services.compiler_bench.engines_cloud import DatabricksEnzymeAdapter
+
+    # Each process owns its SQL session and mutable source tables. Stage the
+    # read-only Parquet once before any worker starts creating tables from it.
+    volume_path = DatabricksEnzymeAdapter()._upload_tpcc_data(corpus)
+    workers = min(workers, len(corpus.queries))
+    chunks = [replace(corpus, queries=corpus.queries[i::workers]) for i in range(workers)]
+    by_name = {}
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        futures = [pool.submit(_enzyme_shard, chunk, options,
+                               f"_{run_id[:8]}_{i}", volume_path)
+                   for i, chunk in enumerate(chunks)]
+        for future in as_completed(futures):
+            by_name.update((result.query_name, result) for result in future.result())
+            _set(run_id, completed=len(by_name))
+    return [by_name[query.name] for query in corpus.queries]
+
+
 def _execute(run_id: str, engine: str, options: dict) -> None:
     try:
         # The adapters read the storage mode from the environment, matching how
@@ -48,16 +85,23 @@ def _execute(run_id: str, engine: str, options: dict) -> None:
         corpus = load(engine, limit=options["limit"])
         _set(run_id, status="running", total=len(corpus.queries), completed=0)
 
-        runner = CompilerBenchRunner(
-            get_adapter(engine),
-            corpus,
-            timeout_s=options["timeout_s"],
-            delta_batch_size=options["delta_batch_size"],
-            verify=options["verify"],
-            classify_only=options["classify_only"],
-            progress=lambda p: _set(run_id, completed=p["completed"]),
-        )
-        summary = runner.run()
+        runner_options = {key: options[key] for key in (
+            "timeout_s", "delta_batch_size", "verify", "classify_only",
+        )}
+        if options["workers"] > 1:
+            if engine != "databricks-enzyme" or corpus.meta.get("query_suite") == "pairs":
+                raise ValueError("parallel workers require the Enzyme coverage corpus")
+            results = _run_parallel_enzyme(run_id, corpus, runner_options, options["workers"])
+            summary = summarize(results, engine=engine, corpus=corpus,
+                                classification_only=options["classify_only"])
+            plans = {}
+        else:
+            runner = CompilerBenchRunner(
+                get_adapter(engine), corpus, **runner_options,
+                progress=lambda p: _set(run_id, completed=p["completed"]),
+            )
+            summary = runner.run()
+            results, plans = runner.results, runner.plan_artifacts
         _set(
             run_id,
             status="completed",
@@ -65,8 +109,8 @@ def _execute(run_id: str, engine: str, options: dict) -> None:
             summary_columns=SUMMARY_CSV_COLUMNS,
             summary_row=summary_to_row(summary),
             columns=CSV_COLUMNS,
-            rows=[result_to_row(r) for r in runner.results],
-            plan_artifacts=runner.plan_artifacts,
+            rows=[result_to_row(r) for r in results],
+            plan_artifacts=plans,
         )
         logger.info(
             "[compiler-bench] %s completed: %s", engine, summary.get("totals")
@@ -81,6 +125,7 @@ def start(engine: str):
     body = request.get_json(force=True, silent=True) or {}
     options = {
         "limit": int(body.get("limit", 0) or 0),
+        "workers": max(1, int(body.get("workers", 1))),
         "timeout_s": float(body.get("timeout_s", 60.0)),
         "delta_batch_size": int(body.get("delta_batch_size", 10)),
         "verify": bool(body.get("verify", True)),

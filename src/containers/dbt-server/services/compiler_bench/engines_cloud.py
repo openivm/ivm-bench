@@ -55,11 +55,12 @@ class DatabricksEnzymeAdapter(EngineAdapter):
     name = "databricks-enzyme"
     source_sql_engine = "databricks-enzyme"
 
-    def __init__(self) -> None:
+    def __init__(self, *, schema_suffix: str = "", tpcc_volume_path: Optional[str] = None) -> None:
         from services import databricks_enzyme_sources as src
 
         self._src = src
-        self._schema = f"{src.data_schema()}_compiler_bench"
+        self._schema = f"{src.data_schema()}_compiler_bench{schema_suffix}"
+        self._tpcc_volume_path = tpcc_volume_path
         self._corpus: Optional[Corpus] = None
 
     def _fq(self, name: str) -> str:
@@ -151,7 +152,7 @@ class DatabricksEnzymeAdapter(EngineAdapter):
             timeout_s=120,
         )
         self._execute(_sql(self.source_sql_engine, "databricks_use_schema", catalog=self._src.CATALOG, schema=self._schema), timeout_s=60)
-        data_dir = self._upload_tpcc_data(corpus)
+        data_dir = self._tpcc_volume_path or self._upload_tpcc_data(corpus)
         for stmt in corpus.schema_ddl:
             table = _tpcc_table_names([stmt])[0]
             self._execute(_shared_sql(self.name, "spark_drop_table", table=self._fq(table)), timeout_s=300)
