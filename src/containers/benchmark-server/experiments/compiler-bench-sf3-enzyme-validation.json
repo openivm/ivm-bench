@@ -1,0 +1,63 @@
+{
+  "_comment": [
+    "Verify the complete 2,505-query SF3 coverage corpus in five independently archived slices.",
+    "Dispatch each label separately to the same GCI runner. Each slice uses four isolated Databricks schemas."
+  ],
+  "baseline": {
+    "scale_factor": 3,
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 900,
+      "verify": true,
+      "delta_batch_size": 10,
+      "limit": 501,
+      "workers": 4,
+      "classify_only": false
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-coverage-enzyme-verify-0000",
+      "compiler_bench": {
+        "query_offset": 0
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-enzyme-verify-0501",
+      "compiler_bench": {
+        "query_offset": 501
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-enzyme-verify-1002",
+      "compiler_bench": {
+        "query_offset": 1002
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-enzyme-verify-1503",
+      "compiler_bench": {
+        "query_offset": 1503
+      }
+    },
+    {
+      "label": "compiler-sf3-coverage-enzyme-verify-2004",
+      "compiler_bench": {
+        "query_offset": 2004
+      }
+    }
+  ]
+}
