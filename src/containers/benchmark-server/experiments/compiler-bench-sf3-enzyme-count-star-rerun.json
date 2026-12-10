@@ -1,0 +1,40 @@
+{
+  "_comment": [
+    "Rerun the three failed validation cases from the first SF3 Enzyme run.",
+    "The five-query slice includes ducklake_0086, ducklake_0088 and ducklake_0090."
+  ],
+  "baseline": {
+    "scale_factor": 3,
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 90,
+      "verify": true,
+      "delta_batch_size": 10
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-enzyme-count-star-rerun",
+      "compiler_bench": {
+        "query_offset": 85,
+        "limit": 5,
+        "verify": true,
+        "classify_only": false,
+        "timeout_s": 900
+      }
+    }
+  ]
+}

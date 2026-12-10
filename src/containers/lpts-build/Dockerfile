@@ -22,12 +22,11 @@
 #
 #  ABI: the extension is dlopen'd by the duckdb-openivm CLI, so DUCKDB_COMMIT
 #  and EXTENSION_CI_TOOLS_COMMIT MUST match the submodule pins used in
-#  OpenIVM's pinned submodules (DuckDB v2.0.0). A
+#  OpenIVM's pinned submodules (DuckDB v2.0.1). A
 #  mismatch fails at LOAD with an extension-version error.
 #
-#  LPTS_COMMIT matches the revision embedded in OpenIVM. This standalone build
-#  owns target-SQL corpus translation; OpenIVM uses the same source for its
-#  internal refresh rewrite.
+#  LPTS_COMMIT pins standalone target-SQL corpus translation. OpenIVM's
+#  internal refresh rewrite uses the LPTS submodule pinned by OPENIVM_COMMIT.
 # =============================================================================
 
 # Build on ubuntu:22.04 (GLIBC 2.35) — NOT 24.04 (GLIBC 2.39). The extension is
@@ -45,8 +44,8 @@ ARG LPTS_REPO=https://github.com/cwida/lpts.git
 #   - dialect-valid aggregates, types, intervals, and virtual-column handling.
 #     DuckDB's count_star(), synthetic rowid, and target-specific syntax are
 #     rejected by Databricks/Spark/Calcite unless rendered for that target.
-ARG LPTS_COMMIT=84390b1246d229ee584db74dd567a181db071227
-ARG DUCKDB_COMMIT=d54cbbe3df17e8e5ce68312f483b4155836112aa
+ARG LPTS_COMMIT=e9a4b39b17191b7c7df5a75ba320642d76bf89d8
+ARG DUCKDB_COMMIT=8d78114e90a53823803660bf821f6073ac87da8c
 ARG EXTENSION_CI_TOOLS_COMMIT=c286b12cee2aa16b714e76d0b46e530fcdb6dc05
 # Must be the tag DUCKDB_COMMIT corresponds to. A loadable extension records the
 # DuckDB version it was built for and refuses to load into any other, and that
@@ -55,7 +54,7 @@ ARG EXTENSION_CI_TOOLS_COMMIT=c286b12cee2aa16b714e76d0b46e530fcdb6dc05
 # silently becomes v0.0.1 — the extension then fails to load with "built
 # specifically for DuckDB version 'v0.0.1'" and every corpus query is reported
 # untranslatable. OVERRIDE_GIT_DESCRIBE is DuckDB's supported way to supply it.
-ARG DUCKDB_VERSION=v2.0.0
+ARG DUCKDB_VERSION=v2.0.1
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -119,7 +118,7 @@ RUN build/release/duckdb -unsigned -noheader -list -c \
 FROM debian:bookworm-slim
 
 # Keep in step with the builder-stage pin above; this only feeds the label.
-ARG LPTS_COMMIT=84390b1246d229ee584db74dd567a181db071227
+ARG LPTS_COMMIT=e9a4b39b17191b7c7df5a75ba320642d76bf89d8
 LABEL org.lpts.commit="${LPTS_COMMIT}"
 
 # Cache-bust key: hash of the WHOLE Dockerfile, mirroring the duckdb-openivm and
