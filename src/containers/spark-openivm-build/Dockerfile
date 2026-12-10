@@ -43,7 +43,7 @@ FROM duckdb-openivm-toolchain:ubuntu22.04-gcc13 AS openivm-builder
 WORKDIR /src
 
 ARG OPENIVM_REPO=https://github.com/openivm/openivm.git
-ARG OPENIVM_COMMIT=f700a83a77d72fa8c7cd2275c4ab0ce391443223
+ARG OPENIVM_COMMIT=a86ce845fcb916ebce41b80ae196daf9c01b37ae
 
 # The OpenIVM revision pins matching DuckDB 2.0 and LPTS submodules.
 RUN git init -q && \
@@ -77,7 +77,7 @@ FROM eclipse-temurin:17-jdk AS spark-ext-builder
 
 ARG UBUNTU_MIRROR=http://archive.ubuntu.com/ubuntu
 ARG OPENIVM_SPARK_REPO=https://github.com/openivm/openivm-spark.git
-ARG OPENIVM_SPARK_COMMIT=876ef7c7832e8787ed33b5321d86b5c4f98132c9
+ARG OPENIVM_SPARK_COMMIT=d0bc0146d6863202c0c823faf2c0a546592faa21
 ARG SBT_VERSION=1.9.7
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -139,7 +139,7 @@ RUN test -s /tmp/openivm-extension.jar && \
 # -----------------------------------------------------------------------------
 FROM ubuntu:22.04
 
-ARG OPENIVM_SPARK_COMMIT=876ef7c7832e8787ed33b5321d86b5c4f98132c9
+ARG OPENIVM_SPARK_COMMIT=d0bc0146d6863202c0c823faf2c0a546592faa21
 LABEL org.openivm.spark.commit="${OPENIVM_SPARK_COMMIT}"
 
 # Cache-bust key: hash of the Dockerfile, toolchain image and any optional patches. The orchestrator
