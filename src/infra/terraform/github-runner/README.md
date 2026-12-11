@@ -24,6 +24,14 @@ Before planning against an existing pool, reconcile `.env` with its state and
 live configuration, including region, SKU, capacity and SSH public key. Do not
 apply stale bootstrap defaults that resize the pool or replace its access key.
 
+For an existing `Automatic` or `Rolling` pool, AzureRM treats switching to
+`Manual` and removing `rolling_upgrade_policy` as replacement. First change
+only the scale set's upgrade policy in place through Azure, then refresh and
+review the Terraform plan. Never apply a replacement plan to migrate this
+setting. The wrapper saves its apply plan and refuses Azure resource deletions
+or replacements before applying it; removing the obsolete `terraform_data`
+trigger is safe and is not an Azure resource deletion.
+
 The wrapper installs a Terraform override into the pinned module after downloading
 it. This keeps the Bastion public IP's `FirstPartyUsage=/NonProd` tag and leaves
 existing subnet NSG attachment and NSG rules under Azure network management.
