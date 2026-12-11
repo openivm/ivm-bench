@@ -325,12 +325,12 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
     state.update(batch_num=batch_num,dirty=False)
     checkpoint.write_text(json.dumps(state,indent=2))
     result={'status':'completed','engine':engine,'batch_num':batch_num,'plan_id':manifest['plan_id'],
-            'duration_s':source_s+elapsed,'source_replay_wall_s_including_guards':source_s,'model_wall_s_including_cli':elapsed,
+            'duration_s':elapsed,'source_replay_wall_s_including_guards':source_s,'model_wall_s_including_cli':elapsed,
             'compile':compilation,'program':spec,'drain':drain,'model_rows':rows,'model_sql_duration_s':{name:None for name in rows},
             'profiling':profiling,
             'classification_counts':{'incremental':len(rows)},'source_storage':'delta','options':options,
             'configuration':manifest['source_configuration'],
-            'timing_semantics':'source mutation plus whole-pipeline resume-to-drain; compilation, output row counts and validation excluded; per-model SQL time unavailable'}
+            'timing_semantics':'duration_s is whole-pipeline resume-to-drain (the pipeline is paused while sources are written); source writes with integrity checks, compilation, output row counts and validation excluded; per-model SQL time unavailable'}
     (work_dir/f'batch{batch_num}.json').write_text(json.dumps(result,indent=2))
     return result
 

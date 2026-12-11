@@ -189,32 +189,38 @@ class Connection:
 
 
 def replay(connection, manifest, directory, batch_num):
+    """Apply one batch's source images; return seconds spent in integrity checks."""
     from services.extended_tpcds import mutations
+    guard = 0.0
+    started = time.monotonic()
     images = manifest['initial'].values() if batch_num == 1 else (
         image for op in manifest['batches'][batch_num-2]['operations']
         for image in (op['before'], op['after']) if image)
     for image in images:
         if mutations.file_checksum(directory / image['path']) != image['sha256']:
             raise ValueError('source image checksum mismatch: ' + image['path'])
+    guard += time.monotonic() - started
     if batch_num == 1:
         for table, image in manifest['initial'].items():
             properties = "'delta.enableChangeDataFeed'='true'"
             if connection.engine.startswith("databricks-"):
                 properties += ", 'delta.enableRowTracking'='true'"
             connection.execute(f"CREATE TABLE {identifier(table)} USING DELTA TBLPROPERTIES ({properties}) AS SELECT * FROM {connection.parquet(image, table)}")
-        return
+        return guard
     for operation in manifest['batches'][batch_num-2]['operations']:
         table = operation['table']
         if table not in manifest['schemas']:
             raise ValueError('unknown source: ' + table)
         target = identifier(table)
         before, after = operation['before'], operation['after']
+        started = time.monotonic()
         if before:
             expected = connection.parquet(before, table)
             actual = f'SELECT * FROM {target} WHERE _source_row_id IN (SELECT _source_row_id FROM {expected})'
             mismatch = int(connection.execute(f'SELECT count(*) FROM ((SELECT * FROM {expected} EXCEPT ALL {actual}) UNION ALL ({actual} EXCEPT ALL SELECT * FROM {expected}))')[0][0])
             if mismatch:
                 raise ValueError('before-image mismatch: ' + table)
+        guard += time.monotonic() - started
         if operation['kind'] == 'delete':
             connection.execute(f'DELETE FROM {target} WHERE _source_row_id IN (SELECT _source_row_id FROM {connection.parquet(before, table)})')
         elif operation['kind'] == 'update':
@@ -223,9 +229,12 @@ def replay(connection, manifest, directory, batch_num):
             connection.execute(f'INSERT INTO {target} SELECT * FROM {connection.parquet(after, table)}')
         else:
             raise ValueError('unknown source operation')
+        started = time.monotonic()
         duplicates = int(connection.execute(f'SELECT count(*)-count(DISTINCT _source_row_id) FROM {target}')[0][0])
+        guard += time.monotonic() - started
         if duplicates:
             raise ValueError('duplicate source IDs: ' + table)
+    return guard
 
 
 def queries(manifest, options, namespace):
@@ -389,7 +398,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         connection.phase = 'source'
         timed_window_start_ms = int(time.time() * 1000)
         started = time.monotonic()
-        replay(connection, manifest, manifest_path.parent, batch_num)
+        guard_s = replay(connection, manifest, manifest_path.parent, batch_num)
         source_s = time.monotonic() - started
         connection.phase = 'maintenance'
         started = time.monotonic()
@@ -404,14 +413,15 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         state.update(batch_num=batch_num, dirty=False, namespace=connection.namespace)
         checkpoint.write_text(json.dumps(state, indent=2))
         result = {'status':'completed', 'engine':engine, 'batch_num':batch_num, 'plan_id':manifest['plan_id'],
-                  'duration_s':source_s+model_s, 'model_concurrency':1, 'source_replay_wall_s_including_guards':source_s,
+                  'duration_s':model_s, 'model_concurrency':1, 'source_replay_wall_s_including_guards':source_s,
+                  'source_apply_s':source_s-guard_s, 'source_guard_s':guard_s,
                   'wall_window_start_ms':timed_window_start_ms, 'wall_window_end_ms':timed_window_end_ms,
                   'model_wall_s_including_cli':model_s, 'model_sql_duration_s':durations, 'model_rows':counts,
                   'profiling':profiling,
                   'compute':connection.compute,
                   'materializations':state['materializations'], 'classification_counts':{kind:sum(m['classification']==kind for m in state['materializations'].values()) for kind in {m['classification'] for m in state['materializations'].values()}},
                   'model_queries':model_queries, 'sql_statements':connection.statements,
-                  'source_storage':'delta', 'timing_semantics':'source replay and complete SQL commands; setup, row counts and validation excluded',
+                  'source_storage':'delta', 'timing_semantics':'duration_s is model maintenance only (complete SQL commands); source apply and integrity checks are reported separately; setup, row counts and validation excluded',
                   'configuration':manifest['source_configuration'], 'options':options}
         (work_dir/f'batch{batch_num}.json').write_text(json.dumps(result, indent=2))
         return result
@@ -422,6 +432,19 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
     finally:
         (work_dir/f'sql-batch{batch_num}.json').write_text(json.dumps(connection.statements, indent=2))
         connection.close()
+
+
+# Engines whose Delta outputs the dbt-server can read at the catalog's location.
+LOCAL_DELTA_ENGINES = ('spark', 'spark-openivm')
+
+
+def _delta_location(connection, relation):
+    from urllib.parse import urlparse
+    for row in connection.execute('DESCRIBE TABLE EXTENDED ' + relation):
+        if row and str(row[0]).strip().lower() == 'location' and row[1]:
+            location = urlparse(str(row[1]))
+            return location.path if location.scheme in ('', 'file') else None
+    return None
 
 
 def validate_batch(engine, batch_num, manifest_path, work_dir, options):
@@ -448,8 +471,17 @@ def validate_batch(engine, batch_num, manifest_path, work_dir, options):
             probe = _verify_probe(actual, 'SELECT * FROM '+expected, columns,engine='spark')
             checks[name] = int(connection.execute(probe)[0][0])
         compared = True
-        return {'status':'passed' if not any(checks.values()) else 'failed', 'models_checked':len(checks),
-                'differences':checks, 'comparison':'independent source replay and full DAG recomputation; EXCEPT ALL; floats rounded to 10 decimals'}
+        result = {'status':'passed' if not any(checks.values()) else 'failed', 'models_checked':len(checks),
+                  'differences':checks, 'comparison':'independent source replay and full DAG recomputation on the same engine; EXCEPT ALL; floats rounded to 10 decimals'}
+        if engine in LOCAL_DELTA_ENGINES:
+            from services.extended_tpcds_crosscheck import compare_delta_outputs
+            outputs = {name: _delta_location(connection, identifier(state['namespace']+'.'+name)) for name in model_queries}
+            result['cross_engine'] = compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir, outputs)
+            if result['cross_engine']['status'] != 'passed':
+                result['status'] = 'failed'
+        else:
+            result['cross_engine'] = {'status':'not_available', 'reason':'outputs are in remote storage; the same Spark SQL is cross-checked on local Spark engines'}
+        return result
     finally:
         try:
             # A timed-out Livy statement may still be executing. Do not queue

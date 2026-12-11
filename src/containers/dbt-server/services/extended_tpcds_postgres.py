@@ -267,7 +267,9 @@ def apply_materialize_update(connection, cursor, directory, operation, fields, a
 
 
 def replay(connection, manifest, directory, batch, engine):
+    """Write one batch through the engine; return seconds spent in integrity checks."""
     from services.extended_tpcds import mutations
+    started = time.monotonic()
     images = list(manifest['initial'].items()) if batch==1 else []
     updates = []
     if batch>1:
@@ -283,6 +285,7 @@ def replay(connection, manifest, directory, batch, engine):
     for table,image in checked_images:
         if table not in manifest['schemas'] or mutations.file_checksum(directory/image['path'])!=image['sha256']:
             raise ValueError('unknown source or image checksum mismatch: '+table)
+    guard = time.monotonic() - started
     with connection.cursor() as cursor:
         for op in updates:
             table = op['table']
@@ -296,9 +299,12 @@ def replay(connection, manifest, directory, batch, engine):
             if copied!=image['rows']:
                 raise ValueError('source image row count mismatch: '+table)
         if engine=='risingwave':cursor.execute(load_sql('risingwave','inline','dbt_server/services_risingwave_sources/flush'))
+        started = time.monotonic()
         for table,_ in images:
             cursor.execute('SELECT count(*)-count(DISTINCT _source_row_id) FROM '+ident(table))
             if cursor.fetchone()[0]:raise ValueError('duplicate physical source identities: '+table)
+        guard += time.monotonic() - started
+    return guard
 
 
 def run_batch(engine,batch_num,manifest_path,work_dir,options):
@@ -322,7 +328,7 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
         cursor.execute('SET search_path = '+ident(schema))
         profile=BatchProfile(engine,batch_num,queries)
         started=time.monotonic()
-        replay(connection,manifest,manifest_path.parent,batch_num,engine)
+        guard_s=replay(connection,manifest,manifest_path.parent,batch_num,engine)
         source_s=time.monotonic()-started
         started=time.monotonic()
         try:
@@ -350,13 +356,16 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
                       'classification':'incremental' if any(sqlglot.parse_one(query,read='postgres').find_all(exp.Table)) else 'static'}
                       for name,query in queries.items()}
     result={'status':'completed','engine':engine,'batch_num':batch_num,'plan_id':manifest['plan_id'],
-            'duration_s':source_s+model_s,'source_replay_wall_s_including_guards':source_s,'model_wall_s_including_cli':model_s,
+            # Eager engines maintain their views while source rows are written,
+            # so the write belongs to maintenance; integrity checks do not.
+            'duration_s':source_s-guard_s+model_s,'source_replay_wall_s_including_guards':source_s,
+            'source_apply_s':source_s-guard_s,'source_guard_s':guard_s,'model_wall_s_including_cli':model_s,
             'model_sql_duration_s':durations,'model_queries':queries,'model_rows':counts,'profiling':profiling,
             'materializations':materializations,
             'classification_counts':{kind:sum(m['classification']==kind for m in materializations.values()) for kind in ('incremental','static')},
             'source_storage':'native_tables',
             'options':options,'configuration':manifest['source_configuration'],
-            'timing_semantics':'source replay plus native MV creation/completion fences; counts and independent validation excluded; per-model refresh time unavailable'}
+            'timing_semantics':'duration_s is source writes through the engine (which maintains views eagerly) plus MV creation/completion fences; integrity checks, counts and independent validation excluded; per-model refresh time unavailable'}
     (work_dir/f'batch{batch_num}.json').write_text(json.dumps(result,indent=2))
     return result
 

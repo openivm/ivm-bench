@@ -161,8 +161,7 @@ def build(connection, configuration, cohort, materializations, fallback_policy):
             duration = connection.session.last_sql_time_s
         times[name] = duration
         classifications[name] = materializations[name]
-    counts = {name: connection.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in times}
-    return {"model_rows":counts, "model_sql_duration_s":times, "materializations":classifications,
+    return {"model_sql_duration_s":times, "materializations":classifications,
             "classification_counts":{kind:sum(entry["classification"] == kind for entry in classifications.values()) for kind in {entry["classification"] for entry in classifications.values()}}}
 
 
@@ -294,13 +293,16 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
         start = time.monotonic()
         result = build(connection, manifest["source_configuration"], options["query_cohort"], materializations, options["fallback_policy"])
         model_wall = time.monotonic() - start
+        # Row counts are observations, not maintenance; keep them outside the timer.
+        result["model_rows"] = {name: connection.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                                for name in result["model_sql_duration_s"]}
         result['profiling'] = profile.finish(result['model_sql_duration_s'])
         state_path.write_text(json.dumps(materializations, indent=2) + "\n")
         result.update({"engine":engine, "engine_version":connection.engine_version, "workload":"extended-tpcds", "plan_id":manifest["plan_id"],
                        "batch_num":batch_num, "source_storage":"duckdb_native", "configuration":manifest["source_configuration"], "options":options,
                        "source_replay_wall_s_including_guards":source_wall, "model_wall_s_including_cli":model_wall,
-                       "duration_s":source_wall+model_wall,
-                       "timing_semantics":"source replay and ordered model execution; validation excluded; source integrity checks and CLI round trips included; per-model SQL timer separate"})
+                       "duration_s":model_wall,
+                       "timing_semantics":"duration_s is ordered model maintenance including CLI round trips; source replay (with integrity checks) reported separately; row counts and validation excluded; per-model SQL timer separate"})
         if validate_results:
             result["validation"] = validate(connection, manifest, manifest_path.parent, batch_num, options["query_cohort"])
         result["status"] = "failed" if result.get("validation",{}).get("status") == "failed" else "completed"
