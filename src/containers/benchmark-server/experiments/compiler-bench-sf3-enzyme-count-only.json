@@ -1,0 +1,88 @@
+{
+  "_comment": [
+    "Rerun the ten SF3 Enzyme cases whose base query failed on zero-argument COUNT.",
+    "Each slice contains only failures recorded in the original validation CSVs.",
+    "Queries: ducklake_0086, ducklake_0088, ducklake_0127, ducklake_0167, ducklake_0196, ducklake_0312, ducklake_0313, ducklake_0314, query_0511, query_0524"
+  ],
+  "baseline": {
+    "scale_factor": 3,
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 900,
+      "verify": true,
+      "delta_batch_size": 10,
+      "classify_only": false
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-enzyme-count-only-0085",
+      "compiler_bench": {
+        "query_offset": 85,
+        "limit": 1
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0087",
+      "compiler_bench": {
+        "query_offset": 87,
+        "limit": 1
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0126",
+      "compiler_bench": {
+        "query_offset": 126,
+        "limit": 1
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0166",
+      "compiler_bench": {
+        "query_offset": 166,
+        "limit": 1
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0195",
+      "compiler_bench": {
+        "query_offset": 195,
+        "limit": 1
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0311",
+      "compiler_bench": {
+        "query_offset": 311,
+        "limit": 3
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0834",
+      "compiler_bench": {
+        "query_offset": 834,
+        "limit": 1
+      }
+    },
+    {
+      "label": "compiler-sf3-enzyme-count-only-0847",
+      "compiler_bench": {
+        "query_offset": 847,
+        "limit": 1
+      }
+    }
+  ]
+}
