@@ -2,7 +2,7 @@
 # GCI: GATED CHECK-IN
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 # - Non-draft same-repo PRs keep the SF10 affected-engine selection.
-# - Explicit trusted dispatches publish independent SF10 (eight engines)
+# - Explicit trusted dispatches publish independent SF10 (all local engines)
 #   and SF100 (five engines) runs, including recorded failures.
 # - PRs run only the engines their diff can affect (tools/scripts/github/
 #   select-engines.py + engine-impact.json). Shared/framework or unclassified

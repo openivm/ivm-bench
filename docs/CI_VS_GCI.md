@@ -38,7 +38,7 @@ A rename counts as a change to both its old and new path.
 More than `full_suite_fraction` (half) of the local engines also runs the
 full suite. Cloud engines are never benchmarked by GCI; a cloud-only change
 selects no engine, and GCI then runs only the SQL catalog checks and unit
-tests. Default GCI dispatches run all eight local engines at SF10, and Spark,
+tests. Default GCI dispatches run all local engines at SF10, and Spark,
 Spark OpenIVM, DuckDB, DuckDB OpenIVM and Feldera at SF100.
 OpenIVM correctness validation stays on at SF10. It is off at SF100 by default,
 including main pushes; a GCI dispatch can opt in with `-f sf100_openivm_validate=true`.
@@ -115,16 +115,15 @@ dispatching the next revision if you need complete comparison results.
 GitHub Actions runs the benchmark job on the `self-hosted`, `Linux`, `X64`,
 `ivm-bench-azure` runner. The benchmark orchestrator and local engines run in
 Docker on that runner. This includes TPC-DI generation, the benchmark-server,
-dbt-server, Spark, DuckDB, Feldera, DbspNet, RisingWave, and Materialize Emulator.
+dbt-server, Spark, DuckDB, CedarDB, Feldera, DbspNet, RisingWave, and Materialize Emulator.
 
 Databricks Enzyme and OpenIVM, and the Fabric JVM and OpenIVM engines, execute
 on their respective cloud services; the local Docker containers orchestrate
 those runs.
 
-GCI is the SF10 gate for the eight local engines listed above. PRs run the
-affected subset. Pushes to `main` run CI instead: all eight local engines at
-SF10 and exactly `spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100. The other three engines
-are excluded from SF100, not recorded as failed or given fictitious timings.
+GCI is the SF10 gate for the all local engines listed above. PRs run the
+affected subset. Pushes to `main` run CI instead: all local engines at
+SF10 and exactly `spark,spark-openivm,duckdb,duckdb-openivm,feldera` at SF100. The remaining local engines appear in the SF10 results.
 The selected engines retain the preset's existing knobs and failure policy,
 except that SF100 skips OpenIVM validation unless GCI is dispatched with
 `-f sf100_openivm_validate=true`; SF10 always validates.
@@ -138,7 +137,7 @@ benchmark dashboard; subset PR runs and configurable manual CI runs do not.
 SF10 retains its existing root Parquet history; SF100 has an isolated `sf100/`
 prefix. See [the failure and publication contract](../tools/dashboard-README.md#publishing).
 CI is the configurable workflow used by manual dispatch; its
-default SF10 preset adds Databricks and Fabric for twelve engines total. CI can
+default SF10 preset adds Databricks and Fabric to the local set. CI can
 also run other experiment files, including cloud-engine and cost-model sweeps.
 
 Materialize Emulator is a non-production deployment, not representative of

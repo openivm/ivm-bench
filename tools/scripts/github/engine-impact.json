@@ -39,8 +39,11 @@
   "rules": [
     {
       "engines": ["cedardb", "cedardb-mv"],
+      "paths": ["docker/docker-compose.benchmark.cedardb.yml"]
+    },
+    {
+      "engines": ["cedardb"],
       "paths": [
-        "docker/docker-compose.benchmark.cedardb.yml",
         "src/containers/dbt-server/dbt-projects/cedardb/**",
         "src/containers/dbt-server/services/cedardb_sources.py",
         "src/containers/benchmark-server/experiments/cedardb-smoke.json"
