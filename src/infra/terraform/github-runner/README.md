@@ -13,8 +13,12 @@ release for the target repository. That version is embedded in cloud-init for ne
 and reimaged instances; apply also mints a fresh registration token.
 Use the canonical `GH_REPO=https://github.com/openivm/ivm-bench` in `.env`. The GitHub API redirects the old repository name, but runner registration does not.
 
-The scale set uses **Manual** upgrades: `apply` updates the model without
-reimaging existing runners or interrupting their jobs. The former
+The scale set uses **Manual** upgrades, and its AzureRM provider explicitly sets
+`roll_instances_when_required = false` and `reimage_on_manual_upgrade = false`.
+Manual mode alone is insufficient: AzureRM otherwise rolls model changes such
+as `custom_data` to existing guests and can reimage them. With both provider
+switches disabled, `apply` updates the model without reimaging existing runners
+or interrupting their jobs. The former
 `terraform_data.reimage_runners` trigger is removed; its state-only deletion
 does not delete an Azure resource. Roll out guest changes only after draining
 each instance, then verify its servicing configuration and runner health before
