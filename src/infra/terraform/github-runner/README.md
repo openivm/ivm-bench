@@ -42,6 +42,31 @@ agents), Azure security identity and policy-owned VMSS tags. Cloud-init remains
 Terraform-managed; Linux servicing does not use a VMSS extension.
 Run plans through the wrapper so they use the same network configuration as apply.
 
+## In-place OS servicing
+
+The pinned shared module enables daily security servicing at **03:00 UTC**,
+waiting up to **240 minutes** for an idle runner before deferring. It installs
+security updates, reboots only when required, and checks runner recovery at
+boot and hourly. Runner registration and custom labels remain unchanged.
+The module's unrelated job-cleanup hooks stay disabled so the benchmark
+workspace/cache lifecycle does not change.
+
+New instances receive servicing through cloud-init. Existing instances need
+the secret-free `os_servicing_installer` output, run as root through Azure
+`RunShellScript` one instance at a time; a model apply alone does not install it.
+The installer is hidden from normal Terraform output to keep it concise;
+retrieve it with `terraform output -raw os_servicing_installer` from this
+directory. Follow the shared module's
+[existing-instance installation and recovery guide](https://github.com/KangarooKube/terraform-infrastructure-modules/tree/cb621254bc49de4eff218e46d718c11c0d74268c/modules/github-runner/os-servicing).
+
+Before moving to the next instance, run
+`/opt/gh-runner/gh-runner-servicing.sh status` and compare
+`installed_script_sha256` with `os_servicing_script_sha256`. Verify both
+`gh-runner-servicing.timer` and `gh-runner-servicing-verify.timer`, a successful
+servicing/recovery result with no pending reboot, the original GitHub labels,
+and a successful representative Actions build/test job. Do not treat an online
+registration or a `deferred` servicing run as completed patching.
+
 ## Reimage runners without Terraform
 
 `tools/runner-reimage.ts` reimages the instances of one scale set one at a time,
