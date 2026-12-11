@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 from models.refresh import refresh_batch_count, refresh_env, validate_refresh
-from models.config import BenchmarkConfig, ExtendedTPCDSOptions, canonical_workload
+from models.config import BenchmarkConfig, ExtendedTPCDSOptions, RETIRED_IVM_DS_OPTIONS, canonical_workload
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +406,7 @@ class ExperimentInputs:
             "refresh_pct": self.refresh_pct,
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
-            "extended_tpcds_profile": self.extended_tpcds.profile,
+            "extended_tpcds_skew": self.extended_tpcds.skew,
             "extended_tpcds_mode": self.extended_tpcds.mode,
             "batch_1_pct": self.batch_1_pct,
             "batch_2_pct": self.batch_2_pct,
@@ -441,7 +441,7 @@ class ExperimentInputs:
             "refresh_pct": "refresh%",
             "scale_factor": "SF",
             "batch_2_days": "b2 days",
-            "extended_tpcds_profile": "Profile",
+            "extended_tpcds_skew": "Skew",
             "extended_tpcds_mode": "Mode",
             "batch_1_pct": "b1%",
             "batch_2_pct": "b2%",
@@ -471,7 +471,11 @@ class ExperimentInputs:
         workload = canonical_workload(d.get("workload", base.workload))
         if "ivm_ds" in d and "extended_tpcds" in d:
             raise ValueError("use either ivm_ds or extended_tpcds options, not both")
-        options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **(d.get("ivm_ds") or d.get("extended_tpcds") or {})})
+        requested = d.get("ivm_ds") or d.get("extended_tpcds") or {}
+        retired = sorted(set(requested) & set(RETIRED_IVM_DS_OPTIONS))
+        if retired:
+            raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew is the only generation option")
+        options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **requested})
 
         # Engines accept list-of-strings, "comma,separated" string, or absent.
         engines_raw = d.get("engines")

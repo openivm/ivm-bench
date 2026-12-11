@@ -10,4 +10,4 @@ WHERE
   CAST(CAST(TRY_STRPTIME(COALESCE(event_month, '') || '01', '%Y%m%d') AS TIMESTAMP) AS DATE) BETWEEN TRY_CAST('__REPORT_DATE__' AS DATE) + INTERVAL (-(
     365
   )) DAY AND TRY_CAST('__REPORT_DATE__' AS DATE)
-  AND 1 = 1
+  AND region_partition = '__REGION__'

@@ -59,7 +59,11 @@ def render_model(name, configuration, cohort="all"):
             cohort_filter = ("AND ac.account_id IN (SELECT account_id FROM stg_account_profile "
                              f"WHERE household_type = '{cohort}')")
         sql = sql.replace("-- __COHORT_FILTER__", cohort_filter)
-    return sql.replace("__REPORT_DATE__", str(report_date)).replace("__history_months__", str(months))
+    region = configuration.get("benchmark_region", "r00")
+    if not (isinstance(region, str) and region.isalnum()):
+        raise ValueError("benchmark region must be alphanumeric")
+    return (sql.replace("__REPORT_DATE__", str(report_date)).replace("__history_months__", str(months))
+            .replace("__REGION__", region))
 
 
 def build(connection, targets=None, cohort="all"):

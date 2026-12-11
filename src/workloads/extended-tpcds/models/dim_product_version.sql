@@ -21,7 +21,7 @@ WITH ranked AS (
       WHERE
         NOT product_version IS NULL
         AND product_version <> 'UNKNOWN'
-        AND product_version IN ('V1', 'V2', 'V3')
+        AND product_version IN ('V1', 'V2', 'V3', 'V4', 'V5', 'V6', 'V7', 'V8', 'V9', 'V10')
     ) AS dedup
   ) AS combined
 )

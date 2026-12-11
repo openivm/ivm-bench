@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -18,12 +18,18 @@ import mutations
 from test_workload import fixture
 
 
+def qualify(key, alias):
+    for column in ("customer_path", "_source_row_id", "account_id", "engagement_path", "assessment_key"):
+        key = key.replace(column, f"{alias}.{column}")
+    return key
+
+
 class MutationTests(unittest.TestCase):
     def test_compute_requirement_does_not_change_preparation_recipe(self):
         from prepare_experiment import preparation_recipe
-        a=preparation_recipe(1,{'profile':'calibrated'},100,[])
+        a=preparation_recipe(1,{'skew':'skewed'},100,[])
         for enabled in (False,True):
-            b=preparation_recipe(1,{'profile':'calibrated','databricks_require_serverless':enabled},100,[])
+            b=preparation_recipe(1,{'skew':'skewed','databricks_require_serverless':enabled},100,[])
             self.assertEqual(a,b)
 
     def test_export_compression_preserves_types_nulls_and_duplicates(self):
@@ -107,7 +113,7 @@ class MutationTests(unittest.TestCase):
             path = Path(folder)/'plan'
             result = mutations.plan(connection,path,mode='repeated_insertions',expected_initial_rows=counts,
                                     steps=[{'insert_pct':'100','update_pct':'0','delete_pct':'0'}])
-            for table in mutations.EVENT_DATES:
+            for table in mutations.EVENT_TABLES:
                 image = path/result['initial'][table]['path']
                 difference = connection.execute(f"""SELECT count(*) FROM (
                     (SELECT * FROM pool_{table} EXCEPT ALL SELECT * FROM read_parquet(?)) UNION ALL
@@ -116,66 +122,84 @@ class MutationTests(unittest.TestCase):
                 self.assertEqual(connection.execute(f'SELECT count(*) FROM pool_{table}').fetchone()[0],counts[table])
             self.assertGreater(result['batches'][0]['source_rows']['ext_purchase_usage_events'],counts['ext_purchase_usage_events'])
 
-    def test_arrival_batches_partition_each_event_feed_in_time_order(self):
+    def test_arrival_batches_partition_every_timeline_source_at_common_cutoffs(self):
         for mode, step in [("insertion", {"insert_pct":"10","update_pct":"0","delete_pct":"0"}),
                            ("mixed", {"insert_pct":"10","update_pct":"20","delete_pct":"5"})]:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, fixture() as connection:
-                generate.prepare(connection, "base", report_date=date(2002, 12, 31))
-                generated = {table: connection.execute(f"SELECT _source_row_id, {mutations.EVENT_DATES[table]} FROM {table}").fetchall()
-                             for table in mutations.EVENT_DATES}
+                config = generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+                generated = {table: dict(connection.execute(f"SELECT _source_row_id, {expression} FROM {table}").fetchall())
+                             for table, expression in mutations.ARRIVALS.items()}
                 root = Path(folder) / "plan"
                 manifest = mutations.plan(connection, root, mode=mode, initial_pct="100", steps=[step, step])
-                self.assertEqual(manifest["settings"]["insert_semantics"], "next_event_time_slice_with_original_physical_ids")
-                for table, rows in generated.items():
-                    day = dict(rows)
-                    initial = {row[0] for row in connection.execute("SELECT _source_row_id FROM read_parquet(?)",
-                                                                    [str(root / manifest["initial"][table]["path"])]).fetchall()}
-                    slices = [initial]
+                self.assertEqual(manifest["settings"]["insert_semantics"], "arrival_time_slices_with_original_physical_ids")
+                cutoffs = manifest["settings"]["arrival"]["cutoffs"]
+                self.assertEqual(len(cutoffs), 3)
+                self.assertEqual(cutoffs[-1], "end")
+                read = lambda image: {row[0] for row in connection.execute("SELECT _source_row_id FROM read_parquet(?)", [str(root / image["path"])]).fetchall()}
+                for table, arrival in generated.items():
+                    slices = [read(manifest["initial"][table])]
                     for batch in manifest["batches"]:
-                        image = next(op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert")
-                        slices.append({row[0] for row in connection.execute("SELECT _source_row_id FROM read_parquet(?)",
-                                                                            [str(root / image["path"])]).fetchall()})
-                    # Nothing is copied or lost: the slices are a partition of the generated feed.
-                    self.assertEqual(sum(map(len, slices)), len(day), table)
-                    self.assertEqual(set().union(*slices), set(day), table)
-                    # Each slice is about 10/120 of the feed and never earlier than the previous one.
-                    for earlier, later in zip(slices, slices[1:]):
-                        self.assertLessEqual(max(day[key] for key in earlier), min(day[key] for key in later), table)
-                    for later in slices[1:]:
-                        self.assertAlmostEqual(len(later) / len(day), 10 / 120, delta=0.01 + 1 / len(day))
+                        images = [op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert"]
+                        slices.append(read(images[0]) if images else set())
+                    # Nothing is copied or lost: the slices partition the generated timeline.
+                    self.assertEqual(sum(map(len, slices)), len(arrival), table)
+                    self.assertEqual(set().union(*slices), set(arrival), table)
+                    # Every source is cut at the same instants.
+                    for number, later in enumerate(slices[1:], 1):
+                        lower = datetime.fromisoformat(cutoffs[number - 1])
+                        self.assertTrue(all(arrival[key] > lower for key in later), table)
+                        self.assertTrue(all(arrival[key] <= lower for key in slices[0]), table)
+                # Each batch is about 10/120 of the benchmark-region, in-window events.
+                window = mutations.event_window(config)
+                counts = [0, 0, 0]
+                for table in mutations.EVENT_TABLES:
+                    total = connection.execute(f"SELECT count(*) FROM pool_{table} WHERE {window[table]}").fetchone()[0]
+                    counts[0] += total
+                    for number, batch in enumerate(manifest["batches"], 1):
+                        image = [op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert"]
+                        if image:
+                            counts[number] += connection.execute(f"SELECT count(*) FROM read_parquet(?) WHERE {window[table]}", [str(root / image[0]["path"])]).fetchone()[0]
+                for later in counts[1:]:
+                    self.assertAlmostEqual(later / counts[0], 10 / 120, delta=0.02)
 
-    def test_arrival_batches_add_one_current_successor_version_per_selected_entity(self):
-        with tempfile.TemporaryDirectory() as folder, fixture() as planner, duckdb.connect() as replay:
+    def test_arrival_batches_retire_superseded_versions_and_replay_the_final_state(self):
+        with tempfile.TemporaryDirectory() as folder, fixture() as planner, fixture() as final, duckdb.connect() as replay:
             generate.prepare(planner, "base", report_date=date(2002, 12, 31))
+            generate.prepare(final, "base", report_date=date(2002, 12, 31))
             step = {"insert_pct": "30", "update_pct": "0", "delete_pct": "0"}
             root = Path(folder) / "plan"
             manifest = mutations.plan(planner, root, mode="insertion", steps=[step, step])
             mutations.load_initial(replay, manifest, root)
-            keys = {"ext_customer_profile_history": "customer_path", "ext_customer_preference_history": "customer_path",
-                    "ext_engagement_activity_history": "engagement_path", "ext_engagement_product_history": "engagement_path"}
+            retired_total = 0
             for batch in manifest["batches"]:
-                before = {t: dict(replay.execute(f"SELECT {k}, {', '.join(mutations.SCD_ARRIVALS[t])} FROM {t} WHERE is_current").fetchall()
-                                  if len(mutations.SCD_ARRIVALS[t]) == 1 else
-                                  {r[0]: r[1:] for r in replay.execute(f"SELECT {k}, {', '.join(mutations.SCD_ARRIVALS[t])} FROM {t} WHERE is_current").fetchall()})
-                          for t, k in keys.items()}
+                current = {table: {row[0]: row[1] for row in replay.execute(
+                    f"SELECT _source_row_id, {key} FROM {table} WHERE is_current").fetchall()}
+                    for table, key in mutations.VERSION_KEYS.items()}
                 mutations.apply_batch(replay, manifest, root, batch)
-                for table, key in keys.items():
-                    retired = next(op for op in batch["operations"] if op["table"] == table and op["kind"] == "update")
-                    self.assertEqual(retired["assignment"], "is_current=FALSE")
+                for operation in batch["operations"]:
+                    table = operation["table"]
+                    if operation["kind"] != "update":
+                        continue
+                    self.assertIn(table, mutations.VERSION_KEYS)
+                    self.assertEqual(operation["assignment"], "is_current=FALSE")
+                    retired = {row[0] for row in replay.execute("SELECT _source_row_id FROM read_parquet(?)", [str(root / operation["after"]["path"])]).fetchall()}
+                    retired_total += len(retired)
+                    # Only versions that were current are retired, each by a successor in this batch.
+                    self.assertTrue(retired <= set(current[table]), table)
                     added = next(op for op in batch["operations"] if op["table"] == table and op["kind"] == "insert")
-                    self.assertGreater(added["after"]["rows"], 0, table)
-                    self.assertEqual(added["after"]["rows"], retired["before"]["rows"], table)
-                    # Exactly one current version per entity, and the successor is the latest.
+                    successors = {row[0] for row in replay.execute(
+                        f"SELECT {mutations.VERSION_KEYS[table]} FROM read_parquet(?)", [str(root / added["after"]["path"])]).fetchall()}
+                    self.assertTrue({current[table][key] for key in retired} <= successors, table)
+                for table, key in mutations.VERSION_KEYS.items():
+                    # At most one current version per key, and it is the latest one.
                     self.assertEqual(replay.execute(f"SELECT count(*) FROM (SELECT {key} FROM {table} WHERE is_current GROUP BY ALL HAVING count(*) > 1)").fetchone()[0], 0, table)
                     self.assertEqual(replay.execute(f"""SELECT count(*) FROM {table} c WHERE is_current AND effective_start <
-                        (SELECT max(effective_start) FROM {table} h WHERE h.{key} = c.{key})""").fetchone()[0], 0, table)
-                    # Successors rotate their attributes whenever the domain has two or more values.
-                    columns = mutations.SCD_ARRIVALS[table]
-                    rows = replay.execute(f"SELECT {key}, {', '.join(columns)} FROM read_parquet(?)", [str(root / added["after"]["path"])]).fetchall()
-                    domain = {tuple(v) if isinstance(v, tuple) else v for v in before[table].values()}
-                    if len({v if not isinstance(v, tuple) else v[0] for v in domain}) > 1:
-                        old = before[table]
-                        self.assertTrue(all((row[1] if len(columns) == 1 else tuple(row[1:])) != old[row[0]] for row in rows), table)
+                        (SELECT max(effective_start) FROM {table} h WHERE {qualify(key, 'h')} = {qualify(key, 'c')})""").fetchone()[0], 0, table)
+            self.assertGreater(retired_total, 0)
+            # Replaying every batch reproduces the generated final state exactly.
+            for table in mutations.sources():
+                expected = final.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall()
+                self.assertEqual(replay.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall(), expected, table)
 
     def test_read_only_planning_rejects_modes_requiring_source_mutations(self):
         for mode in ('mixed', 'updates', 'deletes', 'days'):
@@ -325,22 +349,25 @@ class MutationTests(unittest.TestCase):
                 self.assertEqual(count, initial_count * round_number)
                 self.assertEqual(total, initial_sum * round_number)
 
-    def test_days_release_original_rows_once_and_do_not_move_the_clock(self):
+    def test_days_release_each_arrival_once_and_do_not_move_the_clock(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as planner:
             generate.prepare(planner, "base", report_date=date(2002, 12, 31))
-            originals = {table: {row[0] for row in planner.execute(f"SELECT _source_row_id FROM {table} WHERE {day} <= DATE '2002-12-31'").fetchall()} for table, day in mutations.EVENT_DATES.items()}
+            arrivals = {table: dict(planner.execute(f"SELECT _source_row_id, {expression} FROM {table}").fetchall())
+                        for table, expression in mutations.ARRIVALS.items()}
             manifest = mutations.plan(planner, Path(folder) / "plan", mode="days", days=3)
-            for table, day in mutations.EVENT_DATES.items():
+            self.assertEqual([batch["arrival_date"] for batch in manifest["batches"]], ["2002-12-29", "2002-12-30", "2002-12-31"])
+            for table, arrival in arrivals.items():
                 seen = {row[0] for row in planner.execute("SELECT _source_row_id FROM read_parquet(?)", [str(Path(folder)/"plan"/manifest["initial"][table]["path"])]).fetchall()}
+                self.assertTrue(all(arrival[key] <= datetime(2002, 12, 29) for key in seen), table)
                 for batch in manifest["batches"]:
-                    image = next(op["after"] for op in batch["operations"] if op["table"] == table)
-                    path = str(Path(folder)/"plan"/image["path"])
-                    incoming = planner.execute(f"SELECT _source_row_id,{day} FROM read_parquet(?)", [path]).fetchall()
-                    self.assertTrue(all(str(event_day) == batch["arrival_date"] for _, event_day in incoming))
-                    keys = {key for key, _ in incoming}
+                    images = [op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert"]
+                    keys = {row[0] for row in planner.execute("SELECT _source_row_id FROM read_parquet(?)", [str(Path(folder)/"plan"/images[0]["path"])]).fetchall()} if images else set()
+                    day = datetime.fromisoformat(batch["arrival_date"])
+                    final = batch["number"] == len(manifest["batches"]) + 1
+                    self.assertTrue(all(day < arrival[key] and (final or arrival[key] <= day + timedelta(days=1)) for key in keys), table)
                     self.assertFalse(seen & keys)
                     seen |= keys
-                self.assertEqual(seen, originals[table])
+                self.assertEqual(seen, set(arrival), table)
             self.assertEqual(manifest["settings"]["clock"], "fixed_report_date")
 
     def test_percentages_are_validated_before_writing(self):
@@ -385,7 +412,7 @@ class MutationTests(unittest.TestCase):
 
     def test_mutation_cohort_leaves_other_households_unchanged(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as connection:
-            generate.prepare(connection, "base", "jcc_stress", report_date=date(2002, 12, 31))
+            generate.prepare(connection, "base", skew="skewed", report_date=date(2002, 12, 31))
             cold = {table: connection.execute(f"SELECT * FROM {table} WHERE {mutations.cohort_predicate(table, 'cold')} ORDER BY _source_row_id").fetchall() for table in mutations.UPDATES}
             step = {"insert_pct":"100","update_pct":"100","delete_pct":"0"}
             manifest = mutations.plan(connection, Path(folder) / "plan", mode="mixed", steps=[step], mutation_cohort="hot")

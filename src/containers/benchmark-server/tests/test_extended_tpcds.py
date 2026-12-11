@@ -121,20 +121,26 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
             self.assertEqual(runner._result.engines['spark'].status,'completed')
             passed.run.assert_called_once()
 
-    def test_source_size_target_is_validated_and_forwarded(self):
-        e = self.experiment(scale_factor=25, extended_tpcds={'source_size_gb':25})
-        self.assertEqual(json.loads(e.to_compose_env()['EXTENDED_TPCDS_OPTIONS'])['source_size_gb'],25)
-        for value in (0, -1, float('nan'), float('inf'), True, '25'):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError,'source_size_gb'):
-                ExtendedTPCDSOptions(source_size_gb=value)
-        with self.assertRaisesRegex(ValueError,'complete initial'):
-            ExtendedTPCDSOptions(mode='days',source_size_gb=25)
-        with self.assertRaisesRegex(ValueError,'complete initial'):
-            self.experiment(batch_1_pct='50',extended_tpcds={'source_size_gb':25})
+    def test_skew_is_the_only_generation_knob_and_is_forwarded(self):
+        e = self.experiment(scale_factor=25, extended_tpcds={'skew':'skewed'})
+        self.assertEqual(json.loads(e.to_compose_env()['EXTENDED_TPCDS_OPTIONS'])['skew'],'skewed')
+        self.assertEqual(ExtendedTPCDSOptions().skew,'normal')
+        for value in ('calibrated', 'native', 'jcc_stress', ''):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError,'skew'):
+                ExtendedTPCDSOptions(skew=value)
+        for removed in ('profile', 'source_size_gb'):
+            with self.subTest(removed=removed), self.assertRaises(TypeError):
+                ExtendedTPCDSOptions(**{removed: 'native' if removed == 'profile' else 25})
+            with self.subTest(removed=removed), self.assertRaisesRegex(ValueError, 'removed'):
+                self.experiment(extended_tpcds={removed: 'calibrated' if removed == 'profile' else 25})
+        from handlers.oat_chart import _flat_inputs
+        historical = _flat_inputs({'inputs': {'workload': 'extended-tpcds', 'scale_factor': 25,
+                                              'extended_tpcds': {'profile': 'calibrated', 'source_size_gb': 25, 'mode': 'insertion'}}})
+        self.assertEqual((historical['scale_factor'], historical['extended_tpcds_mode'], historical['extended_tpcds_skew']), (25, 'insertion', 'normal'))
 
     def test_extended_source_reporting_uses_its_plan_and_retains_byte_measurements(self):
         from services.orchestrator import Orchestrator
-        e = self.experiment(scale_factor=25,extended_tpcds={'source_size_gb':25,'batches':4})
+        e = self.experiment(scale_factor=25,extended_tpcds={'batches':4})
         runner = Orchestrator.__new__(Orchestrator)
         runner._config = BenchmarkConfig(workload=e.workload, scale_factor=e.scale_factor,
                                          extended_tpcds=e.extended_tpcds, batch_1_pct=e.batch_1_pct,
@@ -190,7 +196,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         e = self.experiment()
         self.assertEqual(e.scale_factor,.01)
         self.assertEqual(e.engines,['duckdb','duckdb-openivm'])
-        self.assertEqual(e.to_dict()['extended_tpcds']['profile'],'native')
+        self.assertEqual(e.to_dict()['extended_tpcds']['skew'],'normal')
         self.assertEqual(json.loads(e.to_compose_env()['EXTENDED_TPCDS_OPTIONS'])['mode'],'mixed')
         original = parse_experiments_json('{"experiments":[{"scale_factor":3}]}')[0]
         self.assertEqual(original.workload,'standard')
@@ -243,7 +249,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
 
     def test_cache_identity_changes_for_every_workload_binding(self):
         keys=[]
-        for changes in [{},{'profile':'calibrated'},{'mode':'days'},{'seed':31},{'query_cohort':'hot'}, {'mutation_cohort':'cold'}]:
+        for changes in [{},{'skew':'skewed'},{'mode':'days'},{'seed':31},{'query_cohort':'hot'}, {'mutation_cohort':'cold'}]:
             c=BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],extended_tpcds=ExtendedTPCDSOptions(**changes),batch_2_pct='0',batch_3_pct='0')
             keys.append(workload_cache_key(c))
         self.assertEqual(len(set(keys)),len(keys))
@@ -403,7 +409,7 @@ if __name__=='__main__':unittest.main()
 class IVMDSNameTest(unittest.TestCase):
     def test_ivm_ds_and_extended_tpcds_parse_to_the_same_experiment(self):
         from models.experiments import parse_experiments_json
-        options = {'profile': 'calibrated', 'query_cohort': 'all'}
+        options = {'skew': 'skewed', 'query_cohort': 'all'}
         new, = parse_experiments_json(json.dumps({'experiments': [{'workload': 'ivm-ds', 'ivm_ds': options, 'engines': ['duckdb']}]}))
         old, = parse_experiments_json(json.dumps({'experiments': [{'workload': 'extended-tpcds', 'extended_tpcds': options, 'engines': ['duckdb']}]}))
         self.assertEqual(new.workload, 'extended-tpcds')

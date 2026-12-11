@@ -11,23 +11,23 @@ block and the internal module paths are still accepted. Results recorded before
 the arrival-time batches and maintenance-only timing (December 2026) are not
 comparable with current runs.
 
-**Refresh batches.** Insertion and mixed batches are the next slice of each event
-feed's timeline. They are not copies of existing rows. The planner orders each feed
-by event date, with a seeded tie-break, and loads the earliest share initially. It
-then replays later slices with their original physical IDs. Percentages share one
-unit, so `100/1/1` loads the earliest 100/102 of each feed, then two slices of 1/102.
+**Generator version 4 (December 2026).** Source data is now sized and shaped
+from the production dbt-insights predicate slices; see
+[Production-calibrated generation](#production-calibrated-generation-generator-version-4).
+The `profile` and `source_size_gb` options were removed and the only generation
+knob is `skew`. Every result section below that is dated before December 2026
+predates this redesign. Those sections are kept as history; their row counts,
+source sizes and timings do not describe the current dataset.
 
-The customer profile and preference histories and the engagement activity and
-product histories also receive new versions, as production change-event feeds
-update instance, machine and subscription attributes. Each batch retires the
-current version of `insert_pct`% of entities (`is_current=FALSE`) and inserts a
-successor. The successor's attribute rotates to the next value in its domain;
-its `effective_start` is the report date plus (batch - 1) hours. Batches
-therefore reach 72 of the 96 models, including six dimensions and nine staging
-models. In the dbt-insights Standard project at SF100, batch 2 reaches 56 of 96
-models, mostly dimensions, staging histories and intermediates. Every model
-stays incrementally maintained. RisingWave and Materialize apply the
-retirements as updates from the typed images.
+**Refresh batches.** Insertion and mixed batches are the next slice of one
+generated event timeline. Every source with arrivals is cut at the same instants:
+event feeds append, registry entries are born, and attribute histories receive
+new versions. The cutoffs are cumulative-share quantiles of the arrival times of
+in-window, benchmark-region events, so `100/1/0.01` gives batch 2 about 1% and
+batch 3 about 0.01% of that event volume. A new history version retires its
+predecessor with an `is_current=FALSE` update and is inserted with its original
+physical ID. Most new versions are re-stamps of unchanged attributes, as in
+production.
 
 **Timing.** `duration_s` is maintenance time only:
 
@@ -105,9 +105,12 @@ workloads' default policy intact.
 
 `experiments/ivm-ds-sf100.json` selects all ten engines serially, one
 repetition, insertion `100/1/0.01`, validation ON and 256 Spark shuffle
-partitions. The 100 GB target measures initial extended-source Parquet column
-chunks before compression. Shared source preparation runs once; each engine
-replays the same immutable plan and retains its state across the two refreshes.
+partitions. SF100 is the TPC-DS scale factor; the IVM-DS sources follow from it
+(about 1.07 billion raw rows, see
+[sizes](#production-calibrated-generation-generator-version-4)). Shared source
+preparation runs once; each engine replays the same immutable plan and retains
+its state across the two refreshes. Engine-run notes later in this section that
+are dated before December 2026 used the earlier generator.
 
 Engine setup, execution and validation errors are recorded and the next engine
 still runs. Shared OpenIVM build failures skip only engines that need that
@@ -150,6 +153,8 @@ Compose defaults of 32 cores / 120 GiB were overridden and are not the measured
 container allocations.
 
 ### Source-size contract and expansion audit (2026-11-10)
+
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
 
 The SF1/SF25/SF100 experiment files now set `extended_tpcds.source_size_gb` to
 1/25/100 respectively. This targets the **complete initial extended source
@@ -244,6 +249,8 @@ existing signed PPA setup are unchanged. The corrected sweep below completed
 image preparation and attempted all eight engines.
 
 ### Validated SF25 results (2026-11-12)
+
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
 
 [43073736234](https://github.com/mdrakiburrahman/ivm-bench/actions/runs/43073736234)
 passed DuckDB, DuckDB OpenIVM, Spark, Databricks Enzyme and Databricks OpenIVM.
@@ -395,6 +402,8 @@ The generator/API default remains `native`; setting `extended_tpcds.profile` to
 
 ### Calibrated-profile local check (2026-11-06)
 
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
+
 The experiment files now select the existing calibrated scenario. Generator v2
 also removes the shared-rank coupling between purchase eligibility and the
 optional fourth status observation. This changes source distributions; it is not
@@ -438,6 +447,8 @@ both reported profiles were rerun with identical 4 GB limits.
 
 ### Follow-up: bounded raw identity validation (2026-11-10)
 
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
+
 Raw sales-line identity validation now sorts the exact fixed-width encoding of
 (channel, order number, item surrogate key), using the same unsigned component
 bounds as generator v3. This replaces a global string `COUNT(DISTINCT)` while
@@ -460,6 +471,8 @@ a reliable overall time/RSS improvement. No broader preparation speedup is
 claimed for this follow-up.
 
 ### SF25 Spark OpenIVM: partial acceptance and tuning trial
+
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
 
 [Run 42235802869](https://github.com/mdrakiburrahman/ivm-bench/actions/runs/42235802869)
 tested `af9d087`, calibrated SF25, Spark OpenIVM only, insertion 100/1/0.01 and
@@ -493,6 +506,8 @@ are unchanged. This is an unproven tuning trial intended to reduce per-task
 aggregation state. It must be validated and measured before claiming a speedup.
 
 ### Preparation pipeline, generator version 3 (2026-11-06)
+
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
 
 The four follow-up optimizations preserve the 96 SQL models and their dependency
 shape, initial business rows, source cardinalities and calibrated distributions:
@@ -556,6 +571,8 @@ preparation changes do not claim to establish that match.
 
 ### Preparation cost reduction (2026-11-06)
 
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
+
 Historical comparison for `f93e4e2`, before generator version 3.
 
 
@@ -610,6 +627,137 @@ OpenIVM correctness failures remain visible and fail the OAT experiment.
 The [recorded SF 0.01 validation](../src/workloads/extended-tpcds/validation/sf001.json)
 contains source statistics and all 96 intermediate/output counts for each profile.
 
+## Production-calibrated generation (generator version 4)
+
+The generator reproduces the production dbt-insights predicate slices. TPC-DS
+supplies the vocabulary (customer and item identifiers, the calendar and the
+price catalog) and the scale. Every population is its production SF100 count
+times `f = L(SF) / L(100)`, where `L` counts store, catalog and web sales lines
+and `L(100) = 503,995,326`. There is no other size knob: the TPC-DS scale factor
+is the IVM-DS scale factor. Targets live in the `generation` section of
+[profiles.json](../src/workloads/extended-tpcds/profiles.json).
+
+**Sizes.** At SF100 the sources hold about 1.07 billion raw rows (about 115 GB
+uncompressed) and 56.5 million staged rows. SF1000 is about 10.7 billion raw rows
+(about 1.15 TB). Small scale factors keep structural minimums in the benchmark
+region (for example 30 engagements, 3 purchase relationships and one billed
+engagement), so tiny fixtures still reach every model.
+
+**Region selectivity.** Rows carry a region: `r00` is the benchmark region and
+`r01`..`r39` are filler regions holding 97.5% of the raw rows, with geometrically
+decaying weights. The 14 regionized staging models keep `region_partition =
+'__REGION__'` (or `region` for receipts and secondary observations), rendered by
+`pipeline.render_model` from `benchmark_region` in the source configuration, as
+production keeps one region. Filler entities have their own identifiers and
+paths and never join into benchmark rows. Within the benchmark region, events
+before the 365-day window and superseded history versions are generated for
+real, so staging keeps about 1–2.5% of each regionized source. Account tables
+have no region and are staged whole. Two dimension whitelists widen to the
+retail renames of production's `valid_editions()` (7 tiers) and
+`valid_versions()` (V1–V10).
+
+**Entities.** Container customers (1,128 at SF100) host every engagement, and an
+engagement inherits its container's account and household cohort. Quotas are
+exact counts, not Bernoulli draws: 1.06% of live engagements are purchase
+relationships, 273 billed and 141 assessed at SF100. Attribute histories keep
+two base versions per key (`metadata_versions = 2`); the registry is mostly one
+version per key (0.4% two, one hot key with 94). Event densities, in-window
+fractions, ingestion lag (median 17,000 s), lognormal usage weights (sigma 0.8),
+the capacity correlation (about −0.39) and the Modern/Legacy account usage quotas
+follow the production profile. All draws are MD5-seeded, so the dataset is
+identical across DuckDB versions and input order.
+
+**Skew.** `skew` is the only generation option:
+
+| `skew` | Largest owner-account share in the benchmark region | Containers |
+| --- | --- | --- |
+| `normal` (default) | 25% (Zipf) | Zipf, top share 24.27% |
+| `skewed` | 74.74%, as in production | Explicit top six shares, uniform tail |
+
+**Timeline and batches.** One event timeline is generated. Event feeds arrive
+uniformly up to the end of the report day: ingestion time is the arrival and the
+business event precedes it by the ingestion lag. Attribute histories churn at
+production rates per day (1% for the five engagement histories, 0.4% customer
+profile and preference, 1.2% policy, 0.1% account profile) during the last week,
+and 98.5% of new versions are re-stamps of unchanged attributes. Registry entries
+arrive at their birth. `mutations.plan` slices this timeline at common cutoffs, as
+described under [Mutation modes](#mutation-modes-and-batch-replay).
+
+Removed options: `profile` (`native`, `calibrated`, `jcc_stress`) and
+`source_size_gb`. Experiments that still set them are rejected with an error;
+charts of historical results ignore them. The preparation recipe is version 11
+and generator version 4, so earlier source caches are not reused.
+
+### Local SF10 check (December 2026)
+
+One local run on DuckDB 2.0.1 (8 threads, 9 GB DuckDB memory) used TPC-DS SF10
+(`f = 0.1000`), seed 17, the default report date (2003-01-13, the last sale)
+and insertion `100/1/0.01`. Times are single laptop observations: generation
+345 s, planning and Parquet export 257 s. The first cutoff fell 2.6 days and the
+second 33 minutes before the end of the timeline. The table shows raw rows,
+rows that pass the staging predicate, and the rows that batches 2 and 3 add.
+Updates retire superseded versions (`is_current=FALSE`); batch counts are raw,
+with the benchmark-region share in parentheses.
+
+| Source | Raw b1 | Staged b1 | Selectivity | Batch 2 insert / retire | Batch 3 insert / retire |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| customer status events | 64,211,845 | 1,043,706 | 1.63% | 429,200 (10,667) | 4,303 (109) |
+| customer profile history | 13,005,237 | 160,319 | 1.23% | 98,385 / 66,468 (2,397 / 1,685) | 826 / 564 |
+| customer preference history | 13,004,126 | 160,319 | 1.23% | 98,436 / 66,514 | 853 / 591 |
+| entity registry | 8,214,553 | 205,400 | 2.50% | 20,112 (462) | 155 (1) |
+| secondary observations | 8,206,893 | 147,920 | 1.80% | 49,289 (1,254) | 430 (10) |
+| account profile | 3,779,741 | 1,883,290 | current only | 4,926 / 4,926 | 44 / 44 |
+| engagement status events | 2,654,899 | 51,810 | 1.95% | 18,659 (429) | 196 (6) |
+| account household | 1,883,290 | 1,883,290 | 100% | 0 | 0 |
+| purchase usage events | 1,582,337 | 15,661 | 0.99% | 5,675 (134) | 0 |
+| purchase receipt events | 1,488,997 | 14,742 | 0.99% | 5,357 (127) | 37 (1) |
+| each engagement history (5) | ~1,143,000 | 13,810 | 1.21% | ~15,250 / ~14,300 (~370 / ~350) | ~135 / ~130 |
+| customer policy history | 9,840 | 125 | 1.27% | 141 / 141 (4 / 4) | 0 |
+| calendar / price catalog | 73,049 / 1,436 | same | 100% | 0 | 0 |
+
+Staged rows match the production slice times `f` within 1.5% for every source.
+The observed reference metrics in the benchmark region were 3.76 status events
+per registry key (target 3.74), 20.1 customer-status rows per engagement-status
+row (20.3), 1.06% purchase relationships (1.06%), a 24.1% largest container
+(24.3%) and 1.004 registry rows per key (1.004). The largest owner-account share
+was 27.3% under `normal` and 74.3% under `skewed` (production 74.7%).
+
+Replaying the plan and recomputing all 96 models after each batch, batch 2
+changed 63 models and batch 3 changed 25 (row-level `EXCEPT ALL` both ways). The
+daily point-in-time models are empty after batch 1 and gain their first row in
+batch 2. `skewed` produced the same staged source rows and the same 63/25 changed
+models; its effect is on amplification and account-keyed facts:
+
+| Model (SF10) | b1 `normal` | b1 `skewed` | b2 change `normal` | b2 change `skewed` |
+| --- | ---: | ---: | ---: | ---: |
+| int_target_engagements | 146 | 146 | 0 | 0 |
+| int_hist_eligible_status | 527 | 534 | +1 | +1 |
+| int_hist_active_candidates_28d | 13,965 | 14,161 | +1 | +1 |
+| int_engagement_effective_units | 13,801 | 13,801 | +5,500 / −5,491 | +12,698 / −12,689 |
+| int_engagement_status_transaction | 51,375 | 51,375 | +21,006 / −20,577 | +47,568 / −47,139 |
+| int_customer_status_transaction | 1,032,930 | 1,032,930 | +11,183 / −516 | +11,183 / −516 |
+| fact_engagement_status_monthly_snapshot | 1,077 | 389 | +104 / −96 | +61 / −57 |
+| fact_customer_status_monthly_snapshot | 35,469 | 18,139 | +32,834 / −32,688 | +1,686 / −1,603 |
+| fact_engagement_status_channel_eligibility_28d_rolling_hist_12m | 23,187 | 12,746 | +3 | +3 |
+| fact_channel_eligible_units_hist_12m | 2,014 | 347 | 0 | 0 |
+| fact_purchase_quantity_monthly_snapshot | 442 | 442 | +31 / −31 | +31 / −31 |
+| dim_household | 821,500 | 821,500 | +2,622 / −2,622 | +2,611 / −2,611 |
+
+`int_engagement_effective_units` and `int_engagement_status_transaction` rewrite
+40% (`normal`) and 92% (`skewed`) of their rows for a 1% batch: one container's
+re-stamp re-enriches every engagement it hosts. This amplification is in the
+unchanged production SQL.
+
+A regeneration after the final correlation tuning reproduced every raw, staged and
+batch row count above exactly. It measured a parent capacity/limit correlation of
+0.977 (target 0.977), a capacity fallback fraction of 7.2e-5 (8.0e-5), 1.106
+policy rows per container (1.106), and registry fanout p99 of 1 and maximum of 94
+(1 and 94). The reported/allocated units correlation is −0.61 against −0.39.
+The expected value at this coupling is −0.39, but at SF10 the correlation rests on
+about 134 purchase engagements, of which only about two have non-default
+allocated units, so it is noisy.
+
+
 ## Run the standalone workload
 
 Use Python 3.10 or newer and the pinned DuckDB package:
@@ -639,16 +787,18 @@ omitted provenance fields are reported as unknown, rather than inferred from siz
 ```bash
 /tmp/extended-tpcds-env/bin/python src/workloads/extended-tpcds/generate.py \
   --input-db base.duckdb --output-db extended.duckdb \
-  --profile jcc_stress --seed 17 --report-date 2002-12-31 \
+  --skew normal --seed 17 --report-date 2002-12-31 \
   --base-scale-factor 0.01 --base-generator 'DuckDB tpcds extension 1.2.1'
 /tmp/extended-tpcds-env/bin/python src/workloads/extended-tpcds/pipeline.py \
   --database extended.duckdb --all-models
 ```
 
 The output path must be new. Preparation attaches the input read-only and stores
-normalized purchases, counted quarantine rows, extension tables and configuration
-in the new database. A sibling `.generation.json` records assignments, input row
-counts/checksums, achieved statistics and calibration scope. Model execution writes
+the generator's entity tables (`xt_*`), the 18 extension sources and the
+configuration in the new database. Without `--report-date`, the window ends on
+the date of the last TPC-DS sale. A sibling `.generation.json` records the
+populations, input row counts/checksums, raw and staged rows per source, staging
+selectivity and the observed value of every reference target. Model execution writes
 a sibling `.all.pipeline.json` with per-model row counts, build durations and
 validation results. Row-count scans run outside the recorded build durations;
 these local durations are diagnostic, not a controlled engine comparison.
@@ -693,17 +843,17 @@ retain their prescribed ordering and percentage semantics. Export does not
 globally sort wide rows by physical IDs. Generator v3 changes the initial
 physical-ID encoding and therefore seeded refresh selections, while preserving
 initial business payloads, row counts, schemas and model SQL, as described above.
-At SF25 the native profile still represents about 2.16 billion source rows, so
-SF25 must not be interpreted as a 25 GB cap on this extended workload.
+Source size is set by the TPC-DS scale factor alone; there is no separate
+source-size target.
 
 | Mode | Changes after initial construction |
 | --- | --- |
-| `insertion` | The next time slice of each event feed arrives with its original physical IDs |
+| `insertion` | The next arrival-time slice of every timeline source arrives with its original physical IDs; superseded history versions are retired |
 | `updates` | Existing rows change quantity, assessment, parent state, capacity, channel status or offer attributes |
 | `deletes` | Existing event rows and current metadata rows are removed, exercising retraction and fallback joins |
-| `days` | Previously withheld event rows arrive one calendar day per batch, preserving their original IDs and timestamps |
+| `days` | Withheld arrivals are released one calendar day per batch (midnight cutoffs), preserving their original IDs and timestamps |
 | `repeated_insertions` | The same selected payloads are inserted each round with new physical IDs; business keys and timestamps repeat |
-| `mixed` | Disjoint updates and deletes affect existing rows, followed by the next arrival slice |
+| `mixed` | Disjoint updates and deletes affect existing rows, then superseded versions are retired and the next arrival slice is inserted |
 
 Construct a three-batch mixed-DML run and check all 96 models after each batch:
 
@@ -718,12 +868,14 @@ Construct a three-batch mixed-DML run and check all 96 models after each batch:
 
 Both output directories must be new. `--batches` includes initial construction and
 can exceed three. For daily arrivals, use `--mode days --days 7`: the initial state
-contains event rows before the seven-day interval ending on the fixed report
-date, and the next seven batches release that interval one day at a time. Empty
-arrival days are retained as batches. Metadata, registry, catalog and calendar
-inputs are loaded upfront. Future event rows beyond the report date are excluded
-from the daily scenario. Optional update/delete percentages can accompany days;
-an insert percentage cannot override the event-date partition.
+contains every row that arrived before the seven-day interval ending on the fixed
+report date, and the next seven batches release one day each. The last batch
+also carries arrivals after the report date (ingestion lag and receipts can land
+after midnight). Empty arrival days are retained as batches. All timeline
+sources, including registry entries and attribute histories, follow the same
+daily cutoffs; calendar, price catalog and account-household inputs are static.
+Optional update/delete percentages can accompany days; an insert percentage
+cannot override the daily partition.
 
 For repeated insertions, use `--mode repeated_insertions --batches 10 --insert-pct 1`.
 Repeated insertions are declared synthetic copies of generated feed rows. They
@@ -731,13 +883,20 @@ test multiplicity and deduplication. Ordinary insertions withhold the end of eac
 feed's timeline, so no row is duplicated. Original TPC-DS remains unchanged. Repeated source-image delivery with the same physical
 IDs is a retry scenario and is rejected, rather than counted as another insertion.
 
-The five independently arriving feeds are purchase usage, engagement status,
-customer status, receipts and secondary observations. For insertion and mixed
-plans, the initial and insert percentages divide each feed's arrival order
-(cumulative share = (initial + inserted so far) / (initial + all inserts)). With a
-mutation cohort, only that cohort's events are withheld; other households load
-their whole history initially. Repeated insertions instead take a hash-bucket
-fraction of the frozen feed pool. Static metadata is loaded in full. Update/delete percentages sample existing rows in nine mutable sources,
+Every generated row has an arrival time: ingestion time for the two status
+feeds, purchase time for usage, receipt time, observation time, and
+`effective_start` for the registry and the nine attribute histories. For
+insertion and mixed plans the cutoffs are the quantiles, at cumulative share
+(initial + inserted so far) / (initial + all inserts), of the arrival times of
+the in-window, benchmark-region rows of the five event feeds. Every timeline
+source is cut at those instants. The initial image holds every row that arrived
+by the first cutoff, with `is_current` as of that cutoff. Each batch first retires
+the versions superseded within its window (UPDATE `is_current=FALSE` with before
+and after images and `"assignment": "is_current=FALSE"`), then inserts the
+arrivals with their as-of-window `is_current`. Replaying every batch reproduces
+the generated final state exactly. With a mutation cohort, only that cohort's
+rows arrive later; other households load their final state initially. Repeated
+insertions instead take a hash-bucket fraction of the frozen event-feed pool. Update/delete percentages sample existing rows in nine mutable sources,
 using only current rows for metadata histories. Actual affected row counts are
 recorded per source and operation. The two mutation buckets are disjoint and their
 percentages must sum to at most 100. Fractional percentages are supported.
@@ -766,7 +925,7 @@ This imports batch settings for standalone replay. The OAT integration below
 uses the same settings and row-image contract directly.
 
 Mutation binding (`mutations.py --mutation-cohort hot|cold`) and query binding
-(`benchmark.py --cohort hot|cold`) are independent. A plan records its profile,
+(`benchmark.py --cohort hot|cold`) are independent. A plan records its skew,
 source configuration, schedule, seed and mutation binding. Updates carry
 before/after images, deletions carry before images, and insertions carry after
 images. Adapters must honor batch ordering and update/delete-before-insert order;
@@ -786,12 +945,14 @@ validation. These are diagnostic
 full-recomputation runs, rather than incremental-engine timings.
 
 The [recorded mode validation](../src/workloads/extended-tpcds/validation/modes-sf001.json)
-covers eight real SF 0.01 scenarios and 17 snapshots: mixed DML checks all 96 models
-on each profile, and the other five modes check the 50-model pilot closure on the
-stress profile. All 1,126 model comparisons matched. Small-input tests cover all
-96 models for every mode after every batch, plus atomicity and cohort isolation.
+predates generator version 4 (eight SF 0.01 scenarios, 1,126 matching model
+comparisons on the old profiles). Small-input tests cover all 96 models for every
+mode after every batch, exact final-state replay of arrival plans, plus atomicity
+and cohort isolation.
 
 ## OAT integration and current engine results
+
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
 
 Use the checked-in [mixed-DML smoke experiment](../src/containers/benchmark-server/experiments/ivm-ds-smoke.json)
 through the existing entry point:
@@ -979,9 +1140,10 @@ flowchart LR
 
 ## Retail entities and ownership
 
-Use a customer-item engagement as the repeatedly observed entity. Multiple
-orders for the same engagement provide observations over time. This makes the
-ranking operations substantive; ranking by a unique sales line would not.
+Use a customer-item engagement as the repeatedly observed entity. Each engagement
+receives repeated status events and observations over time (3.74 status events
+per keyed engagement at production density). This makes the ranking operations
+substantive; ranking by a unique sales line would not.
 
 Keep business engagement IDs distinct from registry keys. A registry key identifies
 a registration incarnation; several registry keys may refer to the same business
@@ -989,19 +1151,19 @@ engagement. Historical snapshot ranking partitions by registry key, while monthl
 status ranking partitions by business engagement ID. Physical registry history
 rows have their own unique row IDs and may repeat a registry key before staging
 deduplication. The cardinality utility takes registry keys as its entity identity.
-The current generator creates one registration incarnation per engagement, with
-two physical registry versions by default. Multiple incarnations remain a future
+The current generator creates one registration incarnation per engagement, mostly
+with one physical registry version (production's 1.003 rows per key). Multiple incarnations remain a future
 scenario; the separate identity columns retain that distinction in the queries.
 
 | Insights role | Retail interpretation | Origin and identity |
 | --- | --- | --- |
-| Instance | Customer-item engagement | Extension key `(account_id, i_item_id)` |
-| Machine | Customer profile | TPC-DS `c_customer_id` |
-| Subscription | Purchasing or loyalty account | Generated account, owning one customer |
+| Instance | Customer-item engagement | Path from the owning account, `i_item_id`, region and replica |
+| Machine | Customer profile; container customers host engagements | TPC-DS `c_customer_id`, region and replica |
+| Subscription | Purchasing or loyalty account | Generated account; customers draw an owner from the `skew` distribution |
 | Tenant | Loyalty household | Generated household with several accounts |
 | Customer reporting identity | Household reporting identity | Generated household identifier |
 | Meter | Product price catalog entry | TPC-DS item business ID and generated price metadata |
-| Databases attached to instance | Order lines attached to engagement | Registry children derived from sales line identities |
+| Databases attached to instance | Order lines attached to engagement | Generated registry children (164,809 at SF100) |
 | Three migration targets | Store, catalog and web eligibility | Generated, nullable channel assessments |
 
 Households are explicit extension records. TPC-DS `household_demographics`
@@ -1009,23 +1171,14 @@ describes demographic categories, not individual households, and must not be
 used as a household identity. Accounts and households also prevent the ownership
 fallback queries from collapsing into repeated joins on the same customer key.
 
-Normalize `store_sales`, `catalog_sales` and `web_sales` to a common purchase
-event schema. Use the purchasing customer (`ss_customer_sk`, `cs_bill_customer_sk`,
-`ws_bill_customer_sk`) and resolve item surrogate keys to `i_item_id`. Preserve
-the original channel, order identifier and item surrogate key as the stable
-source-line identity. Resolve customer IDs through `customer`; do not substitute
-recipient customers in the catalog and web channels.
+Generator version 4 no longer normalizes the sales tables into purchase events.
+Sales lines set the scale (`f`); customer and item business IDs name customers
+and engagements; the calendar and price catalog come from `date_dim` and
+`item`. Paths carry the region and a replica number when a population exceeds
+the TPC-DS vocabulary.
 
-Preserve sales with nullable customer or date references through explicit unknown
-members or a counted quarantine contract. Never silently discard them during
-normalization. Preserve original decimal prices; generated capacity and demand
-measures have separate columns and documented units.
-When a purchase time lookup is missing, use midnight on its known sale date.
-This declared timestamp assumption differs from missing-date quarantine; the
-current statistics do not separately count missing time references.
-
-Raw TPC-DS remains reproducible and separately addressable. Native and calibrated
-working datasets live in different namespaces and have different cache identities.
+Raw TPC-DS remains reproducible and separately addressable; the `normal` and
+`skewed` datasets have different cache identities.
 TPC-DS inventory can be used in later scenarios, but its weekly observations and
 small warehouse dimension do not drive this engagement pipeline.
 
@@ -1061,56 +1214,36 @@ seed. Production rows and original seed CSVs are not inputs to the extension.
 
 ## Data profiles and join crossing correlations
 
-[profiles.json](../src/workloads/extended-tpcds/profiles.json) separates measured
-reference statistics from generation settings and future experiment requirements. No production intermediate
-count is treated as known. The three profiles serve different experiments:
+[profiles.json](../src/workloads/extended-tpcds/profiles.json) holds the measured
+production reference statistics and, in its `generation` section, every target
+the generator uses. The `native`, `calibrated` and `jcc_stress` profiles of
+generator versions 1–3 were removed; one generator now targets production, and
+the `skew` option (above) is its only scenario knob.
 
-| Profile | TPC-DS working data | Metadata and purpose |
-| --- | --- | --- |
-| `native` | Unmodified generated rows | Necessary extension metadata, without injected skew; control workload |
-| `calibrated` | Unmodified generated rows | Synthetic status density and three metadata probability targets |
-| `jcc_stress` | Unmodified generated rows | Status observations reassigned to hot engagements; a chosen correlation stress scenario |
+`generate.statistics` reports, for every reference metric, the observed value
+in the benchmark region next to its target, plus raw rows, staged rows and
+staging selectivity for each source. Metrics the generated data cannot express
+(for example raw registry fanout tails) report `null` rather than a fabricated
+value. Joint distributions that production does not identify remain
+assumptions; the most important ones are listed in the calibration spec:
+uniform event times within the window except for one usage burst month, a
+1.5% attribute-change probability for new versions, and re-stamped account
+profiles.
 
-The implemented calibration targets are status events per registry key, purchase
-relationship frequency in current capacity metadata, and store/catalog/web
-assessment non-null probabilities. Calibrated status dates are seeded uniformly
-over the 365 days ending on the report date, at 14:00. Each engagement receives
-three or four observations to match the reference mean. This is an assumed
-temporal distribution; it does not reconstruct production history. Metadata
-probabilities are sampled independently of event eligibility and therefore do not
-establish event-level production selectivity. Finite-population deviations are
-reported, including separate store and catalog achieved fractions.
-
-Since generator version 2, the optional fourth observation is assigned with a separately
-seeded hash threshold instead of reusing the eligibility rank prefix. The global
-density matches the target in expectation; finite-population deviations are
-reported. This avoids forcing every eligible entity to have four observations.
-
-The remaining nine reference metrics, including volume ratios, fanout tails and
-numeric correlations, are unimplemented targets. Generation artifacts mark these
-as unimplemented and leave their observed calibration values null. Generated
-numeric formulas currently create their own correlations, which must not be
-presented as calibrated to the reference correlations.
-
-Current chosen defaults are two accounts per customer, up to two known customers per household,
-two metadata versions, and omission of primary capacity metadata for every tenth
-engagement to exercise the observation/receipt fallback joins. Unknown customers
-belong to an explicit unknown household outside hot/cold cohorts. Household
-cohorts follow a seeded customer ordering; ties in cohort size depend on the number
-of households. In native and stress profiles, channel assessment non-null
-probability is 0.75 and every engagement has a purchase relationship. These are
-chosen scenario settings, not measurements from the production seed.
+Hot and cold household cohorts split households by parity of the household
+number; engagements inherit their container's cohort. Under `skew: skewed` the
+largest owner account carries 74.7% of the benchmark region's customers, so the
+same cohort predicate selects very different downstream work.
 
 JCC-H correlates hot foreign keys with predicates across joins and provides normal
 and skewed bindings for the same query templates. Adopt that experimental pattern,
 without claiming that the resulting workload reproduces production. For example:
 
 1. Assign equally sized hot and cold household cohorts using a seeded permutation.
-2. In the stress profile, assign 25% of engagement observations to five hot
-   engagements owned by households in the hot cohort. Select hot engagements with
-   primary capacity metadata and active parents so the injected fanout survives
-   eligibility filtering. This is a chosen stress
-   setting, not a statistic inferred from Insights.
+2. Concentrate ownership with `skew: skewed` (production's 74.7% largest-owner
+   share) and compare with `normal` (25%). Generator versions 1–3 instead
+   reassigned 25% of observations to five hot engagements (`jcc_stress`); that
+   profile was removed.
 3. Give the cohorts comparable household-row frequencies and report both
    household selectivity and observation selectivity. The same household predicate
    can then select very different amounts of downstream work.
@@ -1135,7 +1268,7 @@ Before timing a dataset, emit an achieved-statistics report: physical and busine
 key counts, rows per entity, full/staging row counts, predicate selectivity, missing
 references, raw and post-deduplication fanout, versions per key, candidate expansion,
 group counts and hot-key shares. Record the generator version, TPC-DS version,
-base scale factor, extension seed, profile, bindings and every transformation.
+base scale factor, extension seed, skew, bindings and every transformation.
 Failed calibration must be visible, not reported as successful fidelity.
 
 ## Cardinality contracts
@@ -1150,7 +1283,9 @@ dates whose width-`W` window includes `d`. Then candidate rows are exactly
 `sum_d N_eligible(d) * m_W(d)`, including duplicate event rows. For consecutive
 report dates `m_W(d) <= W`, so candidate rows are at most `W * N_eligible`.
 
-The SF 0.01 stress run demonstrates why a single scale multiplier is insufficient.
+The SF 0.01 stress run below predates generator version 4 (it used the removed
+`jcc_stress` profile) but still demonstrates why a single scale multiplier is
+insufficient.
 The same templates and metadata include 250 hot and 251 cold households, with
 these measured counts at seed 17 and report date 2002-12-31:
 
@@ -1298,6 +1433,8 @@ open.
   project uses a frozen report date of 2025-11-03.
 
 ## All-engine integration work (2026-10-30)
+
+> **Predates generator version 4.** Kept as history: the dataset, sizes and timings below come from the earlier `profile`/`source_size_gb` generator and do not describe current runs.
 
 ### Separate Databricks benchmarks
 

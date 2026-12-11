@@ -13,7 +13,8 @@
   "bindings": {
     "__REPORT_DATE__": "frozen ISO date from xt_run",
     "__history_months__": "positive integer from xt_run",
-    "__COHORT__": "all/hot/cold in eligible engagement branch only"
+    "__COHORT__": "all/hot/cold in eligible engagement branch only",
+    "__REGION__": "benchmark region from xt_run (default r00); the production region predicate on the 14 regionized staging sources"
   },
   "intentional_changes": [
     "Retail entities, metadata content, channel labels, JSON paths, child registry path parsing and account offer categories replace the original domain.",
@@ -28,7 +29,8 @@
     "Equal-valued effective-unit candidates prefer parent capacity, then engagement units, then receipt units, retaining the leading coalesced-value ranking.",
     "Equal-time parent state observations use customer_status descending, null last; inactive wins over active when timestamps tie.",
     "Nullable household joins use IS NOT DISTINCT FROM, preserving null and bag semantics while enabling DuckDB hash joins.",
-    "Monthly engagement effective-unit contributions use DECIMAL(28,10) before SUM, then round half away from zero before integer conversion. The explicit ten-digit fractional precision prevents floating-point reduction order from changing integer results at half-unit boundaries."
+    "Monthly engagement effective-unit contributions use DECIMAL(28,10) before SUM, then round half away from zero before integer conversion. The explicit ten-digit fractional precision prevents floating-point reduction order from changing integer results at half-unit boundaries.",
+    "Staging keeps one benchmark region, as production keeps region_partition = 'centraluseuap'; product tier and version whitelists list the retail renames of valid_editions() and valid_versions()."
   ],
   "preserved": [
     "96 materialized roles and dependency graph, including logical metadata barrier",

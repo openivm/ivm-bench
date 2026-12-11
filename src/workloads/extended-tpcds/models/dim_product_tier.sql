@@ -11,7 +11,7 @@ WITH editions_deduped AS (
     WHERE
       NOT product_tier IS NULL
       AND product_tier <> 'UNKNOWN'
-      AND product_tier IN ('BASIC', 'STANDARD', 'PREMIUM')
+      AND product_tier IN ('BASIC', 'STANDARD', 'PREMIUM', 'EXPRESS', 'ONLINE', 'EVALUATION')
   ) AS combined
 ), ranked AS (
   SELECT

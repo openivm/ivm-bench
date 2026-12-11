@@ -208,9 +208,13 @@ def is_cloud_engine(name: str) -> bool:
     return name in CLOUD_ENGINES
 
 
+# Options of the pre-December-2026 generator, rejected in new experiments.
+RETIRED_IVM_DS_OPTIONS = ("profile", "source_size_gb")
+
+
 @dataclass
 class ExtendedTPCDSOptions:
-    profile: str = "native"
+    skew: str = "normal"  # owner-account concentration: normal (top 25%) or skewed (production 74.7%)
     mode: str = "mixed"
     seed: int = 17
     report_date: str = "2002-12-31"
@@ -222,14 +226,13 @@ class ExtendedTPCDSOptions:
     fallback_policy: str = "table"  # rejected CREATE MV may use an explicit table fallback
     statement_timeout_s: float = 300.0
     validation_timeout_s: float = 14400.0
-    source_size_gb: Optional[float] = None  # initial Parquet bytes before compression, decimal GB
     databricks_require_serverless: bool = False
 
     def __post_init__(self):
         if type(self.databricks_require_serverless) is not bool:
             raise ValueError('databricks_require_serverless must be a boolean')
-        if self.profile not in ("native", "calibrated", "jcc_stress"):
-            raise ValueError("unknown Extended TPC-DS profile")
+        if self.skew not in ("normal", "skewed"):
+            raise ValueError("IVM-DS skew must be normal or skewed")
         if self.mode not in ("insertion", "updates", "deletes", "days", "repeated_insertions", "mixed"):
             raise ValueError("unknown Extended TPC-DS mode")
         if any(type(value) is not int or value < 1 for value in (self.history_months, self.batches, self.days)):
@@ -246,12 +249,6 @@ class ExtendedTPCDSOptions:
         if (isinstance(self.validation_timeout_s,bool) or not isinstance(self.validation_timeout_s,(int,float))
                 or not math.isfinite(self.validation_timeout_s) or self.validation_timeout_s <= 0):
             raise ValueError("validation timeout must be positive and finite")
-        if self.source_size_gb is not None:
-            if (isinstance(self.source_size_gb, bool) or not isinstance(self.source_size_gb, (int, float))
-                    or not math.isfinite(self.source_size_gb) or self.source_size_gb <= 0):
-                raise ValueError("source_size_gb must be positive and finite")
-            if self.mode == "days":
-                raise ValueError("source_size_gb requires a complete initial snapshot")
 
     @property
     def batch_count(self):
@@ -339,8 +336,6 @@ class BenchmarkConfig:
                 initial = Decimal(str(self.batch_1_pct))
                 if not initial.is_finite() or not 0 <= initial <= 100:
                     raise ValueError("initial percentage must be finite and between 0 and 100")
-                if self.extended_tpcds.source_size_gb is not None and initial != 100:
-                    raise ValueError("source_size_gb requires a complete initial snapshot")
                 for step in self.extended_tpcds.steps(self):
                     insert, update, delete = [Decimal(str(step[key])) for key in ("insert_pct", "update_pct", "delete_pct")]
                     if any(not value.is_finite() or not 0 <= value <= 100 for value in (insert,update,delete)) or update+delete > 100:

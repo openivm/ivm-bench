@@ -57,7 +57,7 @@ RESULTS_CSV_FIELDS = (
     "scale_factor",
     "batch_2_days",
     "workload",
-    "workload_profile",
+    "workload_skew",
     "workload_mode",
     "query_cohort",
     "mutation_cohort",
@@ -759,7 +759,7 @@ def generate_results_csv(state: Dict[str, Any]) -> str:
                             "scale_factor", experiment.get("scale_factor", "")
                         ),
                         "batch_2_days": inputs.get("batch_2_days", ""),
-                        "workload_profile": (inputs.get("extended_tpcds") or {}).get("profile", "") if inputs.get("workload") == "extended-tpcds" else "",
+                        "workload_skew": (inputs.get("extended_tpcds") or {}).get("skew", "") if inputs.get("workload") == "extended-tpcds" else "",
                         "workload_mode": (inputs.get("extended_tpcds") or {}).get("mode", "") if inputs.get("workload") == "extended-tpcds" else "",
                         "query_cohort": (inputs.get("extended_tpcds") or {}).get("query_cohort", ""),
                         "mutation_cohort": (inputs.get("extended_tpcds") or {}).get("mutation_cohort", ""),

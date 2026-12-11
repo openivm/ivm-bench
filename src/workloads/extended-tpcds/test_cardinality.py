@@ -104,13 +104,15 @@ class CardinalityTests(unittest.TestCase):
             self.assertTrue(row["cardinality_rule"])
             self.assertGreaterEqual(int(row["original_seed_rows"]), 1)
 
-    def test_stress_settings_are_labeled_as_assumptions(self):
+    def test_generation_has_one_skew_knob_and_production_sizes(self):
         profiles = json.loads((HERE / "profiles.json").read_text())
-        stress = profiles["profiles"]["jcc_stress"]
-        self.assertEqual(stress["origin"], "chosen_stress_scenario")
-        self.assertEqual(stress["hot_keys"], 5)
-        self.assertEqual(stress["hot_event_share"], 0.25)
-        self.assertEqual(profiles["profiles"]["native"]["transform_base_rows"], False)
+        self.assertNotIn("profiles", profiles)
+        generation = profiles["generation"]
+        self.assertEqual(set(generation["skew"]), {"normal", "skewed"})
+        self.assertEqual(generation["skew"]["normal"]["largest_owner_share"], 0.25)
+        self.assertEqual(generation["skew"]["skewed"]["largest_owner_share"], 0.7474)
+        self.assertEqual(generation["benchmark_share"], 0.025)
+        self.assertEqual(generation["sales_lines_sf100"], 503995326)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,6 @@
       "batch_3_update_pct": "1",
       "batch_3_delete_pct": "1",
       "ivm_ds": {
-        "profile": "native",
         "mode": "mixed",
         "report_date": "2002-12-31",
         "batches": 3,

@@ -1,12 +1,9 @@
 """Execute the workload over small TPC-DS-shaped inputs, without downloads."""
 
 import json
-import hashlib
-import math
 import tempfile
 import unittest
-from decimal import Decimal
-from datetime import date, datetime, timedelta
+from datetime import date
 
 import duckdb
 
@@ -48,7 +45,7 @@ class WorkloadTests(unittest.TestCase):
             'max_temp_directory_size':'1GB',
         }) as connection:
             identities = ["md5(n::VARCHAR)::UUID",
-                          "('0000'||"+generate.purchase_identity("'store'",'n//2','n%2+1')+")::UUID"]
+                          "('0000'||"+generate.row_identity(2,'n//2','n%2+1')+")::UUID"]
             for identity in identities:
                 with self.subTest(identity=identity):
                     counts = generate.key_counts(connection, f"""SELECT {identity} AS key FROM (
@@ -72,57 +69,67 @@ class WorkloadTests(unittest.TestCase):
                 with self.subTest(components=(family,ordinal,suffix)), self.assertRaises(duckdb.Error):
                     connection.execute('SELECT '+generate.row_identity(family,ordinal,suffix)).fetchone()
 
-    def test_normalized_line_identity_validation_rejects_duplicates_and_null_components(self):
-        for fault in ('duplicate','null_order','null_item'):
-            with self.subTest(fault=fault), fixture() as connection:
-                if fault=='duplicate':
-                    connection.execute('INSERT INTO base.store_sales SELECT * FROM base.store_sales LIMIT 1')
-                elif fault=='null_order':
-                    connection.execute('UPDATE base.store_sales SET ss_ticket_number=NULL WHERE ss_ticket_number=0')
-                else:
-                    connection.execute('UPDATE base.store_sales SET ss_item_sk=NULL WHERE ss_ticket_number=0')
-                with self.assertRaisesRegex(ValueError,'sales line identities are not unique'):
-                    generate.prepare(connection,'base',source_views=True,report_date=date(2002,12,31))
+    def test_population_quotas_are_exact_and_regionized(self):
+        settings = generate.targets()
+        for skew in generate.SKEWS:
+            with self.subTest(skew=skew), fixture() as connection:
+                config = generate.prepare(connection, 'base', skew=skew, report_date=date(2002, 12, 31))
+                population = {row[0]: row[1:] for row in connection.execute("""SELECT region, customers, containers, engagements,
+                    live_engagements, rel_purchase, billed, assessed, capacity_omitted FROM xt_population""").fetchall()}
+                self.assertEqual(len(population), settings['regions'])
+                self.assertEqual(config['benchmark_region'], 'r00')
+                actual = {row[0]: row[1:] for row in connection.execute("""SELECT c.region, count(*), count(*) FILTER (WHERE is_container),
+                    (SELECT count(*) FROM xt_engagements e WHERE e.region = c.region),
+                    (SELECT count(*) FILTER (WHERE is_live) FROM xt_engagements e WHERE e.region = c.region),
+                    (SELECT count(*) FILTER (WHERE relationship_type = 'purchase') FROM xt_engagements e WHERE e.region = c.region),
+                    (SELECT count(*) FILTER (WHERE billed) FROM xt_engagements e WHERE e.region = c.region),
+                    (SELECT count(*) FILTER (WHERE assessed) FROM xt_engagements e WHERE e.region = c.region),
+                    (SELECT count(*) FILTER (WHERE capacity_omitted) FROM xt_engagements e WHERE e.region = c.region)
+                    FROM xt_customers c GROUP BY c.region""").fetchall()}
+                self.assertEqual({key: value for key, value in population.items() if key in actual}, actual)
+                minimum = settings['benchmark_minimums']
+                bench = population['r00']
+                self.assertGreaterEqual(bench[0], minimum['customers'])
+                self.assertGreaterEqual(bench[4], minimum['purchase'])
+                self.assertGreaterEqual(bench[7], minimum['capacity_omitted'])
+                # Engagements inherit their container's account and household cohort.
+                self.assertEqual(connection.execute("""SELECT count(*) FROM xt_engagements e JOIN xt_customers c ON c._customer_key = e._container_key
+                    WHERE NOT c.is_container OR c.account_id <> e.account_id OR c.household_cohort <> e.household_cohort""").fetchone()[0], 0)
+                # Filler regions carry 97.5% of raw rows, so staging keeps about 2.5%.
+                rows, staged = connection.execute("SELECT count(*), count(*) FILTER (WHERE region_partition = 'r00') FROM ext_engagement_status_events").fetchone()
+                self.assertLess(staged / rows, 0.25)
 
-    def test_compact_engagements_match_original_ranking_including_hash_collisions(self):
-        for profile, collide in [('native',False), ('calibrated',False), ('native',True)]:
-            with self.subTest(profile=profile, collide=collide), fixture() as connection:
-                if collide:
-                    def test_md5(value):
-                        return '0'*32 if value.startswith('17:/accounts/') else hashlib.md5(value.encode()).hexdigest()
-                    connection.create_function('test_md5', test_md5, ['VARCHAR'], 'VARCHAR')
-                    connection.execute('CREATE MACRO md5(value) AS test_md5(value)')
-                config = generate.prepare(connection, 'base', profile=profile, report_date=date(2002,12,31))
-                reference = connection.execute("""SELECT *, row_number() OVER (
-                    ORDER BY md5('17:' || engagement_path), engagement_path) AS engagement_number
-                    FROM (SELECT engagement_path, engagement_registry_key, account_id, customer_path,
-                        household_id, household_cohort, item_id,
-                        min(purchase_line_id) AS origin_purchase_line_id,
-                        min(event_time) AS first_event, max(event_time) AS last_event, count(*) AS purchase_lines
-                        FROM xt_purchase GROUP BY ALL) e
-                    ORDER BY engagement_number""").fetchall()
-                eligible = (math.ceil(len(reference)*config['calibration_target_values']['purchase_relationship_metadata_fraction'])
-                            if profile=='calibrated' else len(reference))
-                expected = [(*row, row[-1]<=eligible) for row in reference]
-                actual = connection.execute('SELECT * FROM xt_engagements ORDER BY engagement_number').fetchall()
-                self.assertEqual(actual, expected)
-                self.assertEqual(connection.execute("SELECT count(*) FROM information_schema.columns WHERE table_name='xt_engagement_keys' AND column_name IN ('engagement_path','engagement_registry_key','account_id','customer_path')").fetchone()[0], 0)
+    def test_zipf_exponent_hits_the_requested_top_share(self):
+        for count, share in [(4, 0.25), (162, 0.25), (162, 0.7474), (1128, 0.2427)]:
+            exponent = generate.zipf_exponent(count, share)
+            self.assertAlmostEqual(1 / sum(rank ** -exponent for rank in range(1, count + 1)), share, places=6)
+        self.assertEqual(generate.zipf_exponent(3, 0.25), 0.0)
+
+    def test_skew_flag_controls_the_largest_owner_share(self):
+        shares = {}
+        for skew in generate.SKEWS:
+            with fixture() as connection:
+                generate.prepare(connection, 'base', skew=skew, report_date=date(2002, 12, 31))
+                shares[skew] = connection.execute("""SELECT max(n)::DOUBLE / sum(n) FROM (SELECT count(*) AS n FROM xt_customers
+                    WHERE region = 'r00' GROUP BY account_id)""").fetchone()[0]
+        self.assertGreater(shares['skewed'], shares['normal'])
+        with fixture() as connection, self.assertRaisesRegex(ValueError, 'skew'):
+            generate.prepare(connection, 'base', skew='calibrated')
 
     def test_source_projections_preserve_tables_keys_and_statistics(self):
-        for profile in ('native', 'calibrated', 'jcc_stress'):
-            with self.subTest(profile=profile), fixture() as tables, fixture() as views:
-                expected = generate.prepare(tables, 'base', profile=profile, report_date=date(2002, 12, 31))
-                actual = generate.prepare(views, 'base', profile=profile, report_date=date(2002, 12, 31), source_views=True)
+        for skew in generate.SKEWS:
+            with self.subTest(skew=skew), fixture() as tables, fixture() as views:
+                expected = generate.prepare(tables, 'base', skew=skew, report_date=date(2002, 12, 31))
+                actual = generate.prepare(views, 'base', skew=skew, report_date=date(2002, 12, 31), source_views=True)
                 self.assertEqual(actual, expected)
-                self.assertEqual(views.execute('SELECT * FROM normalized_purchase ORDER BY purchase_line_id').fetchall(),
-                                 tables.execute('SELECT * FROM normalized_purchase ORDER BY purchase_line_id').fetchall())
                 self.assertEqual(generate.statistics(views), generate.statistics(tables))
                 stats = generate.statistics(views)
-                rows, keys = views.execute('SELECT count(*), count(DISTINCT engagement_registry_key) FROM xt_status_events').fetchone()
+                rows, keys = views.execute("""SELECT count(*), count(DISTINCT engagement_registry_key) FROM ext_engagement_status_events
+                    WHERE region_partition='r00' AND event_month BETWEEN '200201' AND '200212'""").fetchone()
                 self.assertEqual((stats['status_event_rows'], stats['status_registry_keys']), (rows,keys))
                 cohorts = views.execute("""SELECT e.household_cohort, count(*), count(DISTINCT s.engagement_registry_key)
-                    FROM xt_status_events s JOIN xt_engagements e USING (engagement_registry_key)
-                    GROUP BY 1 ORDER BY 1""").fetchall()
+                    FROM ext_engagement_status_events s JOIN xt_engagements e USING (engagement_registry_key)
+                    WHERE s.region_partition='r00' GROUP BY 1 ORDER BY 1""").fetchall()
                 self.assertEqual(stats['cohorts'], [{'cohort':c,'events':n,'registry_keys':k} for c,n,k in cohorts])
                 for namespace, name in enumerate(json.loads((generate.HERE / 'source-schema.json').read_text()),1):
                     invalid = views.execute(f"SELECT count(*) FROM {name} WHERE _source_row_id IS NULL OR length(_source_row_id)<>32 OR substr(_source_row_id,1,4)<>'{namespace:04x}'").fetchone()[0]
@@ -134,6 +141,9 @@ class WorkloadTests(unittest.TestCase):
     def test_sql_dependencies_match_mapping(self):
         configuration = {"report_date": "2002-12-31", "history_months": 12}
         with duckdb.connect() as connection:
+            with self.assertRaisesRegex(ValueError, "region"):
+                pipeline.render_model("stg_entity_registry", {**configuration, "benchmark_region": "r00' OR TRUE --"})
+            self.assertIn("region_partition = 'r07'", pipeline.render_model("stg_entity_registry", {**configuration, "benchmark_region": "r07"}))
             for name, row in pipeline.mapping().items():
                 actual = connection.get_table_names(pipeline.render_model(name, configuration))
                 expected = set(filter(None, row["parent_models"].split(";")))
@@ -145,17 +155,20 @@ class WorkloadTests(unittest.TestCase):
                 else:
                     self.assertEqual(actual, expected, name)
 
-    def test_normalization_preserves_lines_nulls_and_decimal_prices(self):
+    def test_scale_follows_tpcds_sales_lines_and_vocabulary(self):
         with fixture() as connection:
             config = generate.prepare(connection, "base", report_date=date(2002, 12, 31))
-            stats = generate.statistics(connection)
-            self.assertEqual(stats["normalized_purchase_rows"], 542)
-            self.assertEqual(stats["missing_customer_rows"], 1)
-            self.assertEqual(stats["quarantined_missing_date_rows"], 1)
-            self.assertEqual(stats["extension_rows"]["ext_purchase_usage_events"], 541)
-            self.assertEqual(connection.execute("SELECT typeof(original_sales_price), min(original_sales_price) FROM normalized_purchase GROUP BY ALL").fetchone(), ("DECIMAL(7,2)", Decimal("12.34")))
-            self.assertEqual(connection.execute("SELECT count(*) FROM xt_accounts WHERE customer_id='unknown'").fetchone()[0], 2)
+            self.assertEqual(config["sales_lines"], 542)
+            self.assertAlmostEqual(config["scale"], 542 / generate.targets()["sales_lines_sf100"])
+            self.assertEqual(config["skew"], "normal")
+            self.assertNotIn("profile", config)
+            self.assertEqual(connection.execute("SELECT count(*) FROM ext_price_catalog").fetchone()[0], 3)
+            self.assertEqual(connection.execute("""SELECT count(*) FROM xt_customers c
+                WHERE split_part(split_part(customer_path, '/', 3), '-r', 1) NOT IN (SELECT lower(c_customer_id) FROM base.customer)""").fetchone()[0], 0)
             self.assertFalse(config["base_rows_transformed"])
+        # Without an explicit report date the window ends at the last sale.
+        with fixture() as connection:
+            self.assertEqual(generate.prepare(connection, "base")["report_date"], "2002-12-31")
 
     def test_all_models_and_independent_cardinality_checks(self):
         with fixture() as connection:
@@ -250,66 +263,36 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(configs[0]["dataset_id"], configs[1]["dataset_id"])
         self.assertEqual(digests[0], digests[1])
         with fixture() as connection:
-            connection.execute("UPDATE base.store_sales SET ss_quantity=9 WHERE ss_ticket_number=999")
+            connection.execute("UPDATE base.customer SET c_customer_id='renamed' WHERE c_customer_sk=1")
             config = generate.prepare(connection, "base", seed=31, report_date=date(2002, 12, 31))
             self.assertNotEqual(configs[0]["dataset_id"], config["dataset_id"])
 
-    def test_calibration_targets_and_declared_scope(self):
+    def test_calibration_report_covers_every_reference_target(self):
         with fixture() as connection:
-            config = generate.prepare(connection, "base", "calibrated", report_date=date(2002, 12, 31))
-            targets = {entry["metric"]: entry["value"] for entry in json.loads((generate.HERE / "profiles.json").read_text())["measured_reference_targets"]}
-            entities, events = connection.execute("SELECT (SELECT count(*) FROM xt_engagements), (SELECT count(*) FROM xt_status_events)").fetchone()
-            density = targets["status_events_per_engagement_collection_key"]
-            fraction = density-math.floor(density)
-            self.assertLessEqual(abs(events-entities*density), 5*math.sqrt(entities*fraction*(1-fraction)))
-            self.assertEqual(config['status_count_assignment'], 'independently_seeded_hash_threshold')
-            actual, expected = connection.execute("SELECT count(*) FILTER(WHERE eligible_relationship), ceil(count(*) * ?) FROM xt_engagements", [targets["purchase_relationship_metadata_fraction"]]).fetchone()
-            self.assertEqual(actual, expected)
-            self.assertEqual(len(config["implemented_calibration_targets"]), 4)
-            calibration = generate.statistics(connection)["calibration"]
-            self.assertTrue(calibration["status_events_per_engagement_collection_key"]["implemented"])
-            self.assertIsNone(calibration["parent_capacity_limit_pearson_r"]["observed"])
-            self.assertFalse(calibration["parent_capacity_limit_pearson_r"]["implemented"])
+            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            references = json.loads((generate.HERE / "profiles.json").read_text())["measured_reference_targets"]
+            stats = generate.statistics(connection)
+            self.assertEqual(set(stats["calibration"]), {entry["metric"] for entry in references})
+            self.assertEqual(set(stats["staging_selectivity"]), set(stats["extension_rows"]))
+            for table, fraction in stats["staging_selectivity"].items():
+                self.assertLessEqual(fraction, 1, table)
+            # Channel assessments exist only for assessed purchase engagements.
+            self.assertGreater(stats["calibration"]["channel_assessment_nonnull_fraction"]["observed"], 0)
 
-    def test_compact_calibrated_events_preserve_ids_times_and_origins(self):
+    def test_attribute_histories_have_one_current_version_and_mostly_restamps(self):
         with fixture() as connection:
-            config = generate.prepare(connection, 'base', 'calibrated', report_date=date(2002,12,31))
-            density = config['calibration_target_values']['status_events_per_engagement_collection_key']
-            expected = []
-            def fraction(value):
-                return int(hashlib.md5(('17:'+value).encode()).hexdigest()[:8],16)/2**32
-            for path, key, origin in connection.execute(
-                'SELECT engagement_path, engagement_registry_key, origin_purchase_line_id FROM xt_engagements'
-            ).fetchall():
-                count = math.floor(density) + (fraction('status-count:'+path)<density-math.floor(density))
-                for number in range(count):
-                    timestamp = datetime(2002,12,31,14)-timedelta(days=math.floor(fraction(path+str(number))*365))
-                    expected.append((f'synthetic:{key}:{number}',key,timestamp,origin,'synthetic_calibrated'))
-            actual = connection.execute('SELECT * FROM xt_status_events ORDER BY event_id').fetchall()
-            self.assertEqual(actual, sorted(expected))
-
-    def test_compact_calibrated_events_reject_colliding_published_registry_keys(self):
-        for validate in (True,False):
-            with self.subTest(validate=validate), fixture() as connection:
-                def registry_hash(value):
-                    return '0'*32 if value.startswith('account:') else hashlib.md5(value.encode()).hexdigest()
-                connection.create_function('registry_hash', registry_hash, ['VARCHAR'], 'VARCHAR')
-                connection.execute('CREATE MACRO md5(value) AS registry_hash(value)')
-                with self.assertRaisesRegex(ValueError, 'duplicate engagement registry identities'):
-                    generate.prepare(connection, 'base', 'calibrated', report_date=date(2002,12,31), validate_source_ids=validate)
-
-    def test_calibrated_extra_observations_are_not_clustered_at_first_ranks(self):
-        with fixture() as connection:
-            generate.prepare(connection, 'base', 'calibrated', report_date=date(2002,12,31))
-            entities = connection.execute('SELECT count(*) FROM xt_engagements').fetchone()[0]
-            counts = connection.execute(f"""SELECT e.engagement_number<={entities//2} AS first_half,
-                    min(s.observations), max(s.observations)
-                FROM xt_engagements e JOIN (
-                    SELECT engagement_registry_key, count(*) AS observations
-                    FROM xt_status_events GROUP BY engagement_registry_key
-                ) s USING (engagement_registry_key)
-                GROUP BY 1 ORDER BY 1""").fetchall()
-            self.assertEqual(counts, [(False,3,4),(True,3,4)])
+            config = generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            for table, key in [("ext_engagement_capacity_history", "engagement_path"), ("ext_customer_profile_history", "customer_path"),
+                               ("ext_account_profile", "account_id"), ("ext_engagement_channel_history", "assessment_key")]:
+                keys, current, versions = connection.execute(f"""SELECT count(DISTINCT {key}), count(*) FILTER (WHERE is_current), count(*)
+                    FROM {table}""").fetchone()
+                self.assertEqual(keys, current, table)
+                self.assertGreaterEqual(versions, config["metadata_versions"] * keys, table)
+                self.assertEqual(connection.execute(f"""SELECT count(*) FROM {table} c WHERE is_current AND effective_start <
+                    (SELECT max(effective_start) FROM {table} h WHERE h.{key} = c.{key})""").fetchone()[0], 0, table)
+            # Registry keys are mostly single-version.
+            rows, keys = connection.execute("SELECT count(*), count(DISTINCT registry_key) FROM ext_entity_registry").fetchone()
+            self.assertLess(rows / keys, 1.1)
 
     def test_equal_timestamp_observations_have_deterministic_winners(self):
         for reverse in [False, True]:
@@ -319,25 +302,21 @@ class WorkloadTests(unittest.TestCase):
                 path, parent = connection.execute("SELECT engagement_path,customer_path FROM int_engagement_observation_latest LIMIT 1").fetchone()
                 values = [3, 9] if not reverse else [9, 3]
                 for units in values:
-                    connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',?,?,?,'retail','200212')", [str(units), path, parent, str(units)])
+                    connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',?,?,?,'r00','200212')", [str(units), path, parent, str(units)])
                 pipeline.build(connection, ["int_engagement_observation_latest"])
                 self.assertEqual(connection.execute("SELECT engagement_reported_units FROM int_engagement_observation_latest WHERE engagement_path=?", [path]).fetchone()[0], 9)
 
-    def test_hot_cold_predicates_expose_status_skew(self):
+    def test_hot_cold_cohorts_split_households_and_build_valid_models(self):
         with fixture() as connection:
-            generate.prepare(connection, "base", "jcc_stress", report_date=date(2002, 12, 31))
-            total, reassigned, hot_keys = connection.execute("SELECT count(*), count(*) FILTER(WHERE origin='synthetic_jcc_assignment'), count(DISTINCT engagement_registry_key) FILTER(WHERE origin='synthetic_jcc_assignment') FROM xt_status_events").fetchone()
-            self.assertEqual(reassigned, total//4)
-            self.assertEqual(hot_keys, 5)
+            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            self.assertEqual({row[0] for row in connection.execute("SELECT DISTINCT household_cohort FROM xt_accounts").fetchall()}, {"hot", "cold"})
             cold = pipeline.build(connection, pipeline.PILOT_TARGETS, "cold")
             pipeline.validate(connection, cold["model_rows"])
             hot = pipeline.build(connection, pipeline.PILOT_TARGETS, "hot")
             pipeline.validate(connection, hot["model_rows"])
-            self.assertGreater(hot["model_rows"]["int_hist_active_candidates_28d"], cold["model_rows"]["int_hist_active_candidates_28d"])
-            eligible_hot_keys = connection.execute("""SELECT count(DISTINCT e.engagement_registry_key)
-                FROM int_hist_eligible_status e JOIN xt_status_events s USING(engagement_registry_key)
-                WHERE s.origin='synthetic_jcc_assignment'""").fetchone()[0]
-            self.assertEqual(eligible_hot_keys, 5)
+            full = pipeline.build(connection, pipeline.PILOT_TARGETS)
+            self.assertLessEqual(hot["model_rows"]["int_hist_eligible_status"] + cold["model_rows"]["int_hist_eligible_status"],
+                                 full["model_rows"]["int_hist_eligible_status"])
             households = connection.execute("SELECT household_type,count(*) FROM dim_household WHERE household_type IN ('hot','cold') GROUP BY 1").fetchall()
             self.assertLessEqual(abs(dict(households)["hot"]-dict(households)["cold"]), 1)
 
@@ -359,7 +338,7 @@ class WorkloadTests(unittest.TestCase):
             registry_key, old_key = connection.execute("SELECT engagement_registry_key,assessment_key FROM int_hist_active_28d WHERE report_as_of_date=DATE '2002-12-31' LIMIT 1").fetchone()
             connection.execute("""INSERT INTO ext_engagement_status_events
                 SELECT 'new-observation',engagement_registry_key,'20021231','86399',TIMESTAMP '2002-12-31 23:59:59',
-                       TIMESTAMP '2003-01-01 00:59:59','new-assessment','20021231','200212','retail'
+                       TIMESTAMP '2003-01-01 00:59:59','new-assessment','20021231','200212','r00'
                 FROM ext_engagement_status_events WHERE engagement_registry_key=? LIMIT 1""", [registry_key])
             result = pipeline.build(connection, pipeline.PILOT_TARGETS + ["int_pit_active_28d"])
             pipeline.validate(connection, result["model_rows"])

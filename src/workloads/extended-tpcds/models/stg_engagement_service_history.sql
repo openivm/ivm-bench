@@ -4,4 +4,4 @@ SELECT
   effective_start
 FROM ext_engagement_service_history
 WHERE
-  is_current = TRUE AND 1 = 1
+  is_current = TRUE AND region_partition = '__REGION__'

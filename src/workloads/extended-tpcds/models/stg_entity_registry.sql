@@ -6,4 +6,4 @@ SELECT
   ROW_NUMBER() OVER (PARTITION BY registry_key ORDER BY effective_start DESC) AS rn
 FROM ext_entity_registry
 WHERE
-  1 = 1
+  region_partition = '__REGION__'
