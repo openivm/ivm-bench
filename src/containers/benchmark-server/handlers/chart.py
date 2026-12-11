@@ -272,14 +272,16 @@ def generate_chart_png(
         for ename, edata in benchmark_data["engines"].items():
             batch_map = {}
             for b in edata.get("batches", []):
-                batch_map[b["batch_num"]] = b["duration_s"]
+                if b.get("status", "completed") == "completed" and isinstance(b.get("duration_s"), (int, float)):
+                    batch_map[b["batch_num"]] = b["duration_s"]
             total = sum(batch_map.values())
             compile_time = edata.get("extra", {}).get("compile_time_s")
-            engine_durations.append((ename, batch_map, total, compile_time))
-        engine_durations.sort(key=lambda x: x[2])
+            complete = edata.get("status", "completed") == "completed" and len(batch_map) == len(batches)
+            engine_durations.append((ename, batch_map, total, compile_time, complete))
+        engine_durations.sort(key=lambda x: (not x[4], x[2] if x[4] else 0))
 
         y_pos = list(range(len(engine_durations)))
-        for yi, (ename, batch_map, total, compile_time) in zip(y_pos, engine_durations):
+        for yi, (ename, batch_map, total, compile_time, complete) in zip(y_pos, engine_durations):
             left = 0
             for bn in sorted(batch_map.keys()):
                 dur = batch_map[bn]
@@ -298,7 +300,9 @@ def generate_chart_png(
                 left += dur
 
             # Total duration label
-            total_label = f"Total: {_format_duration(total)}"
+            total_label = f"Total: {_format_duration(total)}" if complete else (
+                f"Incomplete ({len(batch_map)}/{len(batches)} batches); completed: {_format_duration(total)}"
+            )
             if compile_time:
                 total_label += f"  \u2699 Compile: {_format_duration(compile_time)}"
             ax_bar.text(
@@ -314,7 +318,7 @@ def generate_chart_png(
         )
         ax_bar.set_xlabel("Duration (seconds)", fontsize=10)
         ax_bar.set_title(
-            "Batch Duration by Engine (fastest \u2192 slowest)", fontsize=12,
+            "Batch Duration by Engine (complete runs fastest \u2192 slowest; incomplete unranked)", fontsize=12,
         )
         ax_bar.invert_yaxis()
         handles, labels = ax_bar.get_legend_handles_labels()

@@ -215,7 +215,7 @@ compression, encoding, and file-layout differences. The byte value is
 `base_table_bytes - base_table_baseline_bytes`; the ratio divides that difference
 by `base_table_baseline_bytes`.
 
-For append-only runs, `batch_N_pct` (or the alias `batch_N_insert_pct`) is the
+For append-only runs, `batch_N_pct` (or, in experiments JSON, the alias `batch_N_insert_pct`) is the
 insert percentage; for mixed-DML batches, `batch_N_update_pct` and
 `batch_N_delete_pct` are optional mutation percentages applied before the
 insert (batch 1 is always insert-only, defaults are `0`).

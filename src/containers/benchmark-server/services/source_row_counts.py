@@ -3,9 +3,24 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
+
+GENERATION_MANIFEST = ".generation-complete"
+GENERATION_FORMAT = "tpc-di-gen/v1"
+# Generated source file (as recorded by tpc-di-gen) -> Delta table it loads.
+SOURCE_TABLES = {
+    "Date.txt": "date", "Time.txt": "time", "Industry.txt": "industry",
+    "StatusType.txt": "status_type", "TaxRate.txt": "tax_rate",
+    "TradeType.txt": "trade_type", "HR.csv": "hr", "BatchDate.txt": "batch_date",
+    "Trade.txt": "trade", "TradeHistory.txt": "trade_history",
+    "DailyMarket.txt": "daily_market", "WatchHistory.txt": "watch_history",
+    "HoldingHistory.txt": "holding_history", "CashTransaction.txt": "cash_transaction",
+    "Customer.txt": "customer", "Account.txt": "account", "Prospect.csv": "prospect",
+    "FINWIRE": "finwire", "CustomerMgmt.xml": "customer_mgmt",
+}
 
 
 def collect_extended_source_row_counts(directory: str) -> Dict[str, Any]:
@@ -88,3 +103,54 @@ def collect_source_row_counts(
         if any(actual.get(table, 0) != planned.get(table, 0) for table in actual.keys() | planned.keys()):
             raise ValueError(f"generated batch {batch_num} does not match its refresh plan")
     return {"batches": loaded, "generated_batches": batches, "refresh_plan": refresh_plan}
+
+
+def load_generation_manifest(
+    digen_dir: str, *, scale_factor: Any, incremental_batches: int,
+) -> Dict[str, Any]:
+    """Read the manifest tpc-di-gen writes only after an audit-verified run."""
+    path = os.path.join(digen_dir, GENERATION_MANIFEST)
+    try:
+        with open(path, encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"no verified TPC-DI generation manifest at {path}: {exc}") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("format") != GENERATION_FORMAT
+        or str(manifest.get("scale_factor")) != str(scale_factor)
+        or manifest.get("incremental_batches") != incremental_batches
+    ):
+        raise ValueError(
+            f"{path} does not describe a verified SF={scale_factor} generation "
+            f"with {incremental_batches} incremental batches"
+        )
+    return manifest
+
+
+def validate_against_manifest(
+    counts: Mapping[str, Any], manifest: Mapping[str, Any], batch_pct: Mapping[str, str],
+) -> None:
+    """Require every generated source to reach Delta with exactly its limited rows."""
+    problems = []
+    for batch, pct_value in batch_pct.items():
+        pct = float(pct_value)
+        expected: Dict[str, int] = {}
+        for name, rows in manifest["batches"][batch]["files"].items():
+            if name not in SOURCE_TABLES:
+                raise ValueError(f"generation manifest batch {batch} has unmapped source {name}")
+            # Mirrors TpcdiToDelta.applyLimit.
+            expected[SOURCE_TABLES[name]] = rows if pct >= 100.0 else min(
+                rows, max(1, math.ceil(rows * pct / 100.0)),
+            )
+        actual = counts["batches"][batch]["tables"]
+        for table in sorted(expected.keys() | actual.keys()):
+            if actual.get(table) != expected.get(table):
+                problems.append(
+                    f"batch{batch}/{table}: Delta has {actual.get(table, 'no table')}, "
+                    f"expected {expected.get(table, 'no table')}"
+                )
+    if problems:
+        raise ValueError(
+            "Delta sources do not match the verified TPC-DI generation: " + "; ".join(problems)
+        )

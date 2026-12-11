@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simulate PDGF completion and failures without running the real generator."""
+"""Simulate PDGF output, audits and observed failures without the real generator."""
 
 import os
 from pathlib import Path
@@ -8,7 +8,20 @@ import time
 
 sys.stdin.readline()
 sys.stdin.readline()
-assert sys.argv[sys.argv.index("-workers") + 1] == "1"
+args = sys.argv
+assert args[args.index("-workers") + 1] == "1"
+assert os.environ["LC_ALL"] == "C.UTF-8"
+horizon = 2
+if "-sp" in args:
+    assert args[args.index("-sp") + 1] == "NUMBER_OF_INCREMENTAL_BATCHES"
+    horizon = int(args[args.index("-sp") + 2])
+
+
+def hang():
+    # A failed PDGF worker can leave the main process alive.
+    while True:
+        time.sleep(0.1)
+
 
 if os.environ.get("FAKE_CONFIG_ERROR") == "1":
     print(
@@ -16,19 +29,47 @@ if os.environ.get("FAKE_CONFIG_ERROR") == "1":
         "is '2' but must be between [3, 2147483647]",
         flush=True,
     )
-    while True:
-        time.sleep(0.1)
+    hang()
 
-output = Path(sys.argv[sys.argv.index("-o") + 1].strip("'"))
-batch = output / "Batch1"
-batch.mkdir(parents=True, exist_ok=True)
-(batch / "Date.txt").write_text("partial reference data")
-
+output = Path(args[args.index("-o") + 1].strip("'"))
+(output / "Batch1").mkdir(parents=True, exist_ok=True)
+(output / "Batch1/Date.txt").write_text("1\n2\n")
 if os.environ.get("FAKE_CRASH") == "1":
     print('Exception in thread "HouseKeeper" java.lang.IllegalArgumentException', flush=True)
-    # A failed background worker can leave the main process alive.
-    while True:
-        time.sleep(0.1)
+    hang()
+if os.environ.get("FAKE_STALL") == "1":
+    hang()
 
-(batch / "TradeType.txt").write_text("complete reference data")
-print("generation finished", flush=True)
+audited = {
+    "Trade.txt": "T_RECORDS", "TradeHistory.txt": "TH_RECORDS",
+    "HoldingHistory.txt": "HH_RECORDS", "CashTransaction.txt": "CT_RECORDS",
+    "DailyMarket.txt": "DM_RECORDS", "WatchHistory.txt": "WH_RECORDS", "Prospect.csv": "P_RECORDS",
+}
+for batch in range(1, horizon + 2):
+    path = output / f"Batch{batch}"
+    path.mkdir(exist_ok=True)
+    rows = {"Trade.txt": 3, "HoldingHistory.txt": 2, "CashTransaction.txt": 2,
+            "DailyMarket.txt": 2, "WatchHistory.txt": 2, "Prospect.csv": 2}
+    if batch == 1:
+        rows.update({"Date.txt": 2, "TradeType.txt": 5, "TradeHistory.txt": 4,
+                     "FINWIRE1967Q1": 2, "FINWIRE1967Q2": 1})
+        (path / "CustomerMgmt.xml").write_text(
+            "<TPCDI:Actions>\n<TPCDI:Action ActionType=\"NEW\"/>\n"
+            "<TPCDI:Action ActionType=\"ADDACCT\"/>\n</TPCDI:Actions>\n"
+        )
+    else:
+        rows.update({"Customer.txt": 1, "Account.txt": 1, "CashTransaction.txt": 199})
+    for name, count in rows.items():
+        (path / name).write_text("".join(f"{name}|{i}\n" for i in range(count)))
+    (path / "BatchDate.txt").write_text("2017-07-08\n")
+    (path / "Batch_audit.csv").write_text("DataSet, BatchID, Date, Attribute, Value, DValue\n" + "".join(
+        f"Generator, {batch}, , {attr}, {rows[name]}, \n"
+        for name, attr in audited.items() if name in rows
+    ))
+    print(f"TotalRecords for Batch{batch}: {sum(rows.values()) + 2 * (batch == 1)}", flush=True)
+
+if os.environ.get("FAKE_EXTRA_ROWS") == "1":
+    # The multi-worker writer race appended rows past the audit with exit 0.
+    with open(output / "Batch1/CashTransaction.txt", "a") as rows_file:
+        rows_file.write("CashTransaction.txt|interleaved\n")
+print("Data generation finished successfully", flush=True)

@@ -113,6 +113,7 @@ class BuildCheckoutTest(unittest.TestCase):
 echo "$*" >> "$CALLS"
 printf '%s' "$IMDS_RELAY_TEMPORARY_SAS_URL" > "$RELAY_VALUE"
 case "$*" in
+  *"-p ivm-$IVM_BENCH_RUN_ID port benchmark-server 9000") echo "0.0.0.0:32768" ;;
   "ps -aq --filter label=org.ivm-bench.run-id=$IVM_BENCH_RUN_ID") echo owned-container ;;
   "network ls -q --filter label=org.ivm-bench.run-id=$IVM_BENCH_RUN_ID") echo owned-network ;;
   "rm -f owned-container") exit 1 ;;
@@ -121,6 +122,7 @@ esac
             docker.chmod(0o755)
             curl = tmp / "curl"
             curl.write_text("""#!/bin/bash
+echo "curl $*" >> "$CALLS"
 if [[ "$*" == *benchmark/stream* ]]; then
   touch "$STREAMING"
   sleep 2
@@ -152,6 +154,8 @@ fi
                 self.assertIn("Failed to remove this run's container", stderr)
                 run_id = (tmp / "github_env").read_text().strip().split("=", 1)[1]
                 calls = (tmp / "calls").read_text()
+                self.assertIn("curl -sf http://127.0.0.1:32768/health", calls)
+                self.assertIn("curl -sfN http://127.0.0.1:32768/benchmark/stream", calls)
                 self.assertIn(f"-p ivm-{run_id} down --remove-orphans", calls)
                 self.assertIn(f"ps -aq --filter label=org.ivm-bench.run-id={run_id}", calls)
                 self.assertIn(f"network ls -q --filter label=org.ivm-bench.run-id={run_id}", calls)

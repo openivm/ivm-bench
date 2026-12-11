@@ -10,7 +10,7 @@ export type Batch = Row & { commit_sha: string; committed_at: number; engine: st
 const sections = Object.keys(contract.sections) as Section[];
 const eager: Section[] = ['run', 'engine_batch'];
 const fields = (section: Section) => ({ ...contract.common, ...contract.sections[section] });
-const optionalRunColumns = Object.entries(contract.optional.run);
+const optionalColumns: Partial<Record<Section, Record<string, string>>> = contract.optional;
 const core = ['section', 'commit_sha', 'committed_at', 'engine', 'batch'];
 
 export function epoch(value: unknown): number {
@@ -90,8 +90,8 @@ export async function openDataset(source: File) {
   const cached = new Map<string, Promise<Row[]>>();
   async function read(section: Section, filter: { since?: number; at?: number; sha?: string } = {}, selected?: string[]) {
     if (!report.panels.has(section)) return [];
-    const optional = section === 'run' ? optionalRunColumns.filter(([name, type]) =>
-      matches(metadata.schema.find(field => field.name === name), type)).map(([name]) => name) : [];
+    const optional = Object.entries(optionalColumns[section] ?? {}).filter(([name, type]) =>
+      matches(metadata.schema.find(field => field.name === name), type)).map(([name]) => name);
     const columns = selected ? [...new Set([...core, ...selected])] : [...Object.keys(fields(section)), ...optional];
     const results: Row[] = [];
     const groups = planGroups(metadata, section, filter);

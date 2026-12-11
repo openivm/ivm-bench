@@ -74,6 +74,27 @@ function resourceSummary(samples) {
   return { ...peaks, throttled_s: throttled.length ? throttled.reduce((sum, n) => sum + n, 0) / 1e9 : null };
 }
 
+export function publicError(error, stage) {
+  if (!['startup', 'health', 'batch'].includes(stage) || typeof error !== 'string' || !error.trim()) {
+    throw new Error('Failed engine is missing execution-stage diagnostics.');
+  }
+  // Export only recognized causes, never arbitrary exception text, SQL, URLs or logs.
+  const causes = [
+    [/\bout.of.memory\b|\boom(?:killed)?\b|memory limit|cannot allocate memory|java heap space/i, 'Out of memory'],
+    [/\b(?:timed? ?out|timeout)\b|not healthy within|did not reach terminal status/i, 'Engine operation timed out'],
+    [/connection refused/i, 'Connection refused'],
+    [/connection reset|remote end closed|remote disconnected|connection aborted/i, 'Engine connection closed unexpectedly'],
+    [/no space left on device/i, 'No space left on device'],
+    [/segmentation fault|sigsegv/i, 'Engine segmentation fault'],
+    [/failed to bind|address already in use|port is already allocated/i, 'Engine port unavailable'],
+    [/dbt run failed/i, 'dbt reported a failed run'],
+  ].filter(([pattern]) => pattern.test(error)).map(([, cause]) => cause);
+  const exit = /\b(?:exit(?:ed)?(?: with)?(?: exit)? (?:code|status)|exitcode)[=: ]+(\d{1,3})\b/i.exec(error);
+  if (exit) causes.push(`Process exited with code ${Number(exit[1])}`);
+  if (!causes.length) return `${stage}: Engine failed; diagnostic withheld (unclassified cause).`;
+  return `${stage}: ${causes.join('; ')}.`.slice(0, 300);
+}
+
 export function convert(root, identity) {
   const coverage = json(root, 'ci-results/engine-coverage.json');
   if (coverage.passed !== true || coverage.experiments?.length !== 1) throw new Error('Dashboard publication requires one coverage-passing experiment.');
@@ -87,6 +108,15 @@ export function convert(root, identity) {
   const inputs = experiment.inputs;
   if (!Number.isInteger(scale) || scale < 1 || typeof inputs?.workload !== 'string') throw new Error('Missing workload or scale factor.');
   const workload = `tpc-di/${inputs.workload}/sf${scale}`;
+  const covered = coverage.experiments[0];
+  if (scale !== covered.params?.scale_factor || inputs.workload !== covered.params?.workload) {
+    throw new Error('Experiment workload or scale does not match coverage.');
+  }
+  const expected = Object.keys(covered.engines ?? {});
+  if (!expected.length || expected.some(engine => !Object.hasOwn(experiment.engines, engine))
+      || Object.keys(experiment.engines).some(engine => !expected.includes(engine))) {
+    throw new Error('Experiment engines do not match coverage.');
+  }
   const percentages = Object.fromEntries([1, 2, 3].flatMap(n => {
     const raw = inputs[`batch_${n}_pct`];
     const pct = typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : number(raw);
@@ -106,8 +136,21 @@ export function convert(root, identity) {
   const log = read(root, `${base}/benchmark-server.log`, true);
   if (log) for (const { engine, ...entry } of curatedLogs(log, new Set(Object.keys(experiment.engines)))) add('log', entry, engine);
   for (const [engine, result] of Object.entries(experiment.engines)) {
-    if (!/^[a-z0-9-]+$/.test(engine) || coverage.experiments[0].engines?.[engine]?.passed !== true) {
-      throw new Error('Result contains an engine that did not pass coverage.');
+    const verdict = covered.engines[engine];
+    const allowFailure = covered.allow_engine_failures === true && inputs.feature_flags?.allow_engine_failures === true;
+    if (!/^[a-z0-9-]+$/.test(engine) || !(verdict.passed === true || (allowFailure && verdict.accepted === true))) {
+      throw new Error('Result contains an engine that did not pass coverage policy.');
+    }
+    if (!Array.isArray(result.batches) || result.batches.length !== covered.batch_count) {
+      throw new Error('Result batch count does not match coverage.');
+    }
+    if (result.status !== verdict.status
+        || !Array.isArray(verdict.batch_statuses) || !Array.isArray(verdict.durations_s)
+        || verdict.batch_statuses.length !== result.batches.length
+        || verdict.durations_s.length !== result.batches.length
+        || result.batches.some((batch, index) => batch.status !== verdict.batch_statuses[index]
+          || batch.duration_s !== verdict.durations_s[index])) {
+      throw new Error('Engine outcomes do not match coverage.');
     }
     const lineage = json(root, `${dbt}/lineage-${engine}.json`, true);
     const layer = new Map(lineage?.nodes?.map(node => [node.unique_id, node.schema]));
@@ -126,9 +169,23 @@ export function convert(root, identity) {
     const stats = read(root, `${base}/exp-000/compute/${engine}-container_stats.jsonl`, true)
       ?? read(root, `mount/stats/${scale}/${engine}/container_stats.jsonl`, true);
     const samples = stats?.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) ?? [];
-    for (const batch of result.batches) {
+    let failed = false;
+    for (const [index, batch] of result.batches.entries()) {
       const n = batch.batch_num;
-      if (!Number.isInteger(n) || n < 1 || batch.status !== 'completed' || number(batch.duration_s) === null) {
+      if (n !== index + 1) throw new Error('Invalid batch sequence.');
+      if (batch.status !== 'completed') {
+        if (!allowFailure || result.status !== 'failed' || result.extra?.failure_kind !== 'engine'
+            || batch.duration_s !== null) throw new Error('Invalid recorded engine failure.');
+        if (batch.status === 'failed' && !failed) {
+          failed = true;
+          add('engine_batch', { status: 'failed', duration_s: null,
+            error_message: publicError(batch.error, result.extra.failure_stage) }, engine, n);
+        } else if (batch.status === 'not_run' && failed && !batch.error) {
+          add('engine_batch', { status: 'not_run', duration_s: null, error_message: null }, engine, n);
+        } else throw new Error('Invalid unattempted batch sequence.');
+        continue;
+      }
+      if (failed || number(batch.duration_s) === null || batch.duration_s < 0) {
         throw new Error('Invalid batch in a coverage-passing experiment.');
       }
       const dbtRun = json(root, `${dbt}/run-${engine}-batch${n}.json`, true);
@@ -169,9 +226,10 @@ export function convert(root, identity) {
         models_skipped: models?.filter(m => m.status === 'skipped').length ?? null,
       }, engine, n);
     }
+    if ((result.status === 'failed') !== failed) throw new Error('Engine status does not match its batches.');
   }
   if (!rows.engine_batch.length) throw new Error('No engine measurements were found.');
-  return { rows, workload };
+  return { rows, workload, scale };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

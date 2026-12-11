@@ -1,16 +1,17 @@
 # =============================================================================
 # GCI: GATED CHECK-IN
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# - Runs on non-draft same-repo PRs, every push to main, and manual dispatch
-#   from the default branch.
-# - SF10 TPC-DI on local engines only. No cloud engines, so no cloud flakes.
+# - Non-draft same-repo PRs keep the SF10 affected-engine selection.
+# - Explicit trusted dispatches publish independent SF10 (eight engines)
+#   and SF100 (five engines) runs, including recorded failures.
 # - PRs run only the engines their diff can affect (tools/scripts/github/
 #   select-engines.py + engine-impact.json). Shared/framework or unclassified
 #   paths, or most local engines affected, run every local engine. Label a PR
 #   `gci-full` and re-run to force the full suite.
-# - Main pushes and dispatches always run every local engine and publish the
-#   dashboard; each main push queues in its own concurrency group.
-# - Only full runs publish the dashboard; subset runs never do.
+# - Main pushes go directly to ci.yaml, not through this PR gate.
+# - OpenIVM validation always runs at SF10; SF100 skips it unless dispatched
+#   with sf100_openivm_validate.
+# - Affected-engine PR subsets never publish the dashboard.
 # - `benchmark / benchmark` is the required check: it is the gate job below.
 # - Need cloud engines or custom settings? Run ci.yaml instead.
 # =============================================================================
@@ -19,13 +20,24 @@ name: GCI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      trusted_branch:
+        description: "Explicitly trust this same-repository branch and publish before merge"
+        type: boolean
+        default: false
+      sf100_only:
+        description: "Run only the five SF100 engines, leaving SF10 history unchanged"
+        type: boolean
+        default: false
+      sf100_openivm_validate:
+        description: "Opt in to post-batch OpenIVM validation for the SF100 run (SF10 always validates)"
+        type: boolean
+        default: false
 
 concurrency:
-  group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('push-{0}', github.run_id) || format('manual-{0}', github.ref) }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: gci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('manual-{0}-{1}', github.ref, inputs.sf100_only && 'sf100' || 'both') }}
+  cancel-in-progress: true
 
 permissions:
   pull-requests: write
@@ -37,13 +49,15 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
-      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' &&
        github.repository == 'openivm/ivm-bench' &&
-       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+        (inputs.trusted_branch && startsWith(github.ref, 'refs/heads/'))))
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.select.outputs.mode }}
       engines: ${{ steps.select.outputs.engines }}
+      matrix: ${{ steps.scales.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,13 +85,43 @@ jobs:
           fi
           python tools/scripts/github/select-engines.py "${args[@]}"
 
+      - name: Select scale runs
+        id: scales
+        env:
+          SF100_ONLY: ${{ inputs.sf100_only }}
+          SF100_VALIDATE: ${{ inputs.sf100_openivm_validate }}
+          SELECTED_ENGINES: ${{ steps.select.outputs.mode == 'subset' && steps.select.outputs.engines || '' }}
+        run: |
+          matrix="$(jq -cn --arg event "$GITHUB_EVENT_NAME" --arg only "$SF100_ONLY" \
+            --arg validate "$SF100_VALIDATE" --arg engines "$SELECTED_ENGINES" '
+            [
+              {scale: 10, engines: (if $event == "pull_request" then $engines else "" end),
+               openivm_validate: "true"},
+              {scale: 100, engines: "spark,spark-openivm,duckdb,duckdb-openivm,feldera",
+               openivm_validate: (if $event == "workflow_dispatch" and $validate == "true"
+                                  then "true" else "false" end)}
+            ] | map(select(
+              if $event == "pull_request" then .scale == 10
+              elif $event == "workflow_dispatch" and $only == "true" then .scale == 100
+              else true end
+            )) | {include: .}')"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   engines:
     needs: changes
     if: needs.changes.outputs.mode != 'none'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     uses: ./.github/workflows/ci.yaml
     with:
       experiments_file: src/containers/benchmark-server/experiments/gci-sf10-local-engines.json
-      experiments_engines: ${{ needs.changes.outputs.mode == 'subset' && needs.changes.outputs.engines || '' }}
+      experiments_scale_factor: ${{ format('{0}', matrix.scale) }}
+      allow_engine_failures: true
+      trusted_branch: ${{ github.event_name == 'workflow_dispatch' && inputs.trusted_branch }}
+      timeout_minutes: "1440"
+      experiments_engines: ${{ matrix.engines }}
+      experiments_openivm_validate: ${{ matrix.openivm_validate }}
       pr_number: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || '' }}
       publish_dashboard: ${{ needs.changes.outputs.mode == 'full' }}
     secrets: inherit

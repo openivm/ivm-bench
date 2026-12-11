@@ -3,15 +3,20 @@
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 # - Runs ad hoc with a temporary Relay HTTPS sender URL in manual-run:
 #     gh workflow run ci.yaml --ref <branch> -f experiments_file=<path>
-# - Every engine, local and cloud. Tunable through the inputs below.
+# - Main pushes run two independent dashboard benchmarks: SF10 (eight local
+#   engines, OpenIVM validation on) and SF100 (five engines, validation off).
+# - Other dispatches can select local and cloud engines using the inputs below.
 # - Active main runs are not cancelled.
-# - Fails unless every requested engine completes every batch.
+# - Strict by default; GCI and the post-merge profile accept recorded engine failures.
 # - Also the engine behind gci.yaml (workflow_call): keep both entry points working.
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
+run-name: ${{ (github.event_name == 'push' || inputs.post_merge_profile) && 'CI SF10 + SF100' || '' }}
 
 on:
+  push:
+    branches: [main]
   workflow_call:
     inputs:
       experiments_file:
@@ -23,15 +28,38 @@ on:
         default: ""
         type: string
       publish_dashboard:
-        description: "Publish this successful GCI run to the dashboard"
+        description: "Publish this coverage-accounted GCI run to the dashboard"
         default: false
         type: boolean
       experiments_engines:
         description: "Optional comma-separated engine override for experiments_file"
         default: ""
         type: string
+      experiments_scale_factor:
+        description: "Scale override for the independent GCI matrix run"
+        default: ""
+        type: string
+      experiments_openivm_validate:
+        description: "Optional OpenIVM validation override for experiments_file (true or false)"
+        default: ""
+        type: string
+      allow_engine_failures:
+        description: "Accept explicitly recorded engine crashes, never missing or setup results"
+        default: false
+        type: boolean
+      trusted_branch:
+        description: "Explicit same-repository pre-merge publication opt-in from GCI"
+        default: false
+        type: boolean
+      timeout_minutes:
+        default: "500"
+        type: string
   workflow_dispatch:
     inputs:
+      post_merge_profile:
+        description: "Run the fixed post-merge SF10 and SF100 profile and publish this trusted branch (ignores other inputs)"
+        type: boolean
+        default: false
       pr_number:
         description: "PR to post the results comment on (empty: job summary only)"
         default: ""
@@ -60,17 +88,9 @@ on:
         description: "% of batch 2 data"
         default: "1"
         type: string
-      batch_2_insert_pct:
-        description: "% of batch 2 inserts (overrides batch_2_pct)"
-        default: ""
-        type: string
       batch_3_pct:
         description: "% of batch 3 data"
         default: "2"
-        type: string
-      batch_3_insert_pct:
-        description: "% of batch 3 inserts (overrides batch_3_pct)"
-        default: ""
         type: string
       batch_2_update_pct:
         description: "% of existing staging rows to update before batch 2 insert"
@@ -124,23 +144,22 @@ on:
         description: "Skip remaining OAT experiments when free disk drops below this %"
         default: "10"
         type: string
+      runner_label:
+        description: "Self-hosted benchmark runner label (empty: any Azure benchmark runner)"
+        default: ""
+        type: string
       timeout_minutes:
         description: "Job timeout in minutes"
         default: "500"
-        type: string
-      runner_label:
-        description: "Optional additional label for an Azure benchmark runner"
-        default: ""
         type: string
 
 concurrency:
   # The two independent Databricks benchmarks share a remote SQL warehouse.
   group: >-
     ci-${{ startsWith(inputs.experiments_file, 'src/containers/benchmark-server/experiments/fabric-ds-sf1-databricks-') && 'fabric-ds-databricks-shared-warehouse' ||
-    format('{0}-{1}-{2}',
-      github.event_name == 'push' && format('push-{0}', github.run_id) || github.ref,
-      inputs.experiments_file || format('inline-sf{0}', inputs.scale_factor),
-      inputs.experiments_file && (inputs.experiments_engines || 'default') || inputs.engines) }}
+    format('{0}{1}',
+      github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines),
+      inputs.runner_label && format('-runner-{0}', inputs.runner_label) || '') }}
   cancel-in-progress: ${{ !startsWith(inputs.experiments_file, 'src/containers/benchmark-server/experiments/fabric-ds-sf1-databricks-') && github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -150,37 +169,65 @@ permissions:
 
 jobs:
   benchmark:
+    name: ${{ matrix.config.experiments_scale_factor && format('benchmark SF{0}', matrix.config.experiments_scale_factor) || 'benchmark' }}
+    # Either one job per fixed post-merge scale or one job with the caller's inputs.
+    # workflow_call requires experiments_file, including when its caller handles a push.
+    strategy:
+      fail-fast: false
+      matrix:
+        config: >-
+          ${{ ((github.event_name == 'push' && !inputs.experiments_file) || inputs.post_merge_profile)
+              && fromJSON('[{
+                "experiments_file": "src/containers/benchmark-server/experiments/gci-sf10-local-engines.json",
+                "experiments_scale_factor": "10",
+                "experiments_openivm_validate": "true",
+                "allow_engine_failures": true,
+                "timeout_minutes": "1440",
+                "publish_dashboard": true
+              }, {
+                "experiments_file": "src/containers/benchmark-server/experiments/gci-sf10-local-engines.json",
+                "experiments_scale_factor": "100",
+                "experiments_engines": "spark,spark-openivm,duckdb,duckdb-openivm,feldera",
+                "experiments_openivm_validate": "false",
+                "allow_engine_failures": true,
+                "timeout_minutes": "1440",
+                "publish_dashboard": true
+              }]') || fromJSON(format('[{0}]', toJSON(inputs))) }}
     runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "${{ inputs.runner_label || 'ivm-bench-azure' }}"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
-    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '500') }}
+    timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '500') }}
 
     env:
+      BENCHMARK_SERVER_HOST_PORT: "0"
       DBT_SERVER_DYNAMIC_PORT: "1"
-      SCALE_FACTOR: ${{ inputs.scale_factor || '10' }}
-      BENCHMARK_RUNS: ${{ inputs.benchmark_runs || '1' }}
-      BATCH_1_INSERT_PCT: ${{ inputs.batch_1_insert_pct || inputs.batch_1_pct || '100' }}
-      BATCH_2_INSERT_PCT: ${{ inputs.batch_2_insert_pct || inputs.batch_2_pct || '1' }}
-      BATCH_3_INSERT_PCT: ${{ inputs.batch_3_insert_pct || inputs.batch_3_pct || '2' }}
-      BATCH_1_PCT: ${{ inputs.batch_1_insert_pct || inputs.batch_1_pct || '100' }}
-      BATCH_2_PCT: ${{ inputs.batch_2_insert_pct || inputs.batch_2_pct || '1' }}
-      BATCH_3_PCT: ${{ inputs.batch_3_insert_pct || inputs.batch_3_pct || '2' }}
-      BATCH_2_UPDATE_PCT: ${{ inputs.batch_2_update_pct || '0' }}
-      BATCH_2_DELETE_PCT: ${{ inputs.batch_2_delete_pct || '0' }}
-      BATCH_3_UPDATE_PCT: ${{ inputs.batch_3_update_pct || '0' }}
-      BATCH_3_DELETE_PCT: ${{ inputs.batch_3_delete_pct || '0' }}
-      SCHEDULE: ${{ inputs.schedule || 'serial-host-parallel-cloud' }}
-      ENGINES: ${{ inputs.engines || 'databricks-enzyme,databricks-openivm,spark,spark-openivm,duckdb,duckdb-openivm,feldera,fabric-jvm-35,fabric-openivm-jvm-35,dbspnet,risingwave,materialize-emulator' }}
-      PRESERVE_RAW: ${{ inputs.preserve_raw || '1' }}
-      OPENIVM_VALIDATE: ${{ inputs.openivm_validate || '0' }}
-      OPENIVM_PROFILE_REFRESH: ${{ inputs.openivm_profile_refresh || '1' }}
-      OPENIVM_QUERY_LOG: ${{ inputs.openivm_query_log || '1' }}
-      STORAGE_METRICS: ${{ inputs.storage_metrics || '1' }}
-      OAT_MIN_FREE_PCT: ${{ inputs.oat_min_free_pct || '10' }}
+      SCALE_FACTOR: ${{ matrix.config.experiments_scale_factor || matrix.config.scale_factor || '10' }}
+      BENCHMARK_RUNS: ${{ matrix.config.benchmark_runs || '1' }}
+      BATCH_1_INSERT_PCT: ${{ matrix.config.batch_1_pct || '100' }}
+      BATCH_2_INSERT_PCT: ${{ matrix.config.batch_2_pct || '1' }}
+      BATCH_3_INSERT_PCT: ${{ matrix.config.batch_3_pct || '2' }}
+      BATCH_1_PCT: ${{ matrix.config.batch_1_pct || '100' }}
+      BATCH_2_PCT: ${{ matrix.config.batch_2_pct || '1' }}
+      BATCH_3_PCT: ${{ matrix.config.batch_3_pct || '2' }}
+      BATCH_2_UPDATE_PCT: ${{ matrix.config.batch_2_update_pct || '0' }}
+      BATCH_2_DELETE_PCT: ${{ matrix.config.batch_2_delete_pct || '0' }}
+      BATCH_3_UPDATE_PCT: ${{ matrix.config.batch_3_update_pct || '0' }}
+      BATCH_3_DELETE_PCT: ${{ matrix.config.batch_3_delete_pct || '0' }}
+      SCHEDULE: ${{ matrix.config.schedule || 'serial-host-parallel-cloud' }}
+      ENGINES: ${{ matrix.config.engines || 'databricks-enzyme,databricks-openivm,spark,spark-openivm,duckdb,duckdb-openivm,feldera,fabric-jvm-35,fabric-openivm-jvm-35,dbspnet,risingwave,materialize-emulator' }}
+      PRESERVE_RAW: ${{ matrix.config.preserve_raw || '1' }}
+      OPENIVM_VALIDATE: ${{ matrix.config.openivm_validate || '0' }}
+      OPENIVM_PROFILE_REFRESH: ${{ matrix.config.openivm_profile_refresh || '1' }}
+      OPENIVM_QUERY_LOG: ${{ matrix.config.openivm_query_log || '1' }}
+      STORAGE_METRICS: ${{ matrix.config.storage_metrics || '1' }}
+      OAT_MIN_FREE_PCT: ${{ matrix.config.oat_min_free_pct || '10' }}
 
     steps:
       - name: "🧹 Clean Docker-owned files"
         run: |
           sudo rm -rf mount/ 2>/dev/null || true
+          # A cancelled run skips Docker cleanup and can leave root-owned outputs that
+          # actions/checkout cannot delete.
+          sudo chown -R "$(id -u):$(id -g)" . 2>/dev/null || true
 
       - uses: actions/checkout@v4
         with:
@@ -196,9 +243,12 @@ jobs:
       - name: "🧬 Resolve experiments file"
         id: experiments
         env:
-          INPUT_EXPERIMENTS_FILE: ${{ inputs.experiments_file || '' }}
-          INPUT_EXPERIMENTS_ENGINES: ${{ inputs.experiments_engines || '' }}
-          SPARK_DBT_THREADS_INPUT: ${{ inputs.spark_dbt_threads || '' }}
+          INPUT_EXPERIMENTS_FILE: ${{ matrix.config.experiments_file || '' }}
+          INPUT_EXPERIMENTS_ENGINES: ${{ matrix.config.experiments_engines || '' }}
+          INPUT_EXPERIMENTS_OPENIVM_VALIDATE: ${{ matrix.config.experiments_openivm_validate || '' }}
+          SPARK_DBT_THREADS_INPUT: ${{ matrix.config.spark_dbt_threads || '' }}
+          EXPERIMENTS_SCALE_FACTOR: ${{ matrix.config.experiments_scale_factor || '' }}
+          ALLOW_ENGINE_FAILURES: ${{ matrix.config.allow_engine_failures && 'true' || 'false' }}
         run: |
           set -euo pipefail
           REPO_ROOT="$(pwd)"
@@ -218,6 +268,30 @@ jobs:
                 "$EXP_FILE" > "$RESOLVED_EXP_FILE"
               EXP_FILE="$RESOLVED_EXP_FILE"
               echo "Overrode pre-built experiment engines: $INPUT_EXPERIMENTS_ENGINES"
+            fi
+            if [[ -n "${INPUT_EXPERIMENTS_OPENIVM_VALIDATE}" ]]; then
+              [[ "$INPUT_EXPERIMENTS_OPENIVM_VALIDATE" =~ ^(true|false)$ ]] || { echo "Invalid OpenIVM validation override"; exit 1; }
+              jq --argjson validate "$INPUT_EXPERIMENTS_OPENIVM_VALIDATE" '
+                .baseline.feature_flags.openivm_validate = $validate |
+                .experiments |= map(if (.feature_flags // {}) | has("openivm_validate")
+                                    then .feature_flags.openivm_validate = $validate else . end)' \
+                "$EXP_FILE" > "$REPO_ROOT/ci-experiments-validate.json"
+              EXP_FILE="$REPO_ROOT/ci-experiments-validate.json"
+              echo "Overrode OpenIVM validation: $INPUT_EXPERIMENTS_OPENIVM_VALIDATE"
+            fi
+            jq --argjson allow "$ALLOW_ENGINE_FAILURES" '
+              .baseline.feature_flags.allow_engine_failures = $allow |
+              .experiments |= map(if (.feature_flags // {}) | has("allow_engine_failures")
+                                  then .feature_flags.allow_engine_failures = $allow else . end)' \
+              "$EXP_FILE" > "$REPO_ROOT/ci-experiments-policy.json"
+            EXP_FILE="$REPO_ROOT/ci-experiments-policy.json"
+            if [[ -n "$EXPERIMENTS_SCALE_FACTOR" ]]; then
+              [[ "$EXPERIMENTS_SCALE_FACTOR" =~ ^(10|100)$ ]] || { echo "Invalid dashboard scale"; exit 1; }
+              jq --argjson sf "$EXPERIMENTS_SCALE_FACTOR" \
+                '.baseline.scale_factor = $sf |
+                 .experiments |= map(.scale_factor = $sf | .label = "GCI SF\($sf) standard TPC-DI: local engines")' \
+                "$EXP_FILE" > "$REPO_ROOT/ci-experiments-scale.json"
+              EXP_FILE="$REPO_ROOT/ci-experiments-scale.json"
             fi
           else
             EXP_FILE="$REPO_ROOT/ci-experiments.json"
@@ -316,7 +390,7 @@ jobs:
         if: ${{ !cancelled() && steps.docker-preflight.outcome != 'failure' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          PR_NUMBER: ${{ matrix.config.pr_number || '' }}
           BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
         run: bash tools/scripts/github/post-pr-comment.sh
 
@@ -348,28 +422,24 @@ jobs:
             # everything it finished.
             mount/cost-model-bench/**
             ci-experiments.json
+            ci-experiments-scale.json
             ci-results/
           if-no-files-found: warn
           retention-days: 30
 
       - name: Publish dashboard snapshot
         if: >-
-          success() && inputs.publish_dashboard && steps.benchmark.outcome == 'success' &&
+          success() && matrix.config.publish_dashboard && steps.benchmark.outcome == 'success' &&
           ((github.event_name == 'pull_request' &&
             github.event.pull_request.head.repo.full_name == github.repository) ||
            ((github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
             github.repository == 'openivm/ivm-bench' &&
-            github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-        continue-on-error: true
+            (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+             (github.event_name == 'workflow_dispatch' && (inputs.trusted_branch || inputs.post_merge_profile) &&
+              startsWith(github.ref, 'refs/heads/')))))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          status=0
-          bash tools/dashboard-ci.sh || status=$?
-          if (( status != 0 )); then
-            echo "::warning::Dashboard publication failed (exit $status). See this step's log for details."
-            exit "$status"
-          fi
+        run: bash tools/dashboard-ci.sh
 
       - name: "🧹 Docker cleanup"
         if: always()

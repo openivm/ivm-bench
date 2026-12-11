@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional
@@ -24,7 +24,10 @@ from models.config import BenchmarkConfig, is_cloud_engine, workload_cache_key
 from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, BenchmarkResult, EngineResult
 from services import oat_runner
-from services.source_row_counts import collect_source_row_counts, collect_extended_source_row_counts
+from services.source_row_counts import (
+    collect_source_row_counts, collect_extended_source_row_counts,
+    load_generation_manifest, validate_against_manifest,
+)
 from services.db import DB_LOCK, get_db
 from services.docker_manager import DockerManager
 from services.engine_runner import EngineRunner, OpenIvmValidationError
@@ -530,8 +533,8 @@ class Orchestrator:
 
         self.emit("=== Phase 1: Complete ===")
 
-    def _run_datagen(self) -> None:
-        """Prepare the selected workload's shared source artifacts."""
+    def _run_datagen(self, exp_idx: Optional[int] = None) -> None:
+        """Prepare the selected workload's shared source artifacts (idempotent)."""
         if self._config.workload == "extended-tpcds":
             repo = self._config.repo_dir
             mgr = DockerManager(os.path.join(repo, "docker/docker-compose.extended-tpcds-datagen.yml"),
@@ -548,6 +551,14 @@ class Orchestrator:
             return
         self.emit("  [datagen] Building images")
         repo = self._config.repo_dir
+        sf = str(self._config.scale_factor)
+        log_dirs = [os.path.join(repo, "mount/logs", sf, "datagen")]
+        # mount/logs is overwritten per experiment; keep a per-experiment copy
+        # with the OAT artifacts so every generation run stays diagnosable.
+        if exp_idx is not None and getattr(self, "_oat_run_id", None):
+            log_dirs.append(os.path.join(
+                repo, "mount", "oat-state", self._oat_run_id, f"exp-{exp_idx:03d}", "datagen",
+            ))
         mgr = DockerManager(
             os.path.join(repo, "docker/docker-compose.datagen.yml"),
             project_name="datagen",
@@ -564,12 +575,18 @@ class Orchestrator:
         while True:
             mgr.update_env({"DIGEN_INCREMENTAL_BATCHES": str(horizon)})
             self.emit(f"  [datagen] Running tpc-di-gen → spark-digen-delta (horizon={horizon})")
-            log_dir = os.path.join(repo, "mount/logs", str(self._config.scale_factor), "datagen")
-            os.makedirs(log_dir, exist_ok=True)
-            with open(os.path.join(log_dir, f"horizon-{horizon}.log"), "w", encoding="utf-8") as log_file:
+            with ExitStack() as stack:
+                log_files = []
+                for log_dir in log_dirs:
+                    os.makedirs(log_dir, exist_ok=True)
+                    log_files.append(stack.enter_context(open(
+                        os.path.join(log_dir, f"horizon-{horizon}.log"), "w", encoding="utf-8",
+                    )))
+
                 def capture(line):
-                    log_file.write(line + "\n")
-                    log_file.flush()
+                    for log_file in log_files:
+                        log_file.write(line + "\n")
+                        log_file.flush()
                     logger.info("[datagen] %s", line)
 
                 try:
@@ -594,6 +611,19 @@ class Orchestrator:
                     raise RuntimeError(f"{exc}\nDatagen container logs:\n{logs[-6000:]}") from exc
                 finally:
                     mgr.down()
+                    cache_dir = os.path.join(repo, "mount", "datagen-cache", sf, "digen")
+                    if self._config.repeated_refresh:
+                        cache_dir = os.path.join(cache_dir, f"horizon-{horizon}")
+                    # On a cache hit this is the log of the run that produced the data.
+                    generator_log = os.path.join(cache_dir, "generator.log")
+                    for log_dir in log_dirs:
+                        try:
+                            if os.path.isfile(generator_log):
+                                shutil.copyfile(generator_log, os.path.join(
+                                    log_dir, f"generator-horizon-{horizon}.log",
+                                ))
+                        except OSError as exc:
+                            logger.warning("Could not preserve %s: %s", generator_log, exc)
             if not self._config.repeated_refresh:
                 break
             plan_path = os.path.join(repo, "mount", "raw", str(self._config.scale_factor),
@@ -613,10 +643,10 @@ class Orchestrator:
                 f"  [datagen] Measured {plan['available_insert_rows']:,} reservoir rows; "
                 f"need {plan['required_insert_rows']:,}; extending native horizon to {horizon}"
             )
+        self._datagen_horizon = horizon
         self.emit("  [datagen] Complete")
 
         # Fix permissions
-        sf = str(self._config.scale_factor)
         delta_dir = os.path.join(repo, "mount", "raw", sf, "delta")
         os.system(f"docker run --rm -v {delta_dir}:/data alpine chmod -R 777 /data")
 
@@ -684,6 +714,23 @@ class Orchestrator:
                 f"{batch['total_rows']:,} (configured="
                 f"{counts['configured_insert_pct'][str(batch_num)]}%; {tables})"
             )
+        manifest = None
+        # Fabric-DS sources come from its own plan, not from DIGen.
+        if inputs.workload != 'extended-tpcds':
+            horizon = getattr(self, "_datagen_horizon", 2)
+            digen_dir = os.path.join(repo, "mount", "datagen-cache", str(inputs.scale_factor), "digen")
+            if inputs.repeated_refresh:
+                digen_dir = os.path.join(digen_dir, f"horizon-{horizon}")
+            try:
+                manifest = load_generation_manifest(
+                    digen_dir, scale_factor=inputs.scale_factor, incremental_batches=horizon,
+                )
+                # Augmented and repeated profiles re-window events, so only the
+                # standard profile maps generated files one-to-one onto Delta tables.
+                if not inputs.repeated_refresh and not inputs.batch_2_days:
+                    validate_against_manifest(counts, manifest, counts["configured_insert_pct"])
+            except ValueError as exc:
+                counts["generation_error"] = str(exc)
         if self._oat_run_id is not None:
             out_dir = os.path.join(
                 repo, "mount", "oat-state", self._oat_run_id,
@@ -695,6 +742,15 @@ class Orchestrator:
                 "w", encoding="utf-8",
             ) as out_file:
                 json.dump(counts, out_file, indent=2, sort_keys=True)
+            if manifest is not None:
+                with open(
+                    os.path.join(out_dir, "generation-manifest.json"), "w", encoding="utf-8",
+                ) as out_file:
+                    json.dump(manifest, out_file, indent=2, sort_keys=True)
+        if "generation_error" in counts:
+            raise RuntimeError(
+                f"Refusing to benchmark unverified TPC-DI sources: {counts['generation_error']}"
+            )
 
     def _run_duckdb_openivm_build(self) -> None:
         """Build DuckDB-OpenIVM binary (idempotent)."""
@@ -969,6 +1025,8 @@ class Orchestrator:
     def _run_benchmark_repetitions(self) -> None:
         """Run the full engine benchmark one or more times and average results."""
         run_count = max(1, self._config.benchmark_runs)
+        if run_count != 1 and os.environ.get("ALLOW_ENGINE_FAILURES", "0") == "1":
+            raise ValueError("Recorded engine failures require one benchmark repetition; rerun via a new workflow attempt")
         self._config.benchmark_runs = run_count
         self._result.repetition_count = run_count
 
@@ -1125,8 +1183,7 @@ class Orchestrator:
             else:
                 self.emit(f"  Running {len(engines)} engines SERIALLY")
                 failed = self._run_engines_serial(engine_configs)
-                if failed:
-                    raise RuntimeError(f"Engines failed: {', '.join(failed)}")
+                self._require_engine_outcomes(failed)
 
         self.emit("=== Phase 2: Complete ===")
 
@@ -1167,8 +1224,19 @@ class Orchestrator:
                 )
         finally:
             self._config = orig
-        if failed:
-            raise RuntimeError(f"Engines failed: {', '.join(failed)}")
+        self._require_engine_outcomes(failed)
+
+    def _require_engine_outcomes(self, failed: List[str]) -> None:
+        if not failed:
+            return
+        if os.environ.get("ALLOW_ENGINE_FAILURES", "0") == "1" and all(
+            self._result.engines.get(name)
+            and self._result.engines[name].extra.get("failure_kind") == "engine"
+            for name in failed
+        ):
+            self.emit(f"Recorded engine failures (not successful timings): {', '.join(failed)}")
+            return
+        raise RuntimeError(f"Engines failed: {', '.join(failed)}")
 
     def _build_engine_images(self) -> None:
         """Build Docker images for all selected engines."""
@@ -1279,8 +1347,7 @@ class Orchestrator:
 
         # Check if any failed
         failed = [n for n, r in self._result.engines.items() if r.status == "failed"]
-        if failed:
-            raise RuntimeError(f"Engines failed: {', '.join(failed)}")
+        self._require_engine_outcomes(failed)
 
     def _run_engine_wave(self, engines: List[str], engine_configs: Dict) -> None:
         """Run a wave of engines in parallel.
@@ -1329,6 +1396,7 @@ class Orchestrator:
                     er = runner.result
                     er.status = "failed"
                     er.error = str(e)
+                    er.extra["failure_kind"] = "infrastructure"
                     self._result.engines[name] = er
                     self.emit(f"[{name}] FAILED: {e}")
 
@@ -1631,7 +1699,7 @@ class Orchestrator:
             elif self._compiler_bench_enabled():
                 self.emit("  [datagen] Skipped: compiler-bench uses its own TPC-C data")
             else:
-                self._run_datagen()
+                self._run_datagen(exp_idx)
                 self._record_source_row_counts(exp_idx, inputs)
 
             # Re-check disk AFTER datagen. SF=1000 may blow the threshold
@@ -1686,7 +1754,9 @@ class Orchestrator:
             # wipe — that path survives all cleanup and gives us the Spark
             # driver/executor logs needed to root-cause the failure.
             archive_dir: Optional[str] = None
-            if status == "failed" and self._oat_run_id is not None:
+            if self._oat_run_id is not None and (
+                status == "failed" or any(e.status == "failed" for e in self._result.engines.values())
+            ):
                 archive_dir = os.path.join(
                     repo, "mount", "oat-state", self._oat_run_id,
                     f"exp-{exp_idx:03d}", "forensics",

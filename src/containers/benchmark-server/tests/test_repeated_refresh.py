@@ -167,6 +167,10 @@ class RepeatedRefreshTest(unittest.TestCase):
                 orchestrator._config = BenchmarkConfig(
                     repo_dir=root, repeated_refresh=True, engines=[engine],
                 )
+                orchestrator._oat_run_id = "run"
+                generator_log = Path(root, "mount/datagen-cache/3/digen/horizon-2/generator.log")
+                generator_log.parent.mkdir(parents=True)
+                generator_log.write_text("Exception in thread HouseKeeper")
                 orchestrator.emit = Mock()
                 orchestrator._heartbeat = Mock(side_effect=lambda _: nullcontext())
                 manager = Mock()
@@ -181,7 +185,7 @@ class RepeatedRefreshTest(unittest.TestCase):
                 manager.up.side_effect = fail
                 with patch("services.orchestrator.DockerManager", return_value=manager):
                     with self.assertRaisesRegex(RuntimeError, "generator thread failed"):
-                        orchestrator._run_datagen()
+                        orchestrator._run_datagen(7)
                 expected_services = [["tpc-di-gen", "spark-digen-delta"]]
                 if engine == "risingwave":
                     expected_services.insert(0, ["iceberg-minio"])
@@ -189,9 +193,11 @@ class RepeatedRefreshTest(unittest.TestCase):
                     [call.kwargs["services"] for call in manager.up.call_args_list], expected_services,
                 )
                 manager.down.assert_called_once()
-                log = Path(root, "mount/logs/3/datagen/horizon-2.log").read_text()
-                self.assertIn("generator started", log)
-                self.assertIn("HoldingHistory", log)
+                for log_dir in ("mount/logs/3/datagen", "mount/oat-state/run/exp-007/datagen"):
+                    log = Path(root, log_dir, "horizon-2.log").read_text()
+                    self.assertIn("generator started", log)
+                    self.assertIn("HoldingHistory", log)
+                    self.assertIn("HouseKeeper", Path(root, log_dir, "generator-horizon-2.log").read_text())
 
     def test_legacy_defaults_and_both_repeated_workloads(self):
         self.assertEqual(BenchmarkConfig().batch_count, 3)

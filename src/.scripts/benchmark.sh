@@ -22,6 +22,8 @@
 #   mount/oat-state/latest → <oat_run_id>
 #
 # Environment variables:
+#   BENCHMARK_SERVER_HOST_PORT — published host port (default: 9000).
+#                    CI uses 0 to let Docker assign an available port.
 #   BENCHMARK_RUNS — repeat the full 3-batch benchmark N times and average
 #                    the per-engine batch timings (default: 1)
 #   OAT_MIN_FREE_PCT — minimum % free disk under repo root to keep running.
@@ -185,13 +187,25 @@ trap 'exit 143' TERM
 
 echo "=== Starting benchmark-server ==="
 docker compose -f "$COMPOSE_FILE" -p "$SERVER_PROJECT" up -d --build
-SERVER_ADDRESS="$(docker compose -f "$COMPOSE_FILE" -p "$SERVER_PROJECT" port benchmark-server 9000)"
-SERVER_URL="http://$SERVER_ADDRESS"
-echo "Benchmark server URL: $SERVER_URL"
+
+if ! bindings="$(docker compose -f "$COMPOSE_FILE" -p "$SERVER_PROJECT" port benchmark-server 9000)" ||
+   [[ ! "${bindings%%$'\n'*}" =~ ^([^[:space:]]+):([1-9][0-9]{0,4})$ ]] ||
+   (( BASH_REMATCH[2] > 65535 )); then
+  echo "ERROR: Cannot resolve benchmark-server:9000 for $SERVER_PROJECT (got '$bindings')" >&2
+  exit 1
+fi
+server_host="${BASH_REMATCH[1]}"
+server_port="${BASH_REMATCH[2]}"
+case "$server_host" in
+  0.0.0.0) server_host=127.0.0.1 ;;
+  '::'|'[::]') server_host='[::1]' ;;
+esac
+server_url="http://${server_host}:${server_port}"
+echo "=== $SERVER_PROJECT benchmark-server: $server_url ==="
 
 HEALTH_OK=0
 for i in $(seq 1 $HEALTH_RETRIES); do
-  if curl -sf "$SERVER_URL/health" >/dev/null 2>&1; then
+  if curl -sf "$server_url/health" >/dev/null 2>&1; then
     HEALTH_OK=1
     break
   fi
@@ -206,7 +220,7 @@ if [[ "$HEALTH_OK" != "1" ]]; then
 fi
 
 # Start explicitly so configuration errors reach CI before opening the SSE stream.
-if ! curl -sS --fail-with-body --request POST "$SERVER_URL/benchmark"; then
+if ! curl -sS --fail-with-body --request POST "$server_url/benchmark"; then
   echo "=== FAILURE — benchmark-server rejected the experiment ==="
   docker compose -f "$COMPOSE_FILE" -p "$SERVER_PROJECT" logs benchmark-server
   exit 1
@@ -230,7 +244,7 @@ while IFS= read -r line; do
       fi
       ;;
   esac
-done < <(curl -sfN "$SERVER_URL/benchmark/stream" 2>/dev/null)
+done < <(curl -sfN "$server_url/benchmark/stream" 2>/dev/null)
 
 echo ""
 echo "=== OAT sweep finished — status: ${FINAL_STATUS} ==="

@@ -8,8 +8,7 @@ services:
       context: ../src/containers
       dockerfile: benchmark-server/Dockerfile
     ports:
-      - target: 9000
-        host_ip: 127.0.0.1
+      - "${BENCHMARK_SERVER_HOST_PORT:-9000}:9000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

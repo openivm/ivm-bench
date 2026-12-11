@@ -1,7 +1,7 @@
 # Manual cloud CI
 
-Cloud CI is opt-in; GCI still gates PRs using the affected local engines and
-runs every local engine after each merge to `main` (see
+Cloud CI is opt-in. GCI gates PRs using the affected local engines; only CI
+runs after a merge to `main`, benchmarking eight local engines at SF10 and five at SF100 (see
 [affected engines](CI_VS_GCI.md#affected-engines)). Cloud engines never run in
 GCI. To reproduce a GCI subset, dispatch CI with the GCI preset and
 `-f experiments_engines=<engine>[,<engine>...]`. In
@@ -32,6 +32,9 @@ before it expires; the router cannot renew it. Other cloud credentials stay in
 
 CI uses any available Linux x64 self-hosted runner with the `ivm-bench-azure`
 label. Omit `runner` when dispatching CI; individual machines cannot be selected.
+CI sets `BENCHMARK_SERVER_HOST_PORT=0` so Docker assigns an available host port
+to each run. `benchmark.sh` prints the URL it uses for health and progress.
+Local runs still publish port 9000 by default.
 
 Use `schedule=parallel` for parallel engine execution. Experiment files still
 accept the legacy `parallel` setting.
