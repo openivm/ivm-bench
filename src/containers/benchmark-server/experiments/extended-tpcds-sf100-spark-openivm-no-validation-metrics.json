@@ -30,7 +30,10 @@
       "preserve_raw": true,
       "spark_metrics_capture": true,
       "openivm_profile_refresh": true,
-      "extended_spark_profile": true
+      "extended_spark_profile": true,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true
     },
     "spark_tunables": {
       "shuffle_partitions": 256,

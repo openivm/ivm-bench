@@ -1,11 +1,6 @@
 # Fabric-DS needs bounded-memory state; keep spilling opt-in for other workloads.
 services:
   dbspnet-server:
-    build:
-      network: host
-      args:
-        DBSPNET_REPO: "https://github.com/clast-project/dbsp-net.git"
-        DBSPNET_COMMIT: "ffb54826f515f360808fa1b2ce9e9a0344df74ad"
     environment:
       DBSPNET_WORKERS: "12"
       DBSPNET_SPILL: "on"
