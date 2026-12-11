@@ -363,7 +363,7 @@ class EngineRunner:
             if name == "materialize-emulator" and (
                 compiler_bench or self._config.repeated_refresh or self._config.workload not in ("standard", "extended-tpcds")
             ):
-                raise ValueError("Materialize Emulator requires standard TPC-DI or Fabric-DS; compiler-bench and repeated TPC-DI refreshes are unsupported")
+                raise ValueError("Materialize Emulator requires standard TPC-DI or IVM-DS; compiler-bench and repeated TPC-DI refreshes are unsupported")
             if (
                 self._config.workload != "extended-tpcds"
                 and name not in ("duckdb", "duckdb-openivm")
@@ -1142,7 +1142,7 @@ class EngineRunner:
                 suffix = '' if kind == 'profile' else '-'+kind.replace('_','-')
                 with open(os.path.join(results_dir,f'{name}-profile{suffix}-batch{batch_num}.csv'),'w') as handle:
                     handle.write(content)
-            self._emit(f"[{name}] Fabric-DS profiling: {profile['status']}")
+            self._emit(f"[{name}] IVM-DS profiling: {profile['status']}")
             if profile['status'] == 'failed' or (os.environ.get('OPENIVM_PROFILE_REFRESH','0') == '1'
                                                and profile['status'] in ('not_collected','disabled')):
                 raise RuntimeError(f"{name} profiling failed: {profile.get('error','no profiling result returned')}")

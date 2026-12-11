@@ -117,7 +117,7 @@ class BatchProfile:
                 payload.update(status='not_supported', kind='model_commands',
                                reason='engine has no OpenIVM refresh-step exporter; available model command times retained')
         except Exception as error:
-            logging.exception('Fabric-DS %s batch %s profiling failed', self.engine, self.batch_num)
+            logging.exception('IVM-DS %s batch %s profiling failed', self.engine, self.batch_num)
             payload.update(status='failed', error=str(error))
         return payload
 

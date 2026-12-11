@@ -5,7 +5,7 @@ import json
 from dataclasses import fields
 from pathlib import Path
 
-from models.config import BenchmarkConfig, ExtendedTPCDSOptions
+from models.config import BenchmarkConfig, ExtendedTPCDSOptions, canonical_workload
 
 
 def _insert_pct(batch_num: int, default: str) -> str:
@@ -31,7 +31,7 @@ def load_config() -> BenchmarkConfig:
         refresh_count=os.environ.get("REFRESH_COUNT", "20"),
         refresh_pct=os.environ.get("REFRESH_PCT", "1"),
         scale_factor=float(os.environ.get("SCALE_FACTOR", "3")),
-        workload=os.environ.get("WORKLOAD") if os.environ.get("WORKLOAD") == "extended-tpcds" else os.environ.get("TPCDI_WORKLOAD", "standard"),
+        workload="extended-tpcds" if canonical_workload(os.environ.get("WORKLOAD")) == "extended-tpcds" else os.environ.get("TPCDI_WORKLOAD", "standard"),
         extended_tpcds=ExtendedTPCDSOptions(**json.loads(os.environ.get("EXTENDED_TPCDS_OPTIONS", "{}"))),
         benchmark_runs=int(os.environ.get("BENCHMARK_RUNS", "1")),
         batch_2_days=int(os.environ.get("TPCDI_BATCH_2_DAYS", "0")),

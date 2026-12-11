@@ -715,7 +715,7 @@ class Orchestrator:
                 f"{counts['configured_insert_pct'][str(batch_num)]}%; {tables})"
             )
         manifest = None
-        # Fabric-DS sources come from its own plan, not from DIGen.
+        # IVM-DS sources come from its own plan, not from DIGen.
         if inputs.workload != 'extended-tpcds':
             horizon = getattr(self, "_datagen_horizon", 2)
             digen_dir = os.path.join(repo, "mount", "datagen-cache", str(inputs.scale_factor), "digen")
@@ -1322,7 +1322,7 @@ class Orchestrator:
                 runner = EngineRunner(self._config, ec, self.emit, self._benchmark_id)
                 result = runner.run()
             except Exception as e:
-                # Preserve partial evidence when execution has started. Fabric-DS
+                # Preserve partial evidence when execution has started. IVM-DS
                 # continues after setup, execution or validation errors; other
                 # workloads retain exception propagation.
                 er = runner.result if runner is not None else EngineResult(engine=name)

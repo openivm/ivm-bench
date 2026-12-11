@@ -18,7 +18,7 @@ class DatabricksResourcesTest(unittest.TestCase):
         root=Path(__file__).parents[1]
         experiments=[]
         for engine in ('databricks-enzyme','databricks-openivm'):
-            experiment,=parse_experiments_json((root/f'experiments/fabric-ds-sf1-{engine}.json').read_text())
+            experiment,=parse_experiments_json((root/f'experiments/ivm-ds-sf1-{engine}.json').read_text())
             experiments.append(experiment)
             self.assertEqual(experiment.engines,[engine])
             self.assertTrue(experiment.extended_tpcds.databricks_require_serverless)

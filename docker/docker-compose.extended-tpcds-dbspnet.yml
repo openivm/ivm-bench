@@ -1,4 +1,4 @@
-# Fabric-DS needs bounded-memory state; keep spilling opt-in for other workloads.
+# IVM-DS needs bounded-memory state; keep spilling opt-in for other workloads.
 services:
   dbspnet-server:
     environment:

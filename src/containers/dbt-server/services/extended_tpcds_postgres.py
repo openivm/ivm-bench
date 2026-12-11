@@ -1,4 +1,4 @@
-"""Fabric-DS on native continuously maintained PostgreSQL-wire engines."""
+"""IVM-DS on native continuously maintained PostgreSQL-wire engines."""
 import hashlib
 import io
 import json
@@ -280,7 +280,7 @@ def replay(connection, manifest, directory, batch, engine):
                 updates.append(op)
             else:
                 allowed = 'inserts and updates' if engine == 'materialize-emulator' else 'insert-only mutations'
-                raise ValueError(f'{engine} Fabric-DS currently requires {allowed}')
+                raise ValueError(f'{engine} IVM-DS currently requires {allowed}')
     checked_images = images + [(op['table'], op[side]) for op in updates for side in ('before', 'after')]
     for table,image in checked_images:
         if table not in manifest['schemas'] or mutations.file_checksum(directory/image['path'])!=image['sha256']:

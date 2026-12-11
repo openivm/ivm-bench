@@ -398,3 +398,15 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class IVMDSNameTest(unittest.TestCase):
+    def test_ivm_ds_and_extended_tpcds_parse_to_the_same_experiment(self):
+        from models.experiments import parse_experiments_json
+        options = {'profile': 'calibrated', 'query_cohort': 'all'}
+        new, = parse_experiments_json(json.dumps({'experiments': [{'workload': 'ivm-ds', 'ivm_ds': options, 'engines': ['duckdb']}]}))
+        old, = parse_experiments_json(json.dumps({'experiments': [{'workload': 'extended-tpcds', 'extended_tpcds': options, 'engines': ['duckdb']}]}))
+        self.assertEqual(new.workload, 'extended-tpcds')
+        self.assertEqual(new.extended_tpcds, old.extended_tpcds)
+        with self.assertRaisesRegex(ValueError, 'either ivm_ds or extended_tpcds'):
+            parse_experiments_json(json.dumps({'experiments': [{'workload': 'ivm-ds', 'ivm_ds': options, 'extended_tpcds': options}]}))

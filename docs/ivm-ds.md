@@ -1,15 +1,41 @@
-# Fabric-DS workload
+# IVM-DS workload
 
-Fabric-DS combines TPC-DS retail data with generated metadata and a
+IVM-DS combines TPC-DS retail data with generated metadata and a
 materialized analytical pipeline patterned after Insights. It is an experimental
 IVM workload derived from TPC-DS, with its own queries, data profiles and update
 streams. Its results are not comparable to officially published TPC-DS results.
 
-The existing `extended-tpcds` configuration key and file paths are retained.
+IVM-DS was previously called Fabric-DS. Experiments set `"workload": "ivm-ds"`
+with options under `ivm_ds`. The `extended-tpcds` key, the `extended_tpcds` options
+block and the internal module paths are still accepted. Results recorded before
+the arrival-time batches and maintenance-only timing (December 2026) are not
+comparable with current runs.
+
+**Refresh batches.** Insertion and mixed batches are the next slice of each event
+feed's timeline. They are not copies of existing rows. The planner orders each feed
+by event date, with a seeded tie-break, and loads the earliest share initially. It
+then replays later slices with their original physical IDs. Percentages share one
+unit, so `100/1/1` loads the earliest 100/102 of each feed, then two slices of 1/102.
+
+**Timing.** `duration_s` is maintenance time only:
+
+| Engine kind | What `duration_s` measures |
+| --- | --- |
+| Lazy (Spark, Fabric, Databricks, DuckDB) | Model refreshes |
+| Paused streaming (Feldera, DBSP.NET) | Resume until drained |
+| Eager (RisingWave, Materialize) | Source writes plus completion fences |
+
+`source_apply_s` and `source_guard_s` report source replay and integrity checks
+separately. Row counts and validation are excluded.
+
+**Cross-engine validation.** Same-engine validation compares incremental output
+with a full recomputation on that engine. Local Spark engines also compare every
+output with a DuckDB rebuild of the untranslated model SQL (`cross_engine` in the
+validation result).
 
 ### Batch profiling
 
-`feature_flags.openivm_profile_refresh` enables Fabric-DS telemetry on every
+`feature_flags.openivm_profile_refresh` enables IVM-DS telemetry on every
 engine path. Collection runs on the workload's own sessions before independent
 validation and outside the reported source/model batch timer. Instrumentation
 inside the engine remains part of measured command time; container CPU counters
@@ -33,7 +59,7 @@ partial, unsupported and failed profiling are distinguished. Enabled profiling
 that returns no fresh OpenIVM steps, or fails to reach the container, fails the
 engine attempt after saving diagnostics; other engines still continue. Profile
 step totals can overlap and must not be added to complete-command times.
-Older Fabric-DS runs could record the flag as ON while bypassing profiling;
+Older IVM-DS runs could record the flag as ON while bypassing profiling;
 the flag alone is not evidence that those runs contain native profiles.
 The existing OpenIVM profile JSON also summarizes statement counts and times by
 kind and refresh ID alongside the recorded strategy and command span. Statement
@@ -57,7 +83,7 @@ static. These eligibility checks are included in initial model command time.
 The pinned EXPLAIN registers an empty cold-DAG table; initialization removes its
 owned stub before creating the real MV in the fresh experiment namespace.
 
-The Fabric-DS presets set `spark_tunables.refresh_adaptive_broadcast: false`.
+The IVM-DS presets set `spark_tunables.refresh_adaptive_broadcast: false`.
 This disables AQE broadcast promotion inside the engine's existing heavy-refresh
 scopes. It preserves plan-time broadcasts for small affected-key DELETE MERGEs;
 the session-wide 100 MiB threshold is unchanged. The optional knob leaves other
@@ -65,7 +91,7 @@ workloads' default policy intact.
 
 ### SF100 all-engine run
 
-`experiments/extended-tpcds-sf100.json` selects all ten engines serially, one
+`experiments/ivm-ds-sf100.json` selects all ten engines serially, one
 repetition, insertion `100/1/0.01`, validation ON and 256 Spark shuffle
 partitions. The 100 GB target measures initial extended-source Parquet column
 chunks before compression. Shared source preparation runs once; each engine
@@ -77,7 +103,7 @@ artifact; independent engines continue. The experiment reports failure after all
 requested engines have been attempted if any failed. A shared source-preparation
 failure still aborts because no engine can execute the requested dataset.
 
-DBSP.NET's Fabric-DS-only Compose overlay enables spilling with 12 workers,
+DBSP.NET's IVM-DS-only Compose overlay enables spilling with 12 workers,
 262,144-row chunks, a 1,024 MiB block cache and a host-mounted scratch directory.
 No explicit heap or memory-pressure limit, alternate GC or snapshots are set.
 Spill files stay outside uploaded artifacts and are removed by per-experiment
@@ -331,7 +357,7 @@ at the target scale without changing the validation tolerance. The local
 165,616-row snapshot is unchanged; full SF25 acceptance is pending.
 
 The branch incorporates `main` at `fef6041`, including its shared SQL catalog,
-CI/GCI entry points, cleanup isolation and default engine updates. Fabric-DS
+CI/GCI entry points, cleanup isolation and default engine updates. IVM-DS
 retains its standalone query catalog; its adapters select DuckDB or Spark SQL explicitly
 when using the shared comparison templates. The Spark WF test pin is
 still required until that feature is merged upstream. Local checks cover 151
@@ -660,12 +686,12 @@ SF25 must not be interpreted as a 25 GB cap on this extended workload.
 
 | Mode | Changes after initial construction |
 | --- | --- |
-| `insertion` | A seeded selection of event-feed payloads receives fresh physical IDs; selection varies per batch |
+| `insertion` | The next time slice of each event feed arrives with its original physical IDs |
 | `updates` | Existing rows change quantity, assessment, parent state, capacity, channel status or offer attributes |
 | `deletes` | Existing event rows and current metadata rows are removed, exercising retraction and fallback joins |
 | `days` | Previously withheld event rows arrive one calendar day per batch, preserving their original IDs and timestamps |
 | `repeated_insertions` | The same selected payloads are inserted each round with new physical IDs; business keys and timestamps repeat |
-| `mixed` | Disjoint updates and deletes affect existing rows, followed by inserts |
+| `mixed` | Disjoint updates and deletes affect existing rows, followed by the next arrival slice |
 
 Construct a three-batch mixed-DML run and check all 96 models after each batch:
 
@@ -688,22 +714,23 @@ from the daily scenario. Optional update/delete percentages can accompany days;
 an insert percentage cannot override the event-date partition.
 
 For repeated insertions, use `--mode repeated_insertions --batches 10 --insert-pct 1`.
-Ordinary and repeated insertions are declared synthetic copies of generated feed
-rows, rather than newly generated TPC-DS sales or new customers/items. They retain
-the extension entity budget and test multiplicity and deduplication. Original
-TPC-DS remains unchanged. Repeated source-image delivery with the same physical
+Repeated insertions are declared synthetic copies of generated feed rows. They
+test multiplicity and deduplication. Ordinary insertions withhold the end of each
+feed's timeline, so no row is duplicated. Original TPC-DS remains unchanged. Repeated source-image delivery with the same physical
 IDs is a retry scenario and is rejected, rather than counted as another insertion.
 
 The five independently arriving feeds are purchase usage, engagement status,
-customer status, receipts and secondary observations. Insert percentage is a
-deterministic hash-bucket fraction of each frozen feed pool, not of its growing
-current table. Initial percentage samples those feeds; static metadata is loaded
-in full. Update/delete percentages sample existing rows in nine mutable sources,
+customer status, receipts and secondary observations. For insertion and mixed
+plans, the initial and insert percentages divide each feed's arrival order
+(cumulative share = (initial + inserted so far) / (initial + all inserts)). With a
+mutation cohort, only that cohort's events are withheld; other households load
+their whole history initially. Repeated insertions instead take a hash-bucket
+fraction of the frozen feed pool. Static metadata is loaded in full. Update/delete percentages sample existing rows in nine mutable sources,
 using only current rows for metadata histories. Actual affected row counts are
 recorded per source and operation. The two mutation buckets are disjoint and their
 percentages must sum to at most 100. Fractional percentages are supported.
 
-The `fabric-ds-sf1-update-sweep.json` preset compares one 0.25% refresh,
+The `ivm-ds-sf1-update-sweep.json` preset compares one 0.25% refresh,
 one 1% refresh, and four 0.25% refreshes on the same initial snapshot.
 Update-only plans cut a fixed seeded sequence of hash buckets at cumulative
 percentage boundaries. One 1% refresh and four 0.25% refreshes therefore update
@@ -741,8 +768,9 @@ duplicates, nulls and surrogate keys. The reference reverses physical input orde
 to detect ambiguous winner selection. Independent temporal/quantity checks run
 too. Validation is enabled by default; `--no-validate` disables it explicitly.
 `results.json` and `work.duckdb` retain each run's evidence and final state.
-Source-replay wall time includes integrity guards and is labeled as such; model
-SQL durations exclude source replay and reference validation. These are diagnostic
+Source-replay wall time includes integrity guards and is labeled as such. Model
+SQL durations and `duration_s` exclude source replay, row counts and reference
+validation. These are diagnostic
 full-recomputation runs, rather than incremental-engine timings.
 
 The [recorded mode validation](../src/workloads/extended-tpcds/validation/modes-sf001.json)
@@ -753,11 +781,11 @@ stress profile. All 1,126 model comparisons matched. Small-input tests cover all
 
 ## OAT integration and current engine results
 
-Use the checked-in [mixed-DML smoke experiment](../src/containers/benchmark-server/experiments/extended-tpcds-smoke.json)
+Use the checked-in [mixed-DML smoke experiment](../src/containers/benchmark-server/experiments/ivm-ds-smoke.json)
 through the existing entry point:
 
 ```bash
-export BENCHMARK_EXPERIMENTS_FILE="$PWD/src/containers/benchmark-server/experiments/extended-tpcds-smoke.json"
+export BENCHMARK_EXPERIMENTS_FILE="$PWD/src/containers/benchmark-server/experiments/ivm-ds-smoke.json"
 bash src/.scripts/benchmark.sh
 ```
 
@@ -1261,8 +1289,8 @@ open.
 
 ### Separate Databricks benchmarks
 
-`src/containers/benchmark-server/experiments/fabric-ds-sf1-databricks-enzyme.json`
-and `fabric-ds-sf1-databricks-openivm.json` are independent single-engine
+`src/containers/benchmark-server/experiments/ivm-ds-sf1-databricks-enzyme.json`
+and `ivm-ds-sf1-databricks-openivm.json` are independent single-engine
 benchmarks, each with its own CI run and one initialization plus two refreshes.
 Both execute the same complete workload one model at a time, with independent
 state, the same immutable sources, validation and profiling enabled, and the
@@ -1291,8 +1319,8 @@ queue input is required.
 
 ### Materialize Emulator and RisingWave SF1 acceptance
 
-The single-engine `fabric-ds-sf1-materialize-emulator.json` and
-`fabric-ds-sf1-risingwave.json` presets retain all 96 models and the shared
+The single-engine `ivm-ds-sf1-materialize-emulator.json` and
+`ivm-ds-sf1-risingwave.json` presets retain all 96 models and the shared
 100/1/0.01 source plan, with validation enabled. PostgreSQL-wire execution
 creates native source tables once and maintains native materialized views;
 there is no model-table fallback. Initial Materialize ingestion uses bounded
@@ -1301,7 +1329,7 @@ UUID source identities retain their canonical textual form for replay guards.
 RisingWave accepts insert-only plans. Materialize also applies updates using
 the typed after images and checks both images against the source. A Materialize
 batch can use multiple autocommitted statements before the completion fence.
-RisingWave uses a six-hour minimum SST retention window for Fabric-DS so
+RisingWave uses a six-hour minimum SST retention window for IVM-DS so
 backfill objects can still commit when initialization exceeds the base
 configuration's 30-minute watermark. Older SSTs can occupy disk for longer.
 
@@ -1375,7 +1403,7 @@ limit and 64 GB spill limit, configurable through
 `EXTENDED_TPCDS_PREPARE_THREADS` defaults to four. These are
 preparation limits, separate from the timed engines' resource allocations.
 
-`experiments/extended-tpcds-sf100.json` records the requested final ten-engine run.
+`experiments/ivm-ds-sf100.json` records the requested final ten-engine run.
 It is a prepared configuration, not a completed or launched benchmark. Small
 remote acceptance remains required, including target SQL compilation on each
 streaming engine and refresh correctness on the pinned Spark WF implementation.

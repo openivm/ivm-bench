@@ -1,18 +1,9 @@
 {
   "baseline": {
-    "workload": "extended-tpcds",
-    "scale_factor": 1,
+    "workload": "ivm-ds",
+    "scale_factor": 100,
     "engines": [
-      "duckdb",
-      "duckdb-openivm",
-      "spark",
-      "spark-openivm",
-      "databricks-enzyme",
-      "databricks-openivm",
-      "fabric-jvm-35",
-      "fabric-openivm-jvm-35",
-      "feldera",
-      "dbspnet"
+      "spark-openivm"
     ],
     "schedule": "serial",
     "parallel": false,
@@ -23,8 +14,8 @@
     "batch_2_delete_pct": "0",
     "batch_3_update_pct": "0",
     "batch_3_delete_pct": "0",
-    "extended_tpcds": {
-      "source_size_gb": 1,
+    "ivm_ds": {
+      "source_size_gb": 100,
       "profile": "calibrated",
       "mode": "insertion",
       "report_date": "2002-12-31",
@@ -34,7 +25,7 @@
       "validation_timeout_s": 14400
     },
     "feature_flags": {
-      "openivm_validate": true,
+      "openivm_validate": false,
       "storage_metrics": false,
       "preserve_raw": true,
       "spark_metrics_capture": false,
@@ -44,12 +35,13 @@
       "openivm_compile_cache": true
     },
     "spark_tunables": {
+      "shuffle_partitions": 256,
       "refresh_adaptive_broadcast": false
     }
   },
   "experiments": [
     {
-      "label": "Extended TPC-DS SF1, Fabric-inspired calibrated profile, insertion 100/1/0.01, serial engines"
+      "label": "IVM-DS SF100, calibrated 100 GB source target, insertion 100/1/0.01, spark-openivm, validation OFF (performance only)"
     }
   ]
 }

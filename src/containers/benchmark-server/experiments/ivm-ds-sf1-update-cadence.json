@@ -1,7 +1,7 @@
 {
   "baseline": {
-    "workload": "extended-tpcds",
-    "scale_factor": 100,
+    "workload": "ivm-ds",
+    "scale_factor": 1,
     "engines": [
       "duckdb",
       "duckdb-openivm",
@@ -18,18 +18,18 @@
     "schedule": "serial",
     "parallel": false,
     "batch_1_pct": "100",
-    "batch_2_pct": "1",
-    "batch_3_pct": "0.01",
-    "batch_2_update_pct": "0",
+    "batch_2_pct": "0",
+    "batch_3_pct": "0",
+    "batch_2_update_pct": "1",
     "batch_2_delete_pct": "0",
-    "batch_3_update_pct": "0",
+    "batch_3_update_pct": "1",
     "batch_3_delete_pct": "0",
-    "extended_tpcds": {
-      "source_size_gb": 100,
+    "ivm_ds": {
+      "source_size_gb": 1,
       "profile": "calibrated",
-      "mode": "insertion",
+      "mode": "updates",
       "report_date": "2002-12-31",
-      "batches": 3,
+      "batches": 2,
       "statement_timeout_s": 3600,
       "fallback_policy": "strict",
       "validation_timeout_s": 14400
@@ -45,13 +45,17 @@
       "openivm_compile_cache": true
     },
     "spark_tunables": {
-      "shuffle_partitions": 256,
       "refresh_adaptive_broadcast": false
     }
   },
   "experiments": [
     {
-      "label": "Fabric-DS SF100, calibrated 100 GB source target, insertion 100/1/0.01, serial engines, validation ON"
+      "label": "IVM-DS SF1 updates, four 0.25% refreshes",
+      "batch_2_update_pct": "0.25",
+      "batch_3_update_pct": "0.25",
+      "ivm_ds": {
+        "batches": 5
+      }
     }
   ]
 }

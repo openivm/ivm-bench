@@ -407,7 +407,7 @@ def build_engine_rows(
         parsed = parse_app_events(files)
         executions = parsed["executions"]
         if model_windows:
-            # Fabric-DS submits model commands serially. Attribute every SQL
+            # IVM-DS submits model commands serially. Attribute every SQL
             # execution in the command, including plans with no write target.
             for meta in executions.values():
                 ts = meta["start_ms"]

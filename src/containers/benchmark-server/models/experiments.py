@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 from models.refresh import refresh_batch_count, refresh_env, validate_refresh
-from models.config import BenchmarkConfig, ExtendedTPCDSOptions
+from models.config import BenchmarkConfig, ExtendedTPCDSOptions, canonical_workload
 
 
 # ---------------------------------------------------------------------------
@@ -468,10 +468,10 @@ class ExperimentInputs:
     def from_dict(cls, d: Dict[str, Any], baseline: Optional["ExperimentInputs"] = None) -> "ExperimentInputs":
         """Build from a partial dict. Unspecified keys inherit ``baseline`` (or class defaults)."""
         base = baseline or cls()
-        workload = d.get("workload", base.workload)
-        if workload == "tpc-di":
-            workload = "standard"
-        options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **(d.get("extended_tpcds") or {})})
+        workload = canonical_workload(d.get("workload", base.workload))
+        if "ivm_ds" in d and "extended_tpcds" in d:
+            raise ValueError("use either ivm_ds or extended_tpcds options, not both")
+        options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **(d.get("ivm_ds") or d.get("extended_tpcds") or {})})
 
         # Engines accept list-of-strings, "comma,separated" string, or absent.
         engines_raw = d.get("engines")

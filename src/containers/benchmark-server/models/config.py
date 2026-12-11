@@ -118,6 +118,14 @@ class EngineConfig:
         return env
 
 
+# Public workload names. IVM-DS (formerly Fabric-DS) keeps its internal key.
+WORKLOAD_ALIASES = {"tpc-di": "standard", "ivm-ds": "extended-tpcds"}
+
+
+def canonical_workload(name):
+    return WORKLOAD_ALIASES.get(name, name)
+
+
 ENGINE_PORTS = {
     "spark": 5001,
     "duckdb": 5002,
