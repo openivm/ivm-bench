@@ -5,6 +5,9 @@
     "reason": "The CedarDB project loads sources via COPY and uses the PostgreSQL query dialect.",
     "paths": [
       "dbt_server/services_ducklake_sources/read_parquet",
+      "compiler_bench/engines/verify_probe_columns",
+      "compiler_bench/engines/verify_projection_float",
+      "dbt_server/services_spark_openivm_validation/projection_continuous",
       "dbt_server/services_query_plans/explain_formatted"
     ]
   },
