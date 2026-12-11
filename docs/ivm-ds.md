@@ -17,6 +17,18 @@ by event date, with a seeded tie-break, and loads the earliest share initially. 
 then replays later slices with their original physical IDs. Percentages share one
 unit, so `100/1/1` loads the earliest 100/102 of each feed, then two slices of 1/102.
 
+The customer profile and preference histories and the engagement activity and
+product histories also receive new versions, as production change-event feeds
+update instance, machine and subscription attributes. Each batch retires the
+current version of `insert_pct`% of entities (`is_current=FALSE`) and inserts a
+successor. The successor's attribute rotates to the next value in its domain;
+its `effective_start` is the report date plus (batch - 1) hours. Batches
+therefore reach 72 of the 96 models, including six dimensions and nine staging
+models. In the dbt-insights Standard project at SF100, batch 2 reaches 56 of 96
+models, mostly dimensions, staging histories and intermediates. Every model
+stays incrementally maintained. RisingWave and Materialize apply the
+retirements as updates from the typed images.
+
 **Timing.** `duration_s` is maintenance time only:
 
 | Engine kind | What `duration_s` measures |
@@ -1326,8 +1338,9 @@ creates native source tables once and maintains native materialized views;
 there is no model-table fallback. Initial Materialize ingestion uses bounded
 COPY chunks; RisingWave uses bounded INSERT groups to respect parser limits.
 UUID source identities retain their canonical textual form for replay guards.
-RisingWave accepts insert-only plans. Materialize also applies updates using
-the typed after images and checks both images against the source. A Materialize
+RisingWave and Materialize apply updates using the typed after images and check
+both images against the source. RisingWave has no temporary tables or EXCEPT ALL,
+so the check joins the unique physical IDs with null-safe column equality. A Materialize
 batch can use multiple autocommitted statements before the completion fence.
 RisingWave uses a six-hour minimum SST retention window for IVM-DS so
 backfill objects can still commit when initialization exceeds the base

@@ -222,11 +222,16 @@ class PostgresWorkloadTests(unittest.TestCase):
             connection=Mock()
             with self.assertRaisesRegex(ValueError,'checksum'):
                 pg.replay(connection,manifest,root,1,'risingwave')
-            with self.assertRaisesRegex(ValueError,'insert-only'):
+            with self.assertRaisesRegex(ValueError,'requires inserts and updates'):
                 pg.replay(connection,manifest,root,2,'risingwave')
             connection.cursor.assert_not_called()
 
-    def test_materialize_update_replays_images_and_rejects_a_stale_before_image(self):
+    def test_update_replays_images_and_rejects_a_stale_before_image(self):
+        for engine in ('materialize-emulator', 'risingwave'):
+            with self.subTest(engine=engine):
+                self.check_update(engine)
+
+    def check_update(self, engine):
         from services.extended_tpcds import mutations
 
         with tempfile.TemporaryDirectory() as folder, duckdb.connect() as db:
@@ -253,12 +258,14 @@ class PostgresWorkloadTests(unittest.TestCase):
                 return db.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
 
             fields = {'_source_row_id': 'VARCHAR', 'purchase_quantity': 'INTEGER'}
-            with patch.object(pg, 'load_image', side_effect=load):
-                pg.apply_materialize_update(None, Cursor(), root, operation, fields, mutations.UPDATES[table])
+            # RisingWave flushes after writes; DuckDB has no FLUSH statement.
+            with patch.object(pg, 'load_image', side_effect=load), patch.object(pg, 'load_sql', return_value='SELECT 1'):
+                pg.apply_update(None, Cursor(), root, operation, fields, mutations.UPDATES[table], engine)
                 self.assertEqual(db.execute(f'SELECT * FROM {table} ORDER BY _source_row_id').fetchall(),
                                  [('a', 1), ('b', 7)])
+                self.assertEqual(db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '_xt_update_%'").fetchone()[0], 0)
                 with self.assertRaisesRegex(ValueError, 'before does not match source'):
-                    pg.apply_materialize_update(None, Cursor(), root, operation, fields, mutations.UPDATES[table])
+                    pg.apply_update(None, Cursor(), root, operation, fields, mutations.UPDATES[table], engine)
 
     def test_connection_closes_even_when_session_setup_fails(self):
         with patch.object(pg.psycopg2,'connect') as factory:

@@ -144,6 +144,39 @@ class MutationTests(unittest.TestCase):
                     for later in slices[1:]:
                         self.assertAlmostEqual(len(later) / len(day), 10 / 120, delta=0.01 + 1 / len(day))
 
+    def test_arrival_batches_add_one_current_successor_version_per_selected_entity(self):
+        with tempfile.TemporaryDirectory() as folder, fixture() as planner, duckdb.connect() as replay:
+            generate.prepare(planner, "base", report_date=date(2002, 12, 31))
+            step = {"insert_pct": "30", "update_pct": "0", "delete_pct": "0"}
+            root = Path(folder) / "plan"
+            manifest = mutations.plan(planner, root, mode="insertion", steps=[step, step])
+            mutations.load_initial(replay, manifest, root)
+            keys = {"ext_customer_profile_history": "customer_path", "ext_customer_preference_history": "customer_path",
+                    "ext_engagement_activity_history": "engagement_path", "ext_engagement_product_history": "engagement_path"}
+            for batch in manifest["batches"]:
+                before = {t: dict(replay.execute(f"SELECT {k}, {', '.join(mutations.SCD_ARRIVALS[t])} FROM {t} WHERE is_current").fetchall()
+                                  if len(mutations.SCD_ARRIVALS[t]) == 1 else
+                                  {r[0]: r[1:] for r in replay.execute(f"SELECT {k}, {', '.join(mutations.SCD_ARRIVALS[t])} FROM {t} WHERE is_current").fetchall()})
+                          for t, k in keys.items()}
+                mutations.apply_batch(replay, manifest, root, batch)
+                for table, key in keys.items():
+                    retired = next(op for op in batch["operations"] if op["table"] == table and op["kind"] == "update")
+                    self.assertEqual(retired["assignment"], "is_current=FALSE")
+                    added = next(op for op in batch["operations"] if op["table"] == table and op["kind"] == "insert")
+                    self.assertGreater(added["after"]["rows"], 0, table)
+                    self.assertEqual(added["after"]["rows"], retired["before"]["rows"], table)
+                    # Exactly one current version per entity, and the successor is the latest.
+                    self.assertEqual(replay.execute(f"SELECT count(*) FROM (SELECT {key} FROM {table} WHERE is_current GROUP BY ALL HAVING count(*) > 1)").fetchone()[0], 0, table)
+                    self.assertEqual(replay.execute(f"""SELECT count(*) FROM {table} c WHERE is_current AND effective_start <
+                        (SELECT max(effective_start) FROM {table} h WHERE h.{key} = c.{key})""").fetchone()[0], 0, table)
+                    # Successors rotate their attributes whenever the domain has two or more values.
+                    columns = mutations.SCD_ARRIVALS[table]
+                    rows = replay.execute(f"SELECT {key}, {', '.join(columns)} FROM read_parquet(?)", [str(root / added["after"]["path"])]).fetchall()
+                    domain = {tuple(v) if isinstance(v, tuple) else v for v in before[table].values()}
+                    if len({v if not isinstance(v, tuple) else v[0] for v in domain}) > 1:
+                        old = before[table]
+                        self.assertTrue(all((row[1] if len(columns) == 1 else tuple(row[1:])) != old[row[0]] for row in rows), table)
+
     def test_read_only_planning_rejects_modes_requiring_source_mutations(self):
         for mode in ('mixed', 'updates', 'deletes', 'days'):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'insert-only'):

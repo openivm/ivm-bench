@@ -32,6 +32,18 @@ EVENT_DATES = {
     "ext_purchase_receipt_events": "receipt_time::DATE",
     "ext_engagement_observation_events": "observation_time::DATE",
 }
+# Attribute histories that receive new versions in arrival batches, as the
+# production change-event feeds update instance, machine and subscription
+# attributes. Each batch retires the current version of a seeded share of
+# entities and inserts its successor, rotating these columns to the next value
+# in their current domain.
+SCD_ARRIVALS = {
+    "ext_customer_profile_history": ("platform_name",),
+    "ext_customer_preference_history": ("preference_sku",),
+    "ext_engagement_activity_history": ("activity_mode",),
+    "ext_engagement_product_history": ("product_version", "product_tier"),
+}
+SCD_RETIREMENT = "is_current=FALSE"
 UPDATES = {
     "ext_purchase_usage_events": "purchase_quantity=coalesce(purchase_quantity,0)+1",
     "ext_engagement_status_events": "assessment_key=md5('updated:' || coalesce(assessment_key,''))",
@@ -114,6 +126,26 @@ def arrived_by(table, seed, bound):
     return f"{arrival_key(table, seed)} <= {quote(bound)}"
 
 
+def successor_sql(working, columns, identity_prefix, effective, has_ingestion_time):
+    """Successor versions of the rows in ``scd_changes``, with rotated attributes."""
+    joins, replaced = [], []
+    for index, column in enumerate(columns):
+        name = '"' + column.replace('"', '""') + '"'
+        joins.append(f"""LEFT JOIN (SELECT v, row_number() OVER (ORDER BY v) - 1 AS i, count(*) OVER () AS n
+                FROM (SELECT DISTINCT {name} AS v FROM {working} WHERE is_current AND {name} IS NOT NULL)) d{index}
+              ON d{index}.v = s.{name}
+            LEFT JOIN (SELECT v, row_number() OVER (ORDER BY v) - 1 AS i
+                FROM (SELECT DISTINCT {name} AS v FROM {working} WHERE is_current AND {name} IS NOT NULL)) e{index}
+              ON e{index}.i = (d{index}.i + 1) % d{index}.n""")
+        replaced.append(f"coalesce(e{index}.v, s.{name}) AS {name}")
+    replaced += ["TRUE AS is_current", f"{effective} AS effective_start"]
+    if has_ingestion_time:
+        replaced.append(f"{effective} AS ingestion_time")
+    return (f"SELECT md5({quote(identity_prefix)} || ':' || s._source_row_id) AS _source_row_id, "
+            f"s.* EXCLUDE (_source_row_id) REPLACE ({', '.join(replaced)}) "
+            f"FROM scd_changes s {' '.join(joins)}")
+
+
 def complete_initial(mode, initial_pct, steps):
     """True when the initial load is the whole generated source population."""
     if mode == "days" or bucket_width(initial_pct) != SCORE_MODULUS:
@@ -138,11 +170,12 @@ def cohort_predicate(table, cohort):
         key, lookup = "engagement_registry_key", "SELECT engagement_registry_key FROM xt_engagements"
     elif table == "ext_engagement_channel_history":
         key, lookup = "assessment_key", "SELECT md5('assessment:' || engagement_path) FROM xt_engagements"
-    elif table in ("ext_purchase_receipt_events", "ext_engagement_observation_events", "ext_engagement_capacity_history"):
+    elif table in ("ext_purchase_receipt_events", "ext_engagement_observation_events", "ext_engagement_capacity_history",
+                   "ext_engagement_activity_history", "ext_engagement_product_history"):
         key, lookup = "engagement_path", "SELECT engagement_path FROM xt_engagements"
     elif table == "ext_customer_status_events":
         key, lookup = "customer_registry_key", "SELECT md5(customer_path) FROM xt_customers"
-    elif table == "ext_customer_profile_history":
+    elif table in ("ext_customer_profile_history", "ext_customer_preference_history"):
         key, lookup = "customer_path", "SELECT customer_path FROM xt_customers"
     elif table == "ext_account_profile":
         key, lookup = "account_id", "SELECT account_id FROM xt_accounts"
@@ -222,6 +255,9 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         # 100/1/1 loads the earliest 100/102 of each event feed, then two slices.
         settings["arrival_order"] = "event_date_then_seeded_hash"
         settings["arrival_shares"] = "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct)"
+        settings["version_arrivals"] = {"tables": {t: list(c) for t, c in SCD_ARRIVALS.items()},
+                                        "share": "insert_pct of current versions per batch",
+                                        "effective_start": "report_date + (batch - 1) hours"}
     if mode == "updates":
         settings["update_selection"] = "consecutive_seeded_buckets"
     identity = {"mutation_version": 2, "source_configuration": configuration, "settings": settings,
@@ -280,6 +316,12 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             path = directory / manifest["initial"][table]["path"]
             connection.execute(f"CREATE TEMP VIEW pool_{table} AS SELECT * FROM read_parquet({quote(path)})")
     row_counts = {table: image["rows"] for table, image in manifest["initial"].items()}
+    # Read-only planning binds sources as views; version arrivals need small
+    # mutable copies of the four attribute histories.
+    working = {table: table if mutate_source else f"scd_{table}" for table in SCD_ARRIVALS}
+    if arrival and not mutate_source:
+        for table in SCD_ARRIVALS:
+            connection.execute(f"CREATE TEMP TABLE scd_{table} AS SELECT * FROM {table}")
     update_total = Decimal(0)
     for number, step in enumerate(steps, 2):
         batch_path = directory / f"batch{number}"
@@ -317,6 +359,30 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                     after = export_rows(connection, f"SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)", batch_path / f"{table}.{operation}.after.parquet", directory)
                 summary["operations"].append({"table": table, "kind": operation, "before": before, "after": after})
         insert_width = bucket_width(step["insert_pct"])
+        successors = []
+        if arrival and insert_width:
+            effective = f"(TIMESTAMP {quote(configuration['report_date'])} + INTERVAL {number - 1} HOUR)"
+            for table, columns in SCD_ARRIVALS.items():
+                source = working[table]
+                connection.execute(f"""CREATE OR REPLACE TEMP TABLE scd_changes AS SELECT * FROM {source}
+                    WHERE is_current AND ({cohort_predicate(table, mutation_cohort)})
+                      AND {score(seed, f'version:{number}')} < {insert_width}""")
+                prefix = f"version:{configuration['dataset_id']}:{seed}:{number}"
+                connection.execute("CREATE OR REPLACE TEMP TABLE scd_successors AS " +
+                                   successor_sql(source, columns, prefix, effective, "ingestion_time" in sources()[table]))
+                before = export_rows(connection, "SELECT * FROM scd_changes", batch_path / f"{table}.version.before.parquet", directory)
+                connection.execute(f"UPDATE {source} SET {SCD_RETIREMENT} WHERE _source_row_id IN (SELECT _source_row_id FROM scd_changes)")
+                after = export_rows(connection, f"SELECT * FROM {source} WHERE _source_row_id IN (SELECT _source_row_id FROM scd_changes)",
+                                    batch_path / f"{table}.version.after.parquet", directory)
+                summary["operations"].append({"table": table, "kind": "update", "before": before, "after": after,
+                                              "assignment": SCD_RETIREMENT})
+                image = export_rows(connection, "SELECT * FROM scd_successors", batch_path / f"{table}.version.insert.parquet", directory)
+                connection.execute(f"INSERT INTO {source} SELECT * FROM scd_successors")
+                row_counts[table] += image["rows"]
+                successors.append({"table": table, "kind": "insert", "before": None, "after": image})
+            connection.execute("DROP TABLE scd_changes")
+            connection.execute("DROP TABLE scd_successors")
+        summary["operations"].extend(successors)
         for table, day in EVENT_DATES.items():
             if mode == "days":
                 selected = f"{day}=DATE {quote(summary['arrival_date'])}"
@@ -351,6 +417,9 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         summary["source_rows"] = ({table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in sources()}
                                   if mutate_source else dict(row_counts))
         manifest["batches"].append(summary)
+    if arrival and not mutate_source:
+        for table in SCD_ARRIVALS:
+            connection.execute(f"DROP TABLE scd_{table}")
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
