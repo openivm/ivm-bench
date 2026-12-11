@@ -228,6 +228,25 @@ jobs:
         with:
           clean: true
 
+      - name: Recover disk from earlier CedarDB SF100 attempts
+        if: github.event_name == 'workflow_dispatch' && runner.name == 'ivm-bench-vmss-runner000002'
+        run: |
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          df -h "$PWD" "$docker_root"
+          for run_id in d47f70b7aa85439d8679e40ba9ef5f4b fb7680f7ff804e23a4599bfa1920639b; do
+            containers=$(docker ps -aq --filter "label=org.ivm-bench.run-id=$run_id")
+            if [[ -n "$containers" ]]; then
+              xargs -r docker rm -fv <<< "$containers"
+            fi
+            bash tools/scripts/cleanup-benchmark-run.sh "$run_id"
+            volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=ivm-$run_id-bench-cedardb")
+            if [[ -n "$volumes" ]]; then
+              xargs -r docker volume rm <<< "$volumes"
+            fi
+          done
+          df -h "$PWD" "$docker_root"
+          docker system df
+
       - name: "🧪 Run storage collector unit tests"
         run: bash tools/scripts/github/run-unit-tests.sh
 
