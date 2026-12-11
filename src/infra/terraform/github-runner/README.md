@@ -61,7 +61,7 @@ the secret-free `os_servicing_installer` output, run as root through Azure
 The installer is hidden from normal Terraform output to keep it concise;
 retrieve it with `terraform output -raw os_servicing_installer` from this
 directory. Follow the shared module's
-[existing-instance installation and recovery guide](https://github.com/KangarooKube/terraform-infrastructure-modules/tree/cb621254bc49de4eff218e46d718c11c0d74268c/modules/github-runner/os-servicing).
+[existing-instance installation and recovery guide](https://github.com/KangarooKube/terraform-infrastructure-modules/tree/eefd0017623b1126694a573b9ee3cc41654e64c7/modules/github-runner/os-servicing).
 
 Before moving to the next instance, run
 `/opt/gh-runner/gh-runner-servicing.sh status` and compare
