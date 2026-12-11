@@ -1,7 +1,7 @@
 # Manual cloud CI
 
-Cloud CI is opt-in; GCI still gates PRs using the affected local engines and
-runs every local engine after each merge to `main` (see
+Cloud CI is opt-in. GCI gates PRs using the affected local engines; only CI
+runs after a merge to `main`, benchmarking eight local engines at SF10 and five at SF100 (see
 [affected engines](CI_VS_GCI.md#affected-engines)). Cloud engines never run in
 GCI. To reproduce a GCI subset, dispatch CI with the GCI preset and
 `-f experiments_engines=<engine>[,<engine>...]`. In

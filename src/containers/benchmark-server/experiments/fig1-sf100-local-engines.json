@@ -1,0 +1,38 @@
+{
+  "_design_notes": [
+    "Figure 1 standard TPC-DI at SF100 on the local DuckDB, DuckDB OpenIVM and Spark OpenIVM engines, after moving every OpenIVM pin to main 0ee09e82 (DuckDB v2.0.1).",
+    "Batches insert 100%, 1% and 0.01%, matching the earlier Figure 1 runs on this PR. Validation is off; profiling, query log and storage metrics are on."
+  ],
+  "baseline": {
+    "scale_factor": 100,
+    "workload": "standard",
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "engines": [
+      "duckdb",
+      "duckdb-openivm",
+      "spark-openivm"
+    ],
+    "schedule": "serial",
+    "spark_tunables": {
+      "dbt_threads": 4
+    },
+    "feature_flags": {
+      "allow_engine_failures": false,
+      "compiler_bench": false,
+      "cost_model_bench": false,
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "storage_metrics": true,
+      "preserve_raw": true,
+      "spark_metrics_capture": true
+    }
+  },
+  "experiments": [
+    {
+      "label": "Fig 1 SF100 standard TPC-DI: DuckDB and OpenIVM on DuckDB 2.0.1"
+    }
+  ]
+}
