@@ -244,6 +244,24 @@ jobs:
               xargs -r docker volume rm <<< "$volumes"
             fi
           done
+          for started_at in '2026-12-11 08:46:30 UTC' '2026-12-11 11:48:31 UTC'; do
+            start=$(date -d "$started_at" +%s)
+            matches=()
+            while IFS= read -r volume; do
+              [[ "$volume" =~ ^[0-9a-f]{64}$ ]] || continue
+              created=$(date -d "$(docker volume inspect --format '{{.CreatedAt}}' "$volume")" +%s)
+              (( created >= start && created <= start + 20 )) || continue
+              mountpoint=$(docker volume inspect --format '{{.Mountpoint}}' "$volume")
+              sudo test -f "$mountpoint/database/server.crt" || continue
+              matches+=("$volume")
+            done < <(docker volume ls -q --filter dangling=true)
+            if (( ${#matches[@]} == 1 )); then
+              echo "Removing the unused CedarDB volume from the run started at $started_at"
+              docker volume rm "${matches[0]}"
+            else
+              echo "Found ${#matches[@]} matching CedarDB volumes for the run started at $started_at"
+            fi
+          done
           df -h "$PWD" "$docker_root"
           docker system df
 
