@@ -5,6 +5,8 @@ services:
     mem_limit: ${CEDARDB_MEM:-8g}
     environment:
       CEDAR_PASSWORD: ${CEDAR_PASSWORD:-ivm-bench-Cedar2026}
+    volumes:
+      - cedardb-data:/var/lib/cedardb/data
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 5s
@@ -25,3 +27,8 @@ services:
     depends_on:
       cedardb:
         condition: service_healthy
+
+volumes:
+  cedardb-data:
+    labels:
+      org.ivm-bench.run-id: "${IVM_BENCH_RUN_ID:-}"

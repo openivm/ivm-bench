@@ -24,6 +24,19 @@ else
   echo "ERROR: Failed to enumerate this run's containers." >&2
   status=1
 fi
+if ids="$(docker volume ls -q --filter "label=org.ivm-bench.run-id=$run_id" \
+  --filter "label=com.docker.compose.volume=cedardb-data")"; then
+  while IFS= read -r id; do
+    [[ -z "$id" ]] && continue
+    if ! docker volume rm "$id"; then
+      echo "ERROR: Failed to remove this run's CedarDB volume $id." >&2
+      status=1
+    fi
+  done <<< "$ids"
+else
+  echo "ERROR: Failed to enumerate this run's CedarDB volumes." >&2
+  status=1
+fi
 if ids="$(docker network ls -q --filter "label=org.ivm-bench.run-id=$run_id")"; then
   while IFS= read -r id; do
     [[ -z "$id" ]] && continue

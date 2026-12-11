@@ -491,7 +491,9 @@ class EngineRunner:
                 ("databricks_enzyme_drop_mvs", self._databricks_enzyme_drop_mvs),
                 ("fabric_spark_history", self._export_fabric_spark_history),
                 ("fabric_cleanup", self._fabric_cleanup),
-                ("engine_mgr.down", lambda: self._engine_mgr.down(volumes=name == "materialize-emulator")),
+                ("engine_mgr.down", lambda: self._engine_mgr.down(
+                    volumes=name in CEDARDB_ENGINES or name == "materialize-emulator",
+                )),
                 ("cleanup_staging", self._cleanup_staging),
             ):
                 try:
