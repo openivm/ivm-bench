@@ -26,15 +26,18 @@ apply stale bootstrap defaults that resize the pool or replace its access key.
 
 For an existing `Automatic` or `Rolling` pool, AzureRM treats switching to
 `Manual` and removing `rolling_upgrade_policy` as replacement. First change
-only the scale set's upgrade policy in place through Azure, then refresh and
-review the Terraform plan. Never apply a replacement plan to migrate this
-setting. The wrapper saves its apply plan and refuses Azure resource deletions
-or replacements before applying it; removing the obsolete `terraform_data`
-trigger is safe and is not an Azure resource deletion.
+only the scale set's upgrade mode in place through Azure, then refresh and
+review the Terraform plan. Azure retains the inactive rolling policy after this
+change; the module override preserves it rather than recreating the pool to
+remove it. Never apply a replacement plan to migrate this setting. The wrapper
+saves its apply plan and refuses Azure resource deletions or replacements before
+applying it; removing the obsolete `terraform_data` trigger is safe and is not
+an Azure resource deletion.
 
 The wrapper installs a Terraform override into the pinned module after downloading
 it. This keeps the Bastion public IP's `FirstPartyUsage=/NonProd` tag and leaves
 existing subnet NSG attachment and NSG rules under Azure network management.
+It also preserves the Azure security identity and policy-owned VMSS tags.
 Run plans through the wrapper so they use the same network configuration as apply.
 
 ## Reimage runners without Terraform
