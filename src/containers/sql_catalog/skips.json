@@ -1,5 +1,14 @@
 [
   {
+    "engine": "cedardb",
+    "category": "inline",
+    "reason": "The CedarDB project loads sources via COPY and uses the PostgreSQL query dialect.",
+    "paths": [
+      "dbt_server/services_ducklake_sources/read_parquet",
+      "dbt_server/services_query_plans/explain_formatted"
+    ]
+  },
+  {
     "engine": "materialize-emulator",
     "category": "inline",
     "reason": "Compiler-bench and Spark OpenIVM validation probes are not used by Materialize Emulator.",

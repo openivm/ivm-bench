@@ -115,6 +115,7 @@
   {
     "category": "models",
     "engines": [
+      "cedardb",
       "duckdb",
       "duckdb-openivm",
       "materialize-emulator"

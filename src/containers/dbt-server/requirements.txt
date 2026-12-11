@@ -10,6 +10,7 @@ dbt-core~=1.11.0
 dbt-materialize==1.9.13
 https://rakirahman.blob.core.windows.net/public/whls/dbt_fabricspark-1.9.5-py3-none-any.whl
 dbt-duckdb>=1.9
+dbt-postgres~=1.10.0
 dbt-databricks~=1.11
 databricks-sql-connector>=4.0
 databricks-sdk>=0.40

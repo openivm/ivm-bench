@@ -18,6 +18,8 @@ ENGINE_DIALECTS = {
     "spark-openivm": "spark",
     "duckdb": "duckdb",
     "duckdb-openivm": "duckdb",
+    "cedardb": "postgres",
+    "cedardb-mv": "postgres",
     "databricks-enzyme": "databricks",
     "databricks-openivm": "databricks",
     "feldera": None,  # sqlglot doesn't support Feldera; use generic

@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional
 import requests
 
 from models.config import (
+    CEDARDB_ENGINES,
+    DIRECT_PARQUET_ENGINES,
     ENGINE_COMPUTE_SERVICES,
     BenchmarkConfig,
     EngineConfig,
@@ -369,8 +371,12 @@ class EngineRunner:
                 compiler_bench or self._config.repeated_refresh or self._config.workload != "standard"
             ):
                 raise ValueError("Materialize Emulator supports only the standard TPC-DI three-batch workload")
+            if name in CEDARDB_ENGINES and (
+                compiler_bench or self._config.repeated_refresh or self._config.workload != "standard"
+            ):
+                raise ValueError("CedarDB supports only the standard TPC-DI three-batch workload")
             if (
-                name not in ("duckdb", "duckdb-openivm")
+                name not in DIRECT_PARQUET_ENGINES
                 and not self._parallel
                 and not compiler_bench
             ):
@@ -944,7 +950,7 @@ class EngineRunner:
             # additionally fires INSERT INTO via Livy AFTER the timer starts.
             # RisingWave, like the DuckDB engines, appends its own sources
             # inside the measured batch path (_run_risingwave).
-            if batch_num > 1 and name not in ("duckdb", "duckdb-openivm", "risingwave") and not (name == "feldera" and batch_num > 1):
+            if batch_num > 1 and name not in DIRECT_PARQUET_ENGINES | {"risingwave", "feldera"}:
                 self._batch_loader_append(batch_num)
                 self._capture_delta_stats(batch_num)
 
@@ -1114,7 +1120,11 @@ class EngineRunner:
         name = self._engine.name
         resp = requests.post(
             f"{self._dbt_url}/run/{name}",
-            json={"scale_factor": self._config.scale_factor, "full_refresh": True},
+            json={
+                "scale_factor": self._config.scale_factor,
+                "full_refresh": name != "cedardb-mv" or batch_num == 1,
+                "batch_num": batch_num,
+            },
             timeout=30,
         )
         resp.raise_for_status()

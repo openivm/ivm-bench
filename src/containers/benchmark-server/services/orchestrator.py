@@ -20,7 +20,12 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional
 
-from models.config import BenchmarkConfig, is_cloud_engine
+from models.config import (
+    DIRECT_PARQUET_ENGINES,
+    ENGINE_COMPOSE_FILES,
+    BenchmarkConfig,
+    is_cloud_engine,
+)
 from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, BenchmarkResult, EngineResult
 from services import oat_runner
@@ -346,12 +351,9 @@ class Orchestrator:
             ("docker/docker-compose.spark-openivm-build.yml", "spark-openivm-build"),
         ]
         # Engine-specific project names
-        for engine in ["spark", "duckdb", "duckdb-openivm", "feldera", "dbspnet", "spark-openivm", "databricks-enzyme", "databricks-openivm", "fabric-openivm-jvm-35", "fabric-jvm-35"]:
-            from models.config import ENGINE_COMPOSE_FILES
-            cf = ENGINE_COMPOSE_FILES.get(engine)
-            if cf:
-                compose_configs.append((cf, f"bench-{engine}"))
-                compose_configs.append((cf, f"build-{engine}"))
+        for engine, cf in ENGINE_COMPOSE_FILES.items():
+            compose_configs.append((cf, f"bench-{engine}"))
+            compose_configs.append((cf, f"build-{engine}"))
             compose_configs.append(("docker/docker-compose.batch-loader.yml", f"batch-{engine}"))
         # Also teardown with default project names
         # (chart-gen no longer needed — chart is generated in-process)
@@ -488,7 +490,8 @@ class Orchestrator:
         callables = []
         if include_datagen:
             callables.append(self._run_datagen)
-        callables.append(self._build_batch_loader)
+        if set(self._config.engines) - DIRECT_PARQUET_ENGINES:
+            callables.append(self._build_batch_loader)
         # At phase 0 the per-experiment env is not applied yet, so the caller
         # passes the decision in from the experiments list; None means "read env".
         if compiler_bench is None:
@@ -508,7 +511,7 @@ class Orchestrator:
         if compiler_bench:
             callables.append(self._run_lpts_build)
 
-        with ThreadPoolExecutor(max_workers=len(callables)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, len(callables))) as pool:
             tasks = [pool.submit(fn) for fn in callables]
             for future in as_completed(tasks):
                 future.result()  # Raise any exceptions
@@ -1192,7 +1195,6 @@ class Orchestrator:
         self.emit("  Building engine images")
         repo = self._config.repo_dir
 
-        from models.config import ENGINE_COMPOSE_FILES
         for engine in self._config.engines:
             cf = ENGINE_COMPOSE_FILES[engine]
             mgr = DockerManager(
@@ -1212,10 +1214,8 @@ class Orchestrator:
         repo = self._config.repo_dir
         sf = str(self._config.scale_factor)
 
-        # Determine which engines need Delta staging. DuckDB and DuckDB-OpenIVM
-        # both load DuckLake sources directly inside their measured batch path.
         engines_needing_staging = [
-            e for e in self._config.engines if e not in ("duckdb", "duckdb-openivm")
+            e for e in engine_configs if e not in DIRECT_PARQUET_ENGINES
         ]
         if not engines_needing_staging:
             return

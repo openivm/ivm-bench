@@ -15,6 +15,13 @@
 | RisingWave     | `docker/docker-compose.benchmark.risingwave.yml`     | Streaming IVM        | Native materialized views; immutable Iceberg snapshots are copied into RisingWave-owned mutable tables through its Iceberg connector                                                                                                                                                            |
 | Spark-OpenIVM  | `docker/docker-compose.benchmark.spark-openivm.yml`  | Spark IVM            | Spark + MSSQL metastore + the openivm-spark SQL extension. Built from source in a container (`docker/docker-compose.spark-openivm-build.yml`) at a pinned `mdrakiburrahman/openivm-spark` commit. dbt issues `CREATE MATERIALIZED VIEW` (batch 1) / `REFRESH MATERIALIZED VIEW` (batches 2-3) |
 | Materialize Emulator | `docker/docker-compose.benchmark.materialize-emulator.yml` | Streaming IVM | Pinned non-production Emulator, not production Materialize. Native tables receive Delta snapshots via bounded COPY; one set of materialized views is maintained across all batches. |
+| CedarDB (`cedardb`) | `docker/docker-compose.benchmark.cedardb.yml` | Batch SQL | Creates and rebuilds tables with CTAS. |
+| CedarDB MVs (`cedardb-mv`) | `docker/docker-compose.benchmark.cedardb.yml` | Native full refresh | Creates native materialized views in batch 1, then refreshes them in dbt dependency order. |
+
+CedarDB Community Edition reruns each MV query on refresh. Both modes time the
+same source ingestion and model DAG. Use
+`src/containers/benchmark-server/experiments/cedardb-smoke.json` for the
+standalone TPC-DI comparison.
 
 Materialize Emulator results are explicitly labeled and are **not representative
 of production Materialize performance**. The Emulator image is subject to its

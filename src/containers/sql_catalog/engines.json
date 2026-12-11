@@ -4,6 +4,7 @@
   "databricks-enzyme": "spark",
   "databricks-openivm": "databricks",
   "duckdb": "duckdb",
+  "cedardb": "postgres",
   "duckdb-openivm": "duckdb",
   "sqlite": "sqlite",
   "fabric-jvm-35": "spark",

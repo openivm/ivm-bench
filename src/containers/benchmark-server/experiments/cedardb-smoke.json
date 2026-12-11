@@ -1,0 +1,16 @@
+{
+  "baseline": {
+    "engines": ["cedardb", "cedardb-mv"],
+    "parallel": false,
+    "feature_flags": {"compiler_bench": false}
+  },
+  "experiments": [
+    {
+      "label": "cedardb-smoke",
+      "scale_factor": 3,
+      "batch_1_pct": "100",
+      "batch_2_pct": "1",
+      "batch_3_pct": "2"
+    }
+  ]
+}
