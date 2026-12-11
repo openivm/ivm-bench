@@ -12,7 +12,7 @@
 # - Each push to main gets its own concurrency group, so post-merge runs queue.
 # =============================================================================
 name: CI
-run-name: ${{ (github.event_name == 'push' || inputs.post_merge_profile) && 'CI SF10 + SF100' || '' }}
+run-name: ${{ (github.event_name == 'push' || inputs.post_merge_profile) && 'CI SF10 + SF100' || inputs.experiments_label_prefix && format('CI | {0}', inputs.experiments_label_prefix) || '' }}
 
 on:
   push:
@@ -70,6 +70,10 @@ on:
         type: string
       experiments_engines:
         description: "Optional comma-separated engine override for a pre-built experiments file"
+        default: ""
+        type: string
+      experiments_label_prefix:
+        description: "Run just the experiments whose label starts with this prefix"
         default: ""
         type: string
       scale_factor:
@@ -154,7 +158,7 @@ on:
         type: string
 
 concurrency:
-  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}${{ inputs.runner_label && format('-runner-{0}', inputs.runner_label) || '' }}
+  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}${{ inputs.runner_label && format('-runner-{0}', inputs.runner_label) || '' }}${{ inputs.experiments_label_prefix && format('-prefix-{0}', inputs.experiments_label_prefix) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -236,6 +240,7 @@ jobs:
         env:
           INPUT_EXPERIMENTS_FILE: ${{ matrix.config.experiments_file || '' }}
           INPUT_EXPERIMENTS_ENGINES: ${{ matrix.config.experiments_engines || '' }}
+          INPUT_EXPERIMENTS_LABEL_PREFIX: ${{ matrix.config.experiments_label_prefix || '' }}
           INPUT_EXPERIMENTS_OPENIVM_VALIDATE: ${{ matrix.config.experiments_openivm_validate || '' }}
           SPARK_DBT_THREADS_INPUT: ${{ matrix.config.spark_dbt_threads || '' }}
           EXPERIMENTS_SCALE_FACTOR: ${{ matrix.config.experiments_scale_factor || '' }}
@@ -252,6 +257,14 @@ jobs:
               exit 1
             fi
             echo "Using pre-built experiments file: $EXP_FILE"
+            if [[ -n "${INPUT_EXPERIMENTS_LABEL_PREFIX:-}" ]]; then
+              jq -e --arg prefix "$INPUT_EXPERIMENTS_LABEL_PREFIX" '
+                .experiments |= map(select(.label | startswith($prefix))) |
+                if (.experiments | length) == 0 then error("no matching experiment labels") else . end' \
+                "$EXP_FILE" > "$REPO_ROOT/ci-experiments-prefix.json"
+              EXP_FILE="$REPO_ROOT/ci-experiments-prefix.json"
+            fi
+
             if [[ -n "${INPUT_EXPERIMENTS_ENGINES}" ]]; then
               engines_json="$(printf '%s' "$INPUT_EXPERIMENTS_ENGINES" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; ""))')"
               RESOLVED_EXP_FILE="$REPO_ROOT/ci-experiments.json"
@@ -414,6 +427,7 @@ jobs:
             mount/cost-model-bench/**
             ci-experiments.json
             ci-experiments-scale.json
+            ci-experiments-prefix.json
             ci-results/
           if-no-files-found: warn
           retention-days: 30

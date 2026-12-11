@@ -7,13 +7,19 @@ which read like engine properties rather than a harness bug. A payload-shape
 test is the cheapest thing that would have caught it.
 """
 
+import io
+import json
 import os
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from services.compiler_bench.engines import (  # noqa: E402
+    EngineAdapter,
     FULL,
     INCREMENTAL,
     UNKNOWN,
@@ -22,6 +28,7 @@ from services.compiler_bench.engines import (  # noqa: E402
     QueryFailed,
     VerificationUnsupported,
     SparkOpenIVMAdapter,
+    get_adapter,
     _is_float_type,
     _is_fatal,
     _tpcc_table_names,
@@ -202,7 +209,63 @@ class DatabricksEnzymeIdentifierTest(unittest.TestCase):
         )
 
 
-class DuckDBOpenIVMWarningTest(unittest.TestCase):
+class DbspNetCompilerTest(unittest.TestCase):
+    def test_conflicting_dml_emits_exact_signed_bag_differences(self):
+        import duckdb
+
+        adapter = get_adapter("dbspnet")
+        adapter._source = self.enterContext(duckdb.connect(":memory:"))
+        adapter._source.execute("CREATE TABLE changes(id INTEGER, value INTEGER)")
+        adapter._source.execute("INSERT INTO changes VALUES (1, 10), (1, 10), (2, 20)")
+        adapter._call = Mock()
+        adapter.apply_deltas([
+            "INSERT INTO changes VALUES (1, 10), (3, 30)",
+            "UPDATE changes SET value = 11 WHERE id = 1",
+            "DELETE FROM changes WHERE id = 3",
+        ], timeout_s=10)
+        records = adapter._call.call_args.kwargs["changes"]["changes"]
+        self.assertCountEqual(records, [
+            {"values": [1, 11], "weight": 1},
+            {"values": [1, 11], "weight": 1},
+            {"values": [1, 11], "weight": 1},
+            {"values": [1, 10], "weight": -1},
+            {"values": [1, 10], "weight": -1},
+        ])
+        self.assertEqual(adapter._source.execute("SELECT * FROM changes ORDER BY id").fetchall(),
+                         [(1, 11), (1, 11), (1, 11), (2, 20)])
+
+
+class FabricCompilerTest(unittest.TestCase):
+    def test_setup_loads_cdf_tables_from_the_provisioned_lakehouse(self):
+        adapter = get_adapter("fabric-openivm-jvm-35")
+        corpus = Corpus(
+            dialect="spark", engine=adapter.name,
+            schema_ddl=["CREATE TABLE WAREHOUSE (W_ID INT)"],
+            meta={"scale_factor": 3, "query_suite": "pairs"},
+        )
+        provisioned = {
+            "resolved": {"lakehouse_id": "test-lh"},
+            "publish": {"jar_abfss": "abfss://test/openivm.jar"},
+        }
+        with (
+            patch("services.fabric.provision_run", return_value=provisioned) as provision,
+            patch("services.fabric.stage_directory") as stage,
+            patch("services.fabric.onelake_abfss", return_value="abfss://test/Files/compiler-bench/sf3"),
+            patch.dict(os.environ, {"COMPILER_BENCH_TPCC_DATA_DIR": "/data/compiler-bench/data/sf3"}),
+            patch.object(adapter, "_ensure_client"),
+            patch.object(adapter, "_execute", return_value=livy_response([], [])) as execute,
+        ):
+            adapter.setup(corpus)
+            adapter.refresh("cb_mv_1", "SELECT * FROM WAREHOUSE", timeout_s=10)
+        provision.assert_called_once_with(openivm=True)
+        stage.assert_called_once_with(Path("/data/compiler-bench/data/sf3"), "Files/compiler-bench/sf3")
+        statements = [call.args[0] for call in execute.call_args_list]
+        self.assertIn("delta.enableChangeDataFeed", statements[1])
+        self.assertIn("abfss://test/Files/compiler-bench/sf3/WAREHOUSE.parquet", statements[2])
+        self.assertIn("REFRESH MATERIALIZED VIEW cb_mv_1", statements[3])
+
+
+class DuckDBOpenIVMTest(unittest.TestCase):
     def _adapter_raising(self, message):
         adapter = DuckDBOpenIVMAdapter.__new__(DuckDBOpenIVMAdapter)
 
@@ -226,8 +289,38 @@ class DuckDBOpenIVMWarningTest(unittest.TestCase):
         with self.assertRaises(QueryFailed):
             adapter.create_mv("mv", "SELECT * FROM missing", timeout_s=10)
 
+    def test_reads_observed_mode_and_clears_the_archive_for_an_empty_refresh(self):
+        adapter = DuckDBOpenIVMAdapter()
+        adapter._corpus = Corpus(dialect="duckdb", engine=adapter.name, meta={"query_suite": "pairs"})
+        statement = {"stmt_order": 0, "sql": "DELETE FROM openivm_data_mv"}
+        output = [json.dumps([{**statement, "observed_refresh": "full"}]), ""]
+        with patch.object(adapter, "_run", side_effect=output):
+            self.assertEqual(adapter.observed_classification("mv", timeout_s=10), "full")
+            self.assertEqual(adapter.maintenance_statements(), [statement])
+            self.assertEqual(adapter.observed_classification("mv", timeout_s=10), "unknown")
+            self.assertEqual(adapter.maintenance_statements(), [])
 
-class SparkOpenIVMClassifyTest(unittest.TestCase):
+
+class SparkOpenIVMAdapterTest(unittest.TestCase):
+    def test_base_query_probe_does_not_skip_spark_optimization(self):
+        for engine in ("spark", "spark-openivm", "fabric-openivm-jvm-35"):
+            with self.subTest(engine=engine):
+                adapter = get_adapter(engine)
+                response = livy_response(["plan"], [["== Physical Plan ==\nScan ExistingRDD"]])
+                adapter._execute = Mock(return_value=response)
+
+                adapter.run_base_query("SELECT 1", timeout_s=10)
+
+                adapter._execute.assert_called_once_with("EXPLAIN SELECT 1", timeout_s=10)
+
+    def test_base_query_probe_surfaces_explain_planning_error(self):
+        adapter = SparkOpenIVMAdapter.__new__(SparkOpenIVMAdapter)
+        error = "org.apache.spark.sql.AnalysisException: Found conflicting attributes"
+        adapter._execute = Mock(return_value=livy_response(["plan"], [[f"== Physical Plan ==\n{error}"]]))
+
+        with self.assertRaisesRegex(QueryFailed, "Found conflicting attributes"):
+            adapter.run_base_query("SELECT 1", timeout_s=10)
+
     """The EXPLAIN verdict, which the engine returns as one JSON string."""
 
     def _classify(self, response):
@@ -262,6 +355,27 @@ class SparkOpenIVMClassifyTest(unittest.TestCase):
 
     def test_no_rows_is_unknown(self):
         self.assertEqual(self._classify(livy_response(["explain"], [])), UNKNOWN)
+
+
+    def test_spark_refresh_modes_come_from_executed_statement_categories(self):
+        def log_row(refresh, category, *, view="db.mv1", mode="refresh"):
+            return [refresh, view, "", 0, 0, mode, category, "select", 0, "SELECT 1"]
+
+        for categories, expected in (
+            (["original_query", "full_refresh_stmt"], FULL),
+            (["original_query", "rewritten_stmt"], INCREMENTAL),
+            (["original_query", "fused_view_delta_select"], INCREMENTAL),
+            (["rewritten_stmt", "full_refresh_stmt"], FULL),
+            (["original_query"], UNKNOWN),
+        ):
+            with self.subTest(categories=categories):
+                adapter = SparkOpenIVMAdapter.__new__(SparkOpenIVMAdapter)
+                logs = [log_row("old", "full_refresh_stmt"), log_row("create", "initial_load_ctas", mode="create")]
+                logs.extend(log_row("current", category) for category in categories)
+                logs.append(log_row("unrelated", "full_refresh_stmt", view="db.other"))
+                adapter._execute = lambda sql, *, timeout_s: livy_response([], logs)
+                self.assertEqual(adapter.observed_classification("mv1", timeout_s=10), expected)
+                self.assertEqual([stmt["category"] for stmt in adapter.maintenance_statements()], categories)
 
 
 class VerifyProbeTest(unittest.TestCase):
@@ -746,7 +860,7 @@ class FelderaIngressCompletionTest(unittest.TestCase):
     def test_push_waits_until_completion_before_returning(self):
         from services.compiler_bench.engines_cloud import FelderaAdapter
 
-        adapter = FelderaAdapter.__new__(FelderaAdapter)
+        adapter = FelderaAdapter()
         adapter._pipeline = "p"
         calls = []
         responses = iter([
@@ -795,228 +909,168 @@ class FelderaIngressCompletionTest(unittest.TestCase):
             adapter.apply_deltas(["INSERT INTO T VALUES (1)"], timeout_s=1)
 
 
-class FelderaDiffReadTest(unittest.TestCase):
-    """Reading the probe's count out of a result row."""
+class FelderaDuckDBVerifyTest(unittest.TestCase):
+    def test_load_keeps_the_native_reference_and_submitted_sql_separate(self):
+        from services.compiler_bench.corpus import load
 
-    def _diff(self, row):
+        with TemporaryDirectory() as directory:
+            base = Path(directory) / "feldera"
+            for subdir in ("queries", "reference_queries"):
+                (base / subdir).mkdir(parents=True)
+            (base / "translation.csv").write_text("query_name,status\ncase,translated\n")
+            (base / "queries" / "case.sql").write_text("SELECT 1 AS submitted\n")
+            (base / "reference_queries" / "case.sql").write_text("SELECT 1 AS native\n")
+            (query,) = load("feldera", root=Path(directory)).queries
+            self.assertEqual(query.sql, "SELECT 1 AS submitted")
+            self.assertEqual(query.source_sql, "SELECT 1 AS native")
+
+    def setUp(self):
+        import duckdb
         from services.compiler_bench.engines_cloud import FelderaAdapter
 
-        return FelderaAdapter._diff_value(row)
-
-    def test_named_diff_column(self):
-        self.assertEqual(self._diff({"diff": 0}), 0)
-        self.assertEqual(self._diff({"diff": 2}), 2)
-
-    def test_case_variants(self):
-        self.assertEqual(self._diff({"DIFF": 3}), 3)
-
-    def test_single_column_row_regardless_of_name(self):
-        # Unambiguous: one column, one value — a naming difference should not
-        # fail the whole verification.
-        self.assertEqual(self._diff({"count(*)": 7}), 7)
-
-    def test_multi_column_row_without_diff_is_unreadable(self):
-        # Ambiguous — guessing which column is the count would risk a wrong
-        # verdict, so this must report rather than pick one.
-        self.assertIsNone(self._diff({"a": 1, "b": 2}))
-
-    def test_null_and_empty(self):
-        self.assertIsNone(self._diff({"diff": None}))
-        self.assertIsNone(self._diff({}))
-
-
-class FelderaMultisetVerifyTest(unittest.TestCase):
-    """Row-multiset comparison, used instead of EXCEPT ALL.
-
-    A Feldera materialized view is a Z-set: once deltas are applied it holds
-    negative-weight (retraction) records, and the ad-hoc engine refuses to
-    process those in a set operation ("Unexpected record with negative weight
-    encountered"). Plain SELECTs work, so both sides are read and diffed here.
-    """
-
-    def _norm(self, rows):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        return FelderaAdapter._normalize(rows)
-
-    def test_equal_multisets_match_regardless_of_row_order(self):
-        a = [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
-        b = [{"x": 3, "y": 4}, {"x": 1, "y": 2}]
-        self.assertEqual(self._norm(a), self._norm(b))
-
-    def test_duplicate_rows_are_significant(self):
-        self.assertNotEqual(self._norm([{"x": 1}, {"x": 1}]), self._norm([{"x": 1}]))
-
-    def test_differing_values_do_not_match(self):
-        self.assertNotEqual(self._norm([{"x": 1}]), self._norm([{"x": 2}]))
-
-    def test_float_drift_within_tolerance_matches(self):
-        self.assertEqual(
-            self._norm([{"x": 1.00000000001}]), self._norm([{"x": 1.00000000002}])
-        )
-
-    def test_float_difference_beyond_tolerance_does_not_match(self):
-        self.assertNotEqual(self._norm([{"x": 1.001}]), self._norm([{"x": 1.002}]))
-
-    def test_empty_sides(self):
-        self.assertEqual(self._norm([]), self._norm([]))
-        self.assertNotEqual(self._norm([{"x": 1}]), self._norm([]))
-
-
-class FelderaDiffReadNumericTest(unittest.TestCase):
-    def test_single_column_error_string_is_not_read_as_a_count(self):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        # This produced "harness error: invalid literal for int()" and was
-        # miscounted as a crash.
-        self.assertIsNone(FelderaAdapter._diff_value({"error": "Execution error: ..."}))
-        self.assertEqual(FelderaAdapter._diff_value({"count": 4}), 4)
-
-
-class FelderaBagCompareSqlTest(unittest.TestCase):
-    """The generated group-and-count comparison.
-
-    Validated against a live pipeline post-delta: matching view -> 0, wrong
-    values -> 4, duplicate-bearing view matching -> 0, and a duplicated base
-    -> 3. That last case is what a plain anti-join would silently pass, which is
-    why this compares per-group counts rather than membership.
-    """
-
-    def _sql(self, columns=("a", "s")):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        return FelderaAdapter.bag_compare_sql("V", "SELECT a, sum(b) AS s FROM T GROUP BY a", list(columns))
-
-    def test_groups_both_sides_by_every_column(self):
-        sql = self._sql()
-        self.assertEqual(sql.count("GROUP BY a, s"), 2)
-        self.assertIn("count(*) AS __n", sql)
-
-    def test_compares_multiplicity_not_membership(self):
-        self.assertIn("v.__n IS DISTINCT FROM q.__n", self._sql())
-
-    def test_full_join_so_either_side_missing_counts(self):
-        sql = self._sql()
-        self.assertIn("FULL JOIN", self._sql())
-
-    def test_join_predicates_are_null_safe_and_parenthesised(self):
-        sql = self._sql()
-        self.assertIn("(v.a IS NOT DISTINCT FROM q.a) AND (v.s IS NOT DISTINCT FROM q.s)", sql)
-
-    def test_no_set_operation_is_used(self):
-        sql = self._sql().upper()
-        for banned in ("EXCEPT", "INTERSECT"):
-            self.assertNotIn(banned, sql)
-
-    def test_single_column_view(self):
-        sql = self._sql(columns=("a",))
-        self.assertIn("GROUP BY a", sql)
-        self.assertIn("(v.a IS NOT DISTINCT FROM q.a)", sql)
-
-class FelderaBagDigestTest(unittest.TestCase):
-    """Join-free bag digest.
-
-    Validated against a live pipeline post-delta; the digests were
-    view=(2,2,5744212106), correct query identical, wrong query
-    (2,2,3892664944) — groups and row count identical, only the checksum
-    differing — and a duplicated base (3,6,...) vs (3,3,...).
-    """
-
-    def _sql(self, relation="V", columns=("a", "s"), column_types=()):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        return FelderaAdapter.bag_digest_sql(
-            relation, list(columns), list(column_types)
-        )
-
-    def test_reports_groups_rows_and_checksum(self):
-        sql = self._sql()
-        for field in ("groups", "rows_total", "checksum"):
-            self.assertIn(f"AS {field}", sql)
-
-    def test_multiplicity_is_inside_the_checksum(self):
-        self.assertIn("sum(__n * __h)", self._sql())
-
-    def test_no_join_and_no_set_operation(self):
-        upper = self._sql().upper()
-        for banned in ("JOIN", "EXCEPT", "INTERSECT", "UNION"):
-            self.assertNotIn(banned, upper)
-
-    def test_hex_prefix_converted_without_a_cast(self):
-        sql = self._sql()
-        self.assertNotIn("0x", sql)
-        self.assertEqual(sql.count("strpos('0123456789abcdef'"), 8)
-        self.assertIn("* 268435456", sql)
-
-    def test_nulls_use_a_sentinel_that_cannot_collide(self):
-        self.assertIn("coalesce(cast(a AS VARCHAR), '\\x00NULL')", self._sql())
-
-    def test_decimal_columns_are_cast_to_one_declared_scale_before_hashing(self):
-        sql = self._sql(
-            columns=("amount",),
-            column_types=({"type": "DECIMAL", "precision": 12, "scale": 2},),
-        )
-        self.assertIn("cast(amount AS DECIMAL(12,2))", sql)
-
-    def test_program_schema_extracts_view_column_types(self):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
-
-        body = {
-            "program_info": {
-                "schema": {
-                    "outputs": [
-                        {
-                            "name": "CB_MV_1",
-                            "fields": [
-                                {"name": "id", "columntype": {"type": "INTEGER"}},
-                                {
-                                    "name": "amount",
-                                    "columntype": {
-                                        "type": "DECIMAL",
-                                        "precision": 12,
-                                        "scale": 2,
-                                    },
-                                },
-                            ],
-                        }
-                    ]
-                }
-            }
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "response.parquet"
+        self.producer = duckdb.connect()
+        self.addCleanup(self.producer.close)
+        self.adapter = FelderaAdapter()
+        self.adapter._request = self._request
+        self.adapter._await_ingress = Mock()
+        self.addCleanup(self.adapter.teardown)
+        self.reads = []
+        self.responses = {
+            "a": "SELECT * FROM (VALUES (1), (1), (1), (2)) input(x)",
+            "b": "SELECT * FROM (VALUES (1), (1)) input(x)",
         }
+        self.adapter.setup(Corpus(
+            "feldera", "feldera",
+            queries=[
+                Query("except", "SELECT missing FROM a", True,
+                      source_sql="SELECT x FROM a EXCEPT ALL SELECT x FROM b"),
+                Query("intersect", "SELECT missing FROM a", True,
+                      source_sql="SELECT x FROM a INTERSECT ALL SELECT x FROM b"),
+            ],
+            schema_ddl=["CREATE TABLE A (x INTEGER)", "CREATE TABLE B (x INTEGER)"],
+        ))
 
-        self.assertEqual(
-            FelderaAdapter._program_output_schemas(body),
-            {
-                "cb_mv_1": [
-                    ("id", {"type": "INTEGER"}),
-                    (
-                        "amount",
-                        {"type": "DECIMAL", "precision": 12, "scale": 2},
-                    ),
-                ]
-            },
-        )
+    def _request(self, method, path, *, params=None, stream=False, **kwargs):
+        from requests import Response
 
-    def test_base_query_planner_gap_is_verification_unsupported(self):
-        from services.compiler_bench.engines_cloud import FelderaAdapter
+        response = Response()
+        response.status_code = 200
+        if method != "GET":
+            return response
+        self.assertTrue(path.endswith("/query"))
+        self.assertTrue(stream)
+        self.assertEqual(params["format"], "parquet")
+        # The remote API sees only SELECT * scans. The query definition runs in DuckDB.
+        prefix = "SELECT * FROM "
+        self.assertTrue(params["sql"].startswith(prefix))
+        table = params["sql"][len(prefix):].strip()
+        self.assertIn(table, self.responses)
+        self.reads.append(table)
+        self.producer.sql(self.responses[table]).write_parquet(str(self.path))
+        response.raw = io.BytesIO(self.path.read_bytes())
+        response._content_consumed = False
+        return response
 
-        adapter = FelderaAdapter.__new__(FelderaAdapter)
-        adapter._view_schemas = {"v": [("a", {"type": "INTEGER"})]}
-        adapter._last_verification_error = ""
+    def test_set_operations_preserve_right_hand_multiplicity(self):
+        self.responses["cb_mv_1"] = "SELECT * FROM (VALUES (2), (1)) result(renamed)"
+        self.responses["cb_mv_2"] = "SELECT * FROM (VALUES (1), (1)) result(renamed)"
+        self.assertTrue(self.adapter.verify("cb_mv_1", "SELECT missing FROM a", timeout_s=10))
+        self.assertTrue(self.adapter.verify("cb_mv_2", "SELECT missing FROM a", timeout_s=10))
+        self.assertEqual(self.reads, ["a", "b", "cb_mv_1", "cb_mv_2"])
 
-        def adhoc(sql, *, timeout_s, label="query"):
-            if label == "query-digest":
-                raise QueryFailed(
-                    "feldera: [query-digest] Error during planning: "
-                    "Invalid function 'arg_min'"
-                )
-            return [{"groups": 1, "rows_total": 1, "checksum": 7}]
+        self.responses["cb_mv_1"] = "SELECT 2 AS renamed"
+        self.responses["cb_mv_2"] = "SELECT * FROM (VALUES (1), (1), (1)) result(renamed)"
+        self.assertFalse(self.adapter.verify("cb_mv_1", "SELECT missing FROM a", timeout_s=10))
+        self.assertEqual(self.adapter.verification_error(), "DuckDB reference bag difference count is 1")
+        self.assertFalse(self.adapter.verify("cb_mv_2", "SELECT missing FROM a", timeout_s=10))
+        self.assertEqual(self.adapter.verification_error(), "DuckDB reference bag difference count is 1")
 
-        adapter._adhoc = adhoc
+    def test_fresh_input_snapshot_after_ingress(self):
+        self.responses["cb_mv_1"] = "SELECT * FROM (VALUES (1), (2)) result(x)"
+        self.assertTrue(self.adapter.verify("cb_mv_1", "", timeout_s=10))
+        self.responses["b"] = "SELECT 1 AS x"
+        self.adapter._push("B", [{"delete": {"x": 1}}], timeout_s=10)
+        self.responses["cb_mv_1"] = "SELECT * FROM (VALUES (1), (1), (2)) result(x)"
+        self.assertTrue(self.adapter.verify("cb_mv_1", "", timeout_s=10))
+        self.assertEqual(self.reads, ["a", "b", "cb_mv_1", "b", "cb_mv_1"])
 
+    def test_values_nulls_and_empty_bags(self):
+        self.responses["v"] = "SELECT * FROM (VALUES (NULL), (1)) result(x)"
+        self.assertTrue(self.adapter.verify("v", "SELECT * FROM (VALUES (1), (NULL)) expected(y)", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT * FROM (VALUES (2), (NULL)) expected(y)", timeout_s=10))
+        self.responses["v"] = "SELECT 1 AS x WHERE FALSE"
+        self.assertTrue(self.adapter.verify("v", "SELECT 2 AS y WHERE FALSE", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT 2 AS y", timeout_s=10))
+
+    def test_float_tolerance_preserves_exact_decimal_comparisons(self):
+        self.responses["v"] = "SELECT 1.00000000001::DOUBLE AS x, 1.00000000001::DECIMAL(14,11) AS y"
+        self.assertTrue(self.adapter.verify("v", "SELECT 1.00000000002::DOUBLE, 1.00000000001", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT 1.001::DOUBLE, 1.00000000001", timeout_s=10))
+        self.assertFalse(self.adapter.verify("v", "SELECT 1.00000000002::DOUBLE, 1.00000000002", timeout_s=10))
+
+    def test_unsupported_reference_query_has_no_correctness_verdict(self):
         with self.assertRaises(VerificationUnsupported):
-            adapter.verify("v", "SELECT arg_min(a, b) FROM t", timeout_s=10)
+            self.adapter.verify("v", "SELECT function_only_in_other_engine(x) FROM a", timeout_s=10)
+        self.assertEqual(self.reads, ["a", "b"])
 
-    def test_groups_by_every_column(self):
-        self.assertIn("GROUP BY a, s", self._sql())
-        self.assertIn("GROUP BY a", self._sql(columns=("a",)))
+
+class PairedCompilerBenchTest(unittest.TestCase):
+    def test_both_views_see_one_shared_batch_and_separate_verdicts(self):
+        class Adapter(EngineAdapter):
+            def __init__(self):
+                self.events = []
+
+            def setup(self, corpus):
+                pass
+
+            def run_base_query(self, sql, *, timeout_s):
+                pass
+
+            def create_mv(self, mv_name, sql, *, timeout_s):
+                self.events.append(("create", mv_name))
+
+            def classify(self, mv_name, sql, *, timeout_s):
+                return INCREMENTAL
+
+            def apply_deltas(self, statements, *, timeout_s):
+                self.events.append(("deltas", list(statements)))
+
+            def refresh(self, mv_name, sql, *, timeout_s):
+                self.events.append(("refresh", mv_name))
+
+            def observed_classification(self, mv_name, *, timeout_s):
+                return FULL if mv_name.endswith("2") else INCREMENTAL
+
+            def verify(self, mv_name, sql, *, timeout_s):
+                self.events.append(("verify", mv_name))
+                return True
+
+        adapter = Adapter()
+        corpus = Corpus(
+            dialect="spark",
+            engine="spark-openivm",
+            queries=[
+                Query(variant, "SELECT id FROM t", True,
+                      pair_id="stress_001", pair_variant=variant, query_family="aggregate")
+                for variant in ["challenge", "control"]
+            ],
+            deltas=["DELETE FROM t WHERE id = 1", "INSERT INTO t VALUES (2)"],
+            meta={"query_suite": "pairs"},
+        )
+        runner = CompilerBenchRunner(adapter, corpus, delta_batch_size=2)
+        runner.run()
+        self.assertEqual(adapter.events, [
+            ("create", "cb_mv_1"),
+            ("create", "cb_mv_2"),
+            ("deltas", corpus.deltas),
+            ("refresh", "cb_mv_1"),
+            ("verify", "cb_mv_1"),
+            ("refresh", "cb_mv_2"),
+            ("verify", "cb_mv_2"),
+        ])
+        self.assertEqual([r.observed_refresh for r in runner.results], [INCREMENTAL, FULL])
+        self.assertEqual([r.planner_classification for r in runner.results], [INCREMENTAL, INCREMENTAL])
+        self.assertEqual([r.is_correct for r in runner.results], [True, True])

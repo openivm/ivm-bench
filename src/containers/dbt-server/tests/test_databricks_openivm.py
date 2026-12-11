@@ -10,6 +10,8 @@ import sqlglot
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services import databricks_openivm as backend
+from services.compiler_bench.corpus import Corpus
+from services.compiler_bench.engines import get_adapter
 
 
 class DatabricksOpenivmTest(unittest.TestCase):
@@ -174,6 +176,37 @@ class DatabricksOpenivmTest(unittest.TestCase):
         self.assertIn("'update_postimage'", sql)
         self.assertIn("THEN 1 ELSE -1", sql)
         sqlglot.parse_one(sql, read="databricks")
+
+    def test_compiler_survey_archives_executed_cdf_plan_and_respects_cte_shadowing(self):
+        sources = types.SimpleNamespace(CATALOG="cat", data_schema=lambda: "exp_data")
+        with patch.dict(sys.modules, {"services.databricks_enzyme_sources": sources}):
+            adapter = get_adapter("databricks-openivm")
+        cat, schema = adapter._src.CATALOG, adapter._schema
+        events = f"{cat}.{schema}.events"
+        adapter._corpus = Corpus(dialect="spark", engine=adapter.name, meta={"query_suite": "pairs"})
+        adapter._sources = {"events": events}
+        adapter._known = {events: events}
+        shadow = "WITH events AS (SELECT 2 AS id) SELECT id FROM events"
+        self.assertNotIn(schema, adapter._qualify_sources(shadow))
+
+        statements = [{"status": "completed", "phase": "maintenance", "sql": "INSERT INTO backing SELECT 2"}]
+        executor = self.executor()
+        created = {"refresh_type": 2, "compiled_sql": "delta plan"}
+        query = "SELECT id FROM EVENTS"
+        with patch.object(backend, "SqlExecutor", return_value=executor), patch.object(backend, "maintain_model") as maintain:
+            def apply(*args, full_refresh):
+                if not full_refresh:
+                    executor.statements.extend(statements)
+                return created
+
+            maintain.side_effect = apply
+            adapter.create_mv("cb_mv_1", query, timeout_s=30)
+            self.assertIn(backend.quote(events), maintain.call_args.args[3]["compiled_code"])
+            self.assertEqual(adapter.classify("cb_mv_1", query, timeout_s=30), "incremental")
+            self.assertIn("delta plan", adapter.planner_output())
+            adapter.refresh("cb_mv_1", query, timeout_s=30)
+            self.assertEqual(adapter.observed_classification("cb_mv_1", timeout_s=30), "incremental")
+        self.assertEqual(adapter.maintenance_statements(), statements)
 
     def test_unchanged_source_registers_typed_empty_delta_without_cdf(self):
         sql = backend._cdf_sql("events", "cat.exp.events", [{"name": "id"}], 4, 4)

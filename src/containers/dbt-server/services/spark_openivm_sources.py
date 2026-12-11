@@ -296,7 +296,7 @@ class LivyClient:
                     if len(traceback) > 1500:
                         traceback = traceback[:1500] + "...<traceback truncated>"
                     raise RuntimeError(
-                        f"Livy statement failed.\nSQL: {sql[:2000]}\n{head}\n{traceback}"
+                        f"Livy statement failed.\n{head}\nSQL: {sql[:2000]}\n{traceback}"
                     )
                 if output.get("status") == "ok":
                     return data
