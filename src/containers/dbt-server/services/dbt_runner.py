@@ -112,6 +112,10 @@ def run_dbt(run_id: str, engine: str, scale_factor: int, full_refresh: bool, bat
     stderr_buf = deque(maxlen=50)
     stdout_buf = deque(maxlen=50)
     try:
+        if engine in ("cedardb", "cedardb-mv"):
+            from services.cedardb_sources import load_batch
+
+            load_batch(batch_num)
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=env, bufsize=1,

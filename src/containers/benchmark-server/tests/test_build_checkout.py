@@ -115,6 +115,7 @@ printf '%s' "$IMDS_RELAY_TEMPORARY_SAS_URL" > "$RELAY_VALUE"
 case "$*" in
   *"-p ivm-$IVM_BENCH_RUN_ID port benchmark-server 9000") echo "0.0.0.0:32768" ;;
   "ps -aq --filter label=org.ivm-bench.run-id=$IVM_BENCH_RUN_ID") echo owned-container ;;
+  "volume ls -q --filter label=org.ivm-bench.run-id=$IVM_BENCH_RUN_ID --filter label=com.docker.compose.volume=cedardb-data") printf '%s\\n' owned-cedardb-volume owned-cedardb-mv-volume ;;
   "network ls -q --filter label=org.ivm-bench.run-id=$IVM_BENCH_RUN_ID") echo owned-network ;;
   "rm -f owned-container") exit 1 ;;
 esac
@@ -159,6 +160,8 @@ fi
                 self.assertIn(f"ps -aq --filter label=org.ivm-bench.run-id={run_id}", calls)
                 self.assertIn(f"network ls -q --filter label=org.ivm-bench.run-id={run_id}", calls)
                 self.assertIn("rm -f owned-container", calls)
+                self.assertIn("volume rm owned-cedardb-volume", calls)
+                self.assertIn("volume rm owned-cedardb-mv-volume", calls)
                 self.assertIn("network rm owned-network", calls)
                 self.assertNotIn("unrelated", calls)
             finally:

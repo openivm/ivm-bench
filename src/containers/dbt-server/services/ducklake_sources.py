@@ -81,7 +81,7 @@ def quote_literal(value: str) -> str:
 
 
 def relation(catalog: str, schema: str, name: str) -> str:
-    return ".".join(quote_ident(p) for p in [catalog, schema, name])
+    return ".".join(quote_ident(p) for p in [catalog, schema, name] if p)
 
 
 def _parquet_files(path: Path) -> list[Path]:
@@ -150,7 +150,7 @@ def _mutation_buckets(batch_num: int) -> dict[str, tuple[int, int, Decimal]]:
     return buckets
 
 
-def _mutation_sql(batch_num: int, engine: str) -> tuple[list[str], list[dict]]:
+def _mutation_sql(batch_num: int, engine: str, catalog: str = "ducklake") -> tuple[list[str], list[dict]]:
     buckets = _mutation_buckets(batch_num)
     if not buckets or all(start == end for start, end, _ in buckets.values()):
         return [], []
@@ -158,7 +158,7 @@ def _mutation_sql(batch_num: int, engine: str) -> tuple[list[str], list[dict]]:
     stmts: list[str] = []
     summaries: list[dict] = []
     for spec in MUTATION_SPECS:
-        table_rel = relation("ducklake", "tpcdi", f"staging_{spec.table}")
+        table_rel = relation(catalog, "tpcdi", f"staging_{spec.table}")
         update_start, update_end, update_pct = buckets["update"]
         delete_start, delete_end, delete_pct = buckets["delete"]
 
