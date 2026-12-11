@@ -20,9 +20,10 @@ resource "azurerm_subnet_network_security_group_association" "runners" {
 resource "azurerm_linux_virtual_machine_scale_set" "this" {
   lifecycle {
     # Azure retains this inactive policy after an in-place switch to Manual.
-    # The identity and these tags belong to Azure security policy.
+    # Azure policy owns the extension set, identity and these tags.
     ignore_changes = [
       rolling_upgrade_policy,
+      extension,
       identity,
       tags["azsecpack"],
       tags["platformsettings.host_environment.service.platform_optedin_for_rootcerts"],

@@ -37,7 +37,9 @@ an Azure resource deletion.
 The wrapper installs a Terraform override into the pinned module after downloading
 it. This keeps the Bastion public IP's `FirstPartyUsage=/NonProd` tag and leaves
 existing subnet NSG attachment and NSG rules under Azure network management.
-It also preserves the Azure security identity and policy-owned VMSS tags.
+It also preserves the inline extension set (including Azure monitoring/security
+agents), Azure security identity and policy-owned VMSS tags. Cloud-init remains
+Terraform-managed; Linux servicing does not use a VMSS extension.
 Run plans through the wrapper so they use the same network configuration as apply.
 
 ## Reimage runners without Terraform
