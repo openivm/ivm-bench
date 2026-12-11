@@ -1,4 +1,4 @@
--- catalog-override: Use PostgreSQL rounding types and guard SQL division by zero.
+-- catalog-override: Use PostgreSQL rounding types and retain one guard per nullable divisor.
 WITH price_changes AS (
   SELECT
     dm_s_symb,
@@ -75,11 +75,11 @@ WITH price_changes AS (
     ROUND(
       CAST((
         sv.return_volatility - gm.mkt_avg_volatility
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gm.mkt_std_volatility, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gm.mkt_std_volatility, 0),
       4
     ) AS volatility_z_score,
     ROUND(
-      CAST(sv.total_volume * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gm.mkt_total_volume, 0), 0),
+      CAST(sv.total_volume * 100.0 AS DOUBLE PRECISION) / NULLIF(gm.mkt_total_volume, 0),
       4
     ) AS pct_market_volume,
     RANK() OVER (ORDER BY sv.return_volatility DESC, sv.dm_s_symb NULLS FIRST) AS rank_by_volatility,

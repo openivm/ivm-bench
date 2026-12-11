@@ -1,4 +1,4 @@
--- catalog-override: Use PostgreSQL rounding types and guard SQL division by zero.
+-- catalog-override: Use PostgreSQL rounding types and retain one guard per nullable divisor.
 WITH daily_stats AS (
   SELECT
     dm.dm_date,
@@ -6,14 +6,14 @@ WITH daily_stats AS (
     COUNT(DISTINCT dm.dm_s_symb) AS active_symbols,
     SUM(CAST(dm.dm_vol AS BIGINT)) AS total_volume,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(dm.dm_close, 6) AS DECIMAL(38, 6))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(dm.dm_close), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(dm.dm_close, 6) AS DECIMAL(38, 6))) AS DOUBLE PRECISION) / NULLIF(COUNT(dm.dm_close), 0) AS DECIMAL),
       6
     ) AS avg_close_price,
     ROUND(CAST(STDDEV(CAST(dm.dm_close AS DOUBLE PRECISION)) AS DECIMAL), 6) AS close_dispersion,
     MIN(dm.dm_low) AS market_low,
     MAX(dm.dm_high) AS market_high,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(dm.dm_high - dm.dm_low, 6) AS DECIMAL(38, 6))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(dm.dm_high), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(dm.dm_high - dm.dm_low, 6) AS DECIMAL(38, 6))) AS DOUBLE PRECISION) / NULLIF(COUNT(dm.dm_high), 0) AS DECIMAL),
       6
     ) AS avg_intraday_spread,
     SUM(
@@ -94,11 +94,11 @@ WITH daily_stats AS (
     ROUND(
       CAST((
         wl.total_volume - gd.avg_daily_volume
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gd.std_daily_volume, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gd.std_daily_volume, 0),
       4
     ) AS volume_z_score,
     ROUND(
-      CAST(wl.total_volume * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gd.grand_total_volume, 0), 0),
+      CAST(wl.total_volume * 100.0 AS DOUBLE PRECISION) / NULLIF(gd.grand_total_volume, 0),
       4
     ) AS pct_of_total_volume,
     RANK() OVER (ORDER BY wl.total_volume DESC) AS rank_by_volume,

@@ -30,8 +30,8 @@ SELECT
   name,
   ex_id,
   CAST(sh_out AS BIGINT) AS sh_out,
-  CAST(TO_TIMESTAMP(first_trade_date, 'YYYYMMDD') AS DATE) AS first_trade_date,
-  CAST(TO_TIMESTAMP(first_exchange_date, 'YYYYMMDD') AS DATE) AS first_exchange_date,
+  TO_DATE(first_trade_date, 'YYYYMMDD') AS first_trade_date,
+  TO_DATE(first_exchange_date, 'YYYYMMDD') AS first_exchange_date,
   CAST(dividend AS DOUBLE PRECISION) AS dividend,
   try_cik AS cik,
   CASE WHEN try_cik IS NULL THEN co_name_or_cik ELSE NULL END AS company_name

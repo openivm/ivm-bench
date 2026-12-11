@@ -1,4 +1,4 @@
--- catalog-override: Use PostgreSQL rounding types and guard SQL division by zero.
+-- catalog-override: Use PostgreSQL rounding types and retain one guard per nullable divisor.
 WITH security_stats AS (
   SELECT
     s.symbol,
@@ -14,18 +14,18 @@ WITH security_stats AS (
       4
     ) AS total_notional,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(t.trade_price, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(t.trade_price), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(t.trade_price, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(COUNT(t.trade_price), 0) AS DECIMAL),
       4
     ) AS avg_price,
     ROUND(CAST(STDDEV(CAST(t.trade_price AS DOUBLE PRECISION)) AS DECIMAL), 4) AS price_stddev,
     MIN(t.trade_price) AS min_price,
     MAX(t.trade_price) AS max_price,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(t.fee, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(t.fee), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(t.fee, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(COUNT(t.fee), 0) AS DECIMAL),
       4
     ) AS avg_fee,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(t.commission, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(t.commission), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(t.commission, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(COUNT(t.commission), 0) AS DECIMAL),
       4
     ) AS avg_commission,
     ROUND(
@@ -81,23 +81,23 @@ WITH security_stats AS (
     us.avg_commission,
     us.total_cost,
     ROUND(
-      CAST(us.trade_count * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gs.global_total_trades, 0), 0),
+      CAST(us.trade_count * 100.0 AS DOUBLE PRECISION) / NULLIF(gs.global_total_trades, 0),
       4
     ) AS pct_of_trades,
     ROUND(
-      CAST(us.total_notional * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gs.global_total_notional, 0), 0),
+      CAST(us.total_notional * 100.0 AS DOUBLE PRECISION) / NULLIF(gs.global_total_notional, 0),
       4
     ) AS pct_of_notional,
     ROUND(
       CAST((
         us.trade_count - gs.avg_trade_count
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gs.std_trade_count, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gs.std_trade_count, 0),
       4
     ) AS volume_z_score,
     ROUND(
       CAST((
         us.total_notional - gs.avg_notional
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gs.std_notional, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gs.std_notional, 0),
       4
     ) AS notional_z_score,
     RANK() OVER (ORDER BY us.total_notional DESC) AS rank_by_notional,

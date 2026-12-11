@@ -1,4 +1,4 @@
--- catalog-override: Use PostgreSQL rounding types and guard SQL division by zero.
+-- catalog-override: Use PostgreSQL rounding types and retain one guard per nullable divisor.
 WITH customer_positions AS (
   SELECT
     ft.sk_customer_id,
@@ -61,17 +61,17 @@ WITH customer_positions AS (
     ROUND(uc.total_costs, 6) AS total_costs,
     ROUND(uc.largest_position, 6) AS largest_position,
     ROUND(
-      CAST(uc.largest_position * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(uc.total_portfolio_value, 0), 0),
+      CAST(uc.largest_position * 100.0 AS DOUBLE PRECISION) / NULLIF(uc.total_portfolio_value, 0),
       4
     ) AS concentration_pct,
     ROUND(
       CAST((
         uc.total_portfolio_value - gc.avg_portfolio
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gc.std_portfolio, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gc.std_portfolio, 0),
       4
     ) AS portfolio_z_score,
     ROUND(
-      CAST(uc.total_portfolio_value * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gc.market_total, 0), 0),
+      CAST(uc.total_portfolio_value * 100.0 AS DOUBLE PRECISION) / NULLIF(gc.market_total, 0),
       4
     ) AS pct_of_market,
     DENSE_RANK() OVER (ORDER BY ROUND(uc.total_portfolio_value, 6) DESC) AS rank_by_portfolio, /* Use displayed precision for ties, not sub-precision floating-point differences. */

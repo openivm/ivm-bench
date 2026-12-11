@@ -1,13 +1,9 @@
 -- catalog-override: The staged customer tier is a PostgreSQL SMALLINT.
-UPDATE {table_relation} SET tier = CASE
-  WHEN tier IS NULL
-  THEN NULL
-  ELSE CAST((
+UPDATE {table_relation} SET tier = CAST((
     (
       CAST(tier AS INT) + 1
     ) % NULLIF(100, 0)
   ) AS SMALLINT)
-END
 WHERE
   ABS(
     (

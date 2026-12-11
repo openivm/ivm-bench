@@ -1,4 +1,4 @@
--- catalog-override: Use PostgreSQL rounding types and guard SQL division by zero.
+-- catalog-override: Use PostgreSQL rounding types and retain one guard per nullable divisor.
 WITH broker_trades AS (
   SELECT
     ft.sk_broker_id,
@@ -16,17 +16,17 @@ WITH broker_trades AS (
       4
     ) AS total_notional,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(ft.trade_price, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(ft.trade_price), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(ft.trade_price, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(COUNT(ft.trade_price), 0) AS DECIMAL),
       4
     ) AS avg_trade_price,
     ROUND(SUM(ft.commission), 4) AS total_commission,
     ROUND(SUM(ft.fee), 4) AS total_fees,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(ft.commission, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(ft.commission), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(ft.commission, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(COUNT(ft.commission), 0) AS DECIMAL),
       4
     ) AS avg_commission,
     ROUND(
-      CAST(CAST(SUM(CAST(ROUND(ft.fee, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(NULLIF(COUNT(ft.fee), 0), 0) AS DECIMAL),
+      CAST(CAST(SUM(CAST(ROUND(ft.fee, 4) AS DECIMAL(38, 4))) AS DOUBLE PRECISION) / NULLIF(COUNT(ft.fee), 0) AS DECIMAL),
       4
     ) AS avg_fee
   FROM {{ ref('fact_trade') }} AS ft
@@ -81,23 +81,23 @@ WITH broker_trades AS (
     bw.avg_commission,
     bw.avg_fee,
     ROUND(
-      CAST(bw.trade_count * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gb.total_trades, 0), 0),
+      CAST(bw.trade_count * 100.0 AS DOUBLE PRECISION) / NULLIF(gb.total_trades, 0),
       4
     ) AS pct_of_trades,
     ROUND(
-      CAST(bw.total_notional * 100.0 AS DOUBLE PRECISION) / NULLIF(NULLIF(gb.total_market_notional, 0), 0),
+      CAST(bw.total_notional * 100.0 AS DOUBLE PRECISION) / NULLIF(gb.total_market_notional, 0),
       4
     ) AS pct_of_notional,
     ROUND(
       CAST((
         bw.total_notional - gb.avg_broker_notional
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gb.std_broker_notional, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gb.std_broker_notional, 0),
       4
     ) AS notional_z_score,
     ROUND(
       CAST((
         bw.unique_customers - gb.avg_customers_per_broker
-      ) AS DOUBLE PRECISION) / NULLIF(NULLIF(gb.std_customers_per_broker, 0), 0),
+      ) AS DOUBLE PRECISION) / NULLIF(gb.std_customers_per_broker, 0),
       4
     ) AS customer_z_score,
     DENSE_RANK() OVER (ORDER BY bw.total_notional DESC) AS rank_by_notional,
