@@ -163,9 +163,10 @@ case "$ACTION" in
     terraform -chdir="$TF_DIR" output
     echo ""
     echo "=== Next steps ==="
-    echo "  1. Wait ~3-5 min for cloud-init to finish, then check the runner here:"
-    echo "       ${GH_REPO}/settings/actions/runners"
-    echo "  2. SSH (copy/paste from the ssh_via_bastion_hint output above)."
+    echo "  Existing runners were not reimaged (Manual upgrade mode)."
+    echo "  Drain and service existing instances one at a time; model apply alone is not guest rollout."
+    echo "  For a deliberate reimage, follow tools/runner-reimage.ts in the runner README."
+    echo "  Check runner health: ${GH_REPO}/settings/actions/runners"
     ;;
   destroy)
     echo "=== terraform destroy ==="

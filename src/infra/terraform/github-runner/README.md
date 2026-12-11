@@ -13,9 +13,16 @@ release for the target repository. That version is embedded in cloud-init for ne
 and reimaged instances; apply also mints a fresh registration token.
 Use the canonical `GH_REPO=https://github.com/openivm/ivm-bench` in `.env`. The GitHub API redirects the old repository name, but runner registration does not.
 
-Every `apply` reimages all VMSS instances so they re-run cloud-init and
-re-register with the freshly minted token. The instances reboot simultaneously,
-so expect a brief runner outage mid-apply.
+The scale set uses **Manual** upgrades: `apply` updates the model without
+reimaging existing runners or interrupting their jobs. The former
+`terraform_data.reimage_runners` trigger is removed; its state-only deletion
+does not delete an Azure resource. Roll out guest changes only after draining
+each instance, then verify its servicing configuration and runner health before
+moving to the next one. Updating the model alone is not a completed guest rollout.
+
+Before planning against an existing pool, reconcile `.env` with its state and
+live configuration, including region, SKU, capacity and SSH public key. Do not
+apply stale bootstrap defaults that resize the pool or replace its access key.
 
 The wrapper installs a Terraform override into the pinned module after downloading
 it. This keeps the Bastion public IP's `FirstPartyUsage=/NonProd` tag and leaves
