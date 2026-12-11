@@ -57,7 +57,7 @@ def run(manifest_path, output_directory, *, targets=None, cohort="all", validate
     if cohort not in ("all", "hot", "cold"):
         raise ValueError("query cohort must be all, hot or cold")
     manifest = json.loads(manifest_path.read_text())
-    if manifest["workload"] != "extended-tpcds" or manifest["mutation_version"] != 1:
+    if manifest["workload"] != "extended-tpcds" or manifest["mutation_version"] != 2:
         raise ValueError("unsupported mutation plan")
     directory = manifest_path.parent
     output_directory.mkdir(parents=True)

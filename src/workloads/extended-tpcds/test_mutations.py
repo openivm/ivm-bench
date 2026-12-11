@@ -57,7 +57,7 @@ class MutationTests(unittest.TestCase):
                             manifests.append(mutations.plan(connection, Path(folder) / str(compact), mode=mode,
                                                             initial_pct=initial, steps=[step, step],
                                                             mutation_cohort=cohort, mutate_source=not compact,
-                                                            expected_initial_rows=before['extension_rows'] if initial=='100' else None))
+                                                            expected_initial_rows=before['extension_rows'] if mutations.complete_initial(mode, initial, [step, step]) else None))
                             if compact:
                                 self.assertEqual(generate.statistics(connection), before)
                                 self.assertEqual(connection.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'pool_%' OR table_name='changes'").fetchone()[0], 0)
@@ -100,13 +100,13 @@ class MutationTests(unittest.TestCase):
                 with self.subTest(mode=mode), self.assertRaisesRegex(ValueError,'complete initial snapshot'):
                     mutations.plan(connection,'unused',mode=mode,initial_pct=initial,expected_initial_rows=counts)
 
-    def test_full_initial_pool_stays_frozen_after_mixed_mutations(self):
+    def test_full_initial_pool_stays_frozen_after_copy_insertions(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as connection:
             generate.prepare(connection,'base',report_date=date(2002,12,31),validate_source_ids=False)
             counts = generate.statistics(connection)['extension_rows']
             path = Path(folder)/'plan'
-            result = mutations.plan(connection,path,mode='mixed',expected_initial_rows=counts,
-                                    steps=[{'insert_pct':'100','update_pct':'20','delete_pct':'10'}])
+            result = mutations.plan(connection,path,mode='repeated_insertions',expected_initial_rows=counts,
+                                    steps=[{'insert_pct':'100','update_pct':'0','delete_pct':'0'}])
             for table in mutations.EVENT_DATES:
                 image = path/result['initial'][table]['path']
                 difference = connection.execute(f"""SELECT count(*) FROM (
@@ -115,6 +115,34 @@ class MutationTests(unittest.TestCase):
                 self.assertEqual(difference,0,table)
                 self.assertEqual(connection.execute(f'SELECT count(*) FROM pool_{table}').fetchone()[0],counts[table])
             self.assertGreater(result['batches'][0]['source_rows']['ext_purchase_usage_events'],counts['ext_purchase_usage_events'])
+
+    def test_arrival_batches_partition_each_event_feed_in_time_order(self):
+        for mode, step in [("insertion", {"insert_pct":"10","update_pct":"0","delete_pct":"0"}),
+                           ("mixed", {"insert_pct":"10","update_pct":"20","delete_pct":"5"})]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, fixture() as connection:
+                generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+                generated = {table: connection.execute(f"SELECT _source_row_id, {mutations.EVENT_DATES[table]} FROM {table}").fetchall()
+                             for table in mutations.EVENT_DATES}
+                root = Path(folder) / "plan"
+                manifest = mutations.plan(connection, root, mode=mode, initial_pct="100", steps=[step, step])
+                self.assertEqual(manifest["settings"]["insert_semantics"], "next_event_time_slice_with_original_physical_ids")
+                for table, rows in generated.items():
+                    day = dict(rows)
+                    initial = {row[0] for row in connection.execute("SELECT _source_row_id FROM read_parquet(?)",
+                                                                    [str(root / manifest["initial"][table]["path"])]).fetchall()}
+                    slices = [initial]
+                    for batch in manifest["batches"]:
+                        image = next(op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert")
+                        slices.append({row[0] for row in connection.execute("SELECT _source_row_id FROM read_parquet(?)",
+                                                                            [str(root / image["path"])]).fetchall()})
+                    # Nothing is copied or lost: the slices are a partition of the generated feed.
+                    self.assertEqual(sum(map(len, slices)), len(day), table)
+                    self.assertEqual(set().union(*slices), set(day), table)
+                    # Each slice is about 10/120 of the feed and never earlier than the previous one.
+                    for earlier, later in zip(slices, slices[1:]):
+                        self.assertLessEqual(max(day[key] for key in earlier), min(day[key] for key in later), table)
+                    for later in slices[1:]:
+                        self.assertAlmostEqual(len(later) / len(day), 10 / 120, delta=0.01 + 1 / len(day))
 
     def test_read_only_planning_rejects_modes_requiring_source_mutations(self):
         for mode in ('mixed', 'updates', 'deletes', 'days'):
@@ -145,19 +173,6 @@ class MutationTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("scale factor differs", result.stderr)
-
-    def test_extending_schedule_preserves_existing_arrival_identities(self):
-        with tempfile.TemporaryDirectory() as folder:
-            keys = []
-            for rounds in [1, 3]:
-                with fixture() as connection:
-                    generate.prepare(connection, "base", report_date=date(2002, 12, 31))
-                    step = {"insert_pct":"30","update_pct":"20","delete_pct":"10"}
-                    root = Path(folder) / str(rounds)
-                    manifest = mutations.plan(connection, root, mode="mixed", steps=[step]*rounds)
-                    image = next(op["after"] for op in manifest["batches"][0]["operations"] if op["table"]=="ext_purchase_usage_events" and op["kind"]=="insert")
-                    keys.append(connection.execute("SELECT _source_row_id FROM read_parquet(?) ORDER BY _source_row_id", [str(root/image["path"])]).fetchall())
-            self.assertEqual(keys[0], keys[1])
 
     def test_all_modes_recompute_and_validate_every_model_after_every_batch(self):
         for mode in mutations.MODES:

@@ -20,8 +20,11 @@ else:
 
 SCORE_MODULUS = 1_000_000
 MODES = ("insertion", "updates", "deletes", "days", "repeated_insertions", "mixed")
+# Inserts in these modes are the next slice of the event timeline: the planner
+# withholds the latest events from the initial load and replays them in order.
+ARRIVAL_MODES = ("insertion", "mixed")
 # These feeds have independently arriving rows; the other sources are loaded
-# upfront. Insert copies retain business keys/timestamps and get new physical IDs.
+# upfront. Repeated insertions copy rows and give them new physical IDs.
 EVENT_DATES = {
     "ext_purchase_usage_events": "try_strptime(purchase_date_key, '%Y%m%d')::DATE",
     "ext_engagement_status_events": "observation_time::DATE",
@@ -66,6 +69,56 @@ def score(seed, batch):
 
 def sources():
     return json.loads((HERE / "source-schema.json").read_text())
+
+
+def arrival_key(table, seed):
+    """Total arrival order: event date, then a seeded hash, then the physical ID."""
+    return (f"coalesce(strftime({EVENT_DATES[table]}, '%Y%m%d'), '00000000') || "
+            f"lpad({score(seed, 'arrival')}::VARCHAR, 7, '0') || _source_row_id")
+
+
+def arrival_bounds(connection, relation, table, seed, shares):
+    """Return the arrival keys ending each cumulative share of ``relation``.
+
+    ``shares`` are increasing Decimals in [0, 1]. A bound is None when nothing is
+    selected and True when everything is. Only the boundary days are sorted.
+    """
+    day = f"coalesce(strftime({EVENT_DATES[table]}, '%Y%m%d'), '00000000')"
+    days = connection.execute(f"SELECT {day} AS d, count(*) FROM {relation} GROUP BY d ORDER BY d").fetchall()
+    total = sum(count for _, count in days)
+    bounds = []
+    for share in shares:
+        position = int((total * share).to_integral_value(rounding=ROUND_HALF_UP))
+        if position <= 0:
+            bounds.append(None)
+            continue
+        if position >= total:
+            bounds.append(True)
+            continue
+        seen = 0
+        for value, count in days:
+            if seen + count >= position:
+                break
+            seen += count
+        bounds.append(connection.execute(
+            f"SELECT k FROM (SELECT {arrival_key(table, seed)} AS k FROM {relation} WHERE {day} = ?) "
+            f"ORDER BY k LIMIT 1 OFFSET ?", [value, position - seen - 1]).fetchone()[0])
+    return bounds
+
+
+def arrived_by(table, seed, bound):
+    if bound is None:
+        return "FALSE"
+    if bound is True:
+        return "TRUE"
+    return f"{arrival_key(table, seed)} <= {quote(bound)}"
+
+
+def complete_initial(mode, initial_pct, steps):
+    """True when the initial load is the whole generated source population."""
+    if mode == "days" or bucket_width(initial_pct) != SCORE_MODULUS:
+        return False
+    return not (mode in ARRIVAL_MODES and any(percentage(step["insert_pct"]) for step in steps))
 
 
 def default_percentages(mode):
@@ -126,11 +179,12 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     if mutation_cohort not in ("all", "hot", "cold"):
         raise ValueError("mutation cohort must be all, hot or cold")
     initial_width = bucket_width(initial_pct)
-    reuse_initial_pool = mode != "days" and initial_width == SCORE_MODULUS
-    if expected_initial_rows is not None and (not reuse_initial_pool or set(expected_initial_rows) != set(sources())):
-        raise ValueError("deferred identity validation requires a complete initial snapshot")
     default = default_percentages(mode)
     steps = [dict(default) for _ in range(days if mode == "days" else 2)] if steps is None else steps
+    arrival = mode in ARRIVAL_MODES and any(percentage(step.get("insert_pct", 0)) for step in steps)
+    reuse_initial_pool = mode != "days" and not arrival and initial_width == SCORE_MODULUS
+    if expected_initial_rows is not None and (not reuse_initial_pool or set(expected_initial_rows) != set(sources())):
+        raise ValueError("deferred identity validation requires a complete initial snapshot")
     if mode == "days" and len(steps) != days:
         raise ValueError("days mode requires one step per day")
     for step in steps:
@@ -157,12 +211,20 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     start = report - timedelta(days=days - 1)
     settings = {"mode": mode, "initial_pct": str(initial_pct), "steps": steps, "days": days,
                 "seed": seed, "mutation_cohort": mutation_cohort, "clock": "fixed_report_date",
-                "insert_semantics": "source_pool_copies_with_fresh_physical_ids",
-                "physical_insert_identity": "md5(insert:source_dataset_id:mutation_seed:batch:original_source_row_id)",
+                "insert_semantics": ("next_event_time_slice_with_original_physical_ids" if arrival
+                                     else "withheld_daily_arrivals" if mode == "days"
+                                     else "source_pool_copies_with_fresh_physical_ids"),
+                "physical_insert_identity": ("original_source_row_id" if arrival or mode == "days" else
+                                             "md5(insert:source_dataset_id:mutation_seed:batch:original_source_row_id)"),
                 "repeat_selection": "same_source_selection_each_round" if mode == "repeated_insertions" else "seeded_per_batch"}
+    if arrival:
+        # Insert percentages are relative to the same unit as the initial load:
+        # 100/1/1 loads the earliest 100/102 of each event feed, then two slices.
+        settings["arrival_order"] = "event_date_then_seeded_hash"
+        settings["arrival_shares"] = "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct)"
     if mode == "updates":
         settings["update_selection"] = "consecutive_seeded_buckets"
-    identity = {"mutation_version": 1, "source_configuration": configuration, "settings": settings,
+    identity = {"mutation_version": 2, "source_configuration": configuration, "settings": settings,
                 "update_assignments": UPDATES, "event_date_expressions": EVENT_DATES}
     manifest = {**identity, "workload": "extended-tpcds",
                 "plan_id": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16],
@@ -175,11 +237,24 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     # A full initial selection needs only the score's NULL behavior, not hashing.
     initial_filter = ("_source_row_id IS NOT NULL" if initial_width == SCORE_MODULUS
                       else f"{score(seed, 1)} < {initial_width}")
+    bounds = {}
+    if arrival:
+        cumulative = [Decimal(percentage(initial_pct))]
+        for step in steps:
+            cumulative.append(cumulative[-1] + percentage(step["insert_pct"]))
+        shares = [value / cumulative[-1] for value in cumulative]
     for table in EVENT_DATES:
         if not reuse_initial_pool:
             kind = "TABLE" if mutate_source else "VIEW"
             connection.execute(f"CREATE TEMP {kind} pool_{table} AS SELECT * FROM {table}")
         predicate = initial_filter
+        if arrival:
+            # Only the mutation cohort's events arrive later; other households
+            # keep their whole history in the initial load.
+            cohort = cohort_predicate(table, mutation_cohort)
+            connection.execute(f"CREATE OR REPLACE TEMP VIEW arrivals_{table} AS SELECT * FROM pool_{table} WHERE {cohort}")
+            bounds[table] = arrival_bounds(connection, f"arrivals_{table}", table, seed, shares)
+            predicate = f"NOT coalesce(({cohort}),FALSE) OR {arrived_by(table, seed, bounds[table][0])}"
         if mode == "days":
             predicate += f" AND {EVENT_DATES[table]} < DATE {quote(start)}"
         if mutate_source:
@@ -187,7 +262,9 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     for table in sources():
         sql = f"SELECT * FROM {table}"
         if not mutate_source and table in EVENT_DATES:
-            sql += f" WHERE {initial_filter}"
+            initial = (f"NOT coalesce(({cohort_predicate(table, mutation_cohort)}),FALSE) OR "
+                       f"{arrived_by(table, seed, bounds[table][0])}") if arrival else initial_filter
+            sql += f" WHERE {initial}"
         manifest["initial"][table] = export_rows(connection, sql, directory / "initial" / f"{table}.parquet", directory)
         if expected_initial_rows is not None:
             path = directory / manifest["initial"][table]["path"]
@@ -245,6 +322,13 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                 selected = f"{day}=DATE {quote(summary['arrival_date'])}"
                 # Original physical IDs were withheld; no synthetic copies.
                 sql = f"SELECT * FROM pool_{table} WHERE {selected}"
+            elif arrival:
+                earlier, latest = bounds[table][number - 2], bounds[table][number - 1]
+                if earlier == latest:
+                    continue
+                # Original physical IDs were withheld; no synthetic copies.
+                sql = (f"SELECT * FROM arrivals_{table} WHERE ({arrived_by(table, seed, latest)}) "
+                       f"AND NOT ({arrived_by(table, seed, earlier)})")
             elif insert_width:
                 selection_batch = 2 if mode == "repeated_insertions" else number
                 selected = f"{score(seed, selection_batch)} < {insert_width}"

@@ -92,7 +92,7 @@ def prepare(directory, scale_factor, options, initial_pct, steps):
 
 def preparation_recipe(scale_factor, options, initial_pct, steps):
     options = {key:value for key,value in options.items() if key != 'databricks_require_serverless'}
-    return {"preparation_version": 9 if options.get("mode") == "updates" else 8, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
+    return {"preparation_version": 10, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
             "steps": steps, "duckdb_generator_version": duckdb.__version__}
 
 
@@ -121,7 +121,7 @@ def _prepare(directory, scale_factor, options, initial_pct, steps):
         connection.execute("INSTALL tpcds")
         connection.execute("LOAD tpcds")
         connection.execute(f"CALL dsdgen(sf={float(scale_factor)})")
-    full_initial = options["mode"] != "days" and mutations.bucket_width(initial_pct) == mutations.SCORE_MODULUS
+    full_initial = mutations.complete_initial(options["mode"], initial_pct, steps)
     with stage("extended history generation and statistics"), duckdb.connect(str(extension_path), config=resources) as connection:
         connection.execute("ATTACH " + generate.quote(base_path) + " AS raw (READ_ONLY)")
         connection.execute("BEGIN")
