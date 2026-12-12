@@ -18,5 +18,9 @@
   {
     "path": "src/containers/dbt-server/services/extended_tpcds_streaming.py",
     "reason": "IVM-DS constructs a streaming program from its standalone SQL catalog and typed manifest; output CDC reconstruction and independent reference validation operate on dynamically discovered schemas."
+  },
+  {
+    "path": "src/containers/dbt-server/services/extended_tpcds_crosscheck.py",
+    "reason": "IVM-DS cross-engine validation rebuilds its standalone 96-model catalog in DuckDB and compares each engine output table by name, with statements built from dynamically discovered schemas."
   }
 ]
