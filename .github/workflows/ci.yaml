@@ -154,8 +154,13 @@ on:
         type: string
 
 concurrency:
-  group: ci-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines) }}${{ inputs.runner_label && format('-runner-{0}', inputs.runner_label) || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # The two independent Databricks benchmarks share a remote SQL warehouse.
+  group: >-
+    ci-${{ startsWith(inputs.experiments_file, 'src/containers/benchmark-server/experiments/ivm-ds-sf1-databricks-') && 'ivm-ds-databricks-shared-warehouse' ||
+    format('{0}{1}',
+      github.event_name == 'push' && format('push-{0}', github.run_id) || inputs.post_merge_profile && format('post-merge-{0}', github.ref) || format('{0}-{1}-{2}-{3}-{4}', github.ref, inputs.experiments_file || 'inline', inputs.experiments_engines || 'default', inputs.experiments_scale_factor || inputs.scale_factor, inputs.engines),
+      inputs.runner_label && format('-runner-{0}', inputs.runner_label) || '') }}
+  cancel-in-progress: ${{ !startsWith(inputs.experiments_file, 'src/containers/benchmark-server/experiments/ivm-ds-sf1-databricks-') && github.ref != 'refs/heads/main' }}
 
 permissions:
   pull-requests: write
@@ -227,6 +232,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           clean: true
+
+      - name: "🐳 Check Docker readiness"
+        id: docker-preflight
+        run: bash tools/scripts/github/wait-for-benchmark-docker.sh
 
       - name: "🧪 Run storage collector unit tests"
         run: bash tools/scripts/github/run-unit-tests.sh
@@ -374,11 +383,11 @@ jobs:
         run: bash src/.scripts/benchmark.sh
 
       - name: "🛡️ Check engine coverage"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.docker-preflight.outcome != 'failure' }}
         run: python3 tools/scripts/github/check-engine-coverage.py
 
       - name: "💬 Report results"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.docker-preflight.outcome != 'failure' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ matrix.config.pr_number || '' }}

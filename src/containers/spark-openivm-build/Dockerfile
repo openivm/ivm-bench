@@ -105,6 +105,9 @@ RUN git init . && \
     git fetch --depth 1 origin "${OPENIVM_SPARK_COMMIT}" && \
     git checkout -q FETCH_HEAD
 
+COPY patches/spark-cte-materialization.patch /tmp/spark-cte-materialization.patch
+RUN git apply /tmp/spark-cte-materialization.patch
+
 WORKDIR /src/spark-ext
 
 ENV SBT_OPTS="-Xmx4g -XX:+UseG1GC"

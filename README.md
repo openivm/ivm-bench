@@ -15,6 +15,8 @@ Benchmarking engine-specific IVM implementations using a TPC-DI dbt project, <em
 Benchmarks Incremental View Maintenance capabilities on various Open Source engines with [the TPC-DI-based data model](https://www.tpc.org/tpcdi/) for **educational purposes**.
 
 
+The experimental [IVM-DS workload](docs/ivm-ds.md) (`"workload": "ivm-ds"`) adds a retail metadata extension to TPC-DS and a 96-model pipeline calibrated against a production Fabric workload. All engines replay the same mutation plan and retain state across refreshes.
+
 ## Benchmark at a glance
 
 TPC-DI data is generated and converted to Delta Lake, then materialized through
