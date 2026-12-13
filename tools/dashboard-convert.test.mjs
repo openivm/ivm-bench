@@ -161,4 +161,7 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
   assert.equal(run[0].input_id ?? null, null);
   const loose = convert(root, { ...identity, job_url: 'https://evil.example/x', runner_labels: 'self-hosted', workflow: 'a\nb' }).rows.run[0];
   assert.deepEqual([loose.workflow, loose.job_url, loose.runner_labels_json], [null, null, null]);
+  const named = runner => convert(root, { ...identity, runner, host: { runner_name: 'host-runner_1' } }).rows.run[0].runner;
+  assert.deepEqual([named('ivm-runner_2'), named('x'.repeat(65)), named('bad\nname'), named(7)],
+    ['ivm-runner_2', 'host-runner_1', 'host-runner_1', 'host-runner_1']);
 });

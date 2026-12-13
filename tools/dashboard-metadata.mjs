@@ -58,12 +58,14 @@ export function integer(value, min, max) {
   return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
 }
 
+export const runnerName = value => match(value, /^[A-Za-z0-9._-]{1,64}$/);
+
 export function host(raw) {
   const source = plain(raw);
   const model = typeof source.cpu_model === 'string' ? source.cpu_model.replace(/\s+/g, ' ').trim() : null;
   const memory = integer(source.host_memory_bytes, 1, 2 ** 50);
   return {
-    runner: match(source.runner_name, /^[A-Za-z0-9._-]{1,64}$/),
+    runner: runnerName(source.runner_name),
     runner_os: ['Linux', 'Windows', 'macOS'].includes(source.runner_os) ? source.runner_os : null,
     runner_arch: ['X64', 'ARM64', 'X86', 'ARM'].includes(source.runner_arch) ? source.runner_arch : null,
     vm_size: match(source.vm_size, /^[A-Za-z0-9_]{1,64}$/),

@@ -277,17 +277,23 @@ def merge_config(leg_dir: str) -> Dict[str, Any]:
 
 
 def read_validation(leg_dir: str, batch: int) -> Dict[str, Any]:
-    """One batch's digest validation of every materialized view; anything but a full pass is an error."""
+    """One batch's digest validation, which must cover exactly the models the batch materialized and pass every one."""
     try:
-        with open(os.path.join(leg_dir, "dbt-server", f"validation-{ENGINE}-batch{batch}.json"), encoding="utf-8") as handle:
+        directory = os.path.join(leg_dir, "dbt-server")
+        with open(os.path.join(directory, f"validation-{ENGINE}-batch{batch}.json"), encoding="utf-8") as handle:
             data = json.load(handle)
+        with open(os.path.join(directory, f"run-{ENGINE}-batch{batch}.json"), encoding="utf-8") as handle:
+            expected = sorted(node["unique_id"] for node in json.load(handle)["nodes"] if node["resource_type"] == "model")
+        results = data["results"]
         passed = (data["status"] == "passed" and data["validation_method"] == "count_hash_rounded"
-                  and not data["failures"] and data["models_checked"] > 0)
-        models = sorted(f"{item['schema']}.{item['name']}" for item in data["results"])
+                  and not data["failures"] and bool(expected) and data["models_checked"] == len(expected)
+                  and sorted(item["unique_id"] for item in results) == expected
+                  and all(item["status"] == "pass" and item["diff_count"] == 0 for item in results))
+        models = sorted(f"{item['schema']}.{item['name']}" for item in results)
     except (OSError, ValueError, KeyError, TypeError):
         passed = False
     if not passed:
-        raise PairedError("verify", f"Batch {batch} did not record a passing digest validation.")
+        raise PairedError("verify", f"Batch {batch} did not record a passing digest validation of every model it ran.")
     return {"batch": batch, "models_checked": data["models_checked"], "models": models}
 
 

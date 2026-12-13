@@ -185,9 +185,14 @@ class LegEvidenceTest(unittest.TestCase):
         plan = make_plan("/mnt/paired")
         self.assertEqual(paired.validation_record(plan, {}), {"mode": "disabled", "status": "not_run"})
         plan["validation_mode"] = "digest"
-        passed = {"status": "passed", "validation_method": "count_hash_rounded", "failures": [], "models_checked": 1,
-                  "results": [{"schema": "gold", "name": "dim_trade", "status": "pass"}]}
+        models = ("dim_trade", "fact_watches")
+        passed = {"status": "passed", "validation_method": "count_hash_rounded", "failures": [], "models_checked": 2,
+                  "results": [{"schema": "gold", "name": name, "unique_id": f"model.tpcdi.{name}", "status": "pass",
+                               "diff_count": 0} for name in models]}
         with tempfile.TemporaryDirectory() as leg:
+            for batch in paired.BATCHES:
+                self.write(leg, f"run-spark-openivm-batch{batch}.json",
+                           {"nodes": [{"unique_id": f"model.tpcdi.{name}", "resource_type": "model"} for name in models]})
             for batch in paired.BATCHES[:-1]:
                 self.write(leg, f"validation-spark-openivm-batch{batch}.json", passed)
             with self.assertRaises(paired.PairedError):
@@ -197,6 +202,26 @@ class LegEvidenceTest(unittest.TestCase):
                 paired.validation_record(plan, {"main": leg})
             self.write(leg, "validation-spark-openivm-batch3.json", passed)
             self.assertEqual(paired.validation_record(plan, {"main": leg}), {"mode": "digest", "status": "passed"})
+
+    def test_digest_validation_must_cover_every_model_the_batch_ran(self):
+        passed = {"status": "passed", "validation_method": "count_hash_rounded", "failures": [], "models_checked": 2,
+                  "results": [{"schema": "gold", "name": name, "unique_id": f"model.tpcdi.{name}", "status": "pass",
+                               "diff_count": 0} for name in ("dim_trade", "fact_watches")]}
+        run = {"nodes": [{"unique_id": f"model.tpcdi.{name}", "resource_type": "model"}
+                         for name in ("dim_trade", "fact_watches", "fact_trade")]}
+        with tempfile.TemporaryDirectory() as leg:
+            self.write(leg, "run-spark-openivm-batch1.json", run)
+            self.write(leg, "validation-spark-openivm-batch1.json", passed)
+            with self.assertRaises(paired.PairedError):
+                paired.read_validation(leg, 1)
+            full = {**passed, "models_checked": 3, "results": passed["results"] + [
+                {"schema": "gold", "name": "fact_trade", "unique_id": "model.tpcdi.fact_trade", "status": "pass", "diff_count": 0}]}
+            self.write(leg, "validation-spark-openivm-batch1.json", full)
+            self.assertEqual(paired.read_validation(leg, 1)["models_checked"], 3)
+            drifted = {**full, "results": [*full["results"][:2], {**full["results"][2], "diff_count": 4}]}
+            self.write(leg, "validation-spark-openivm-batch1.json", drifted)
+            with self.assertRaises(paired.PairedError):
+                paired.read_validation(leg, 1)
 
 
 class BuilderHashTest(unittest.TestCase):

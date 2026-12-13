@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import contract from './dashboard-contract.json' with { type: 'json' };
-import { engineConfig, engineRuntime, host as publicHost, jobName, jobUrl, mergeConfig, repo, runnerLabels } from './dashboard-metadata.mjs';
+import { engineConfig, engineRuntime, host as publicHost, jobName, jobUrl, mergeConfig, repo, runnerLabels, runnerName } from './dashboard-metadata.mjs';
 import { sections, writeDashboard } from './dashboard-parquet.mjs';
 
 export function read(root, path, optional = false) {
@@ -242,7 +242,7 @@ export function convert(root, identity) {
   add('run', {
     ...machine,
     ...Object.fromEntries(['subject', 'author', 'branch', 'pr_title', 'run_id', 'run_url'].map(k => [k, text(identity[k])])),
-    runner: text(identity.runner) ?? machine.runner,
+    runner: runnerName(identity.runner) ?? machine.runner,
     pr_number: number(identity.pr_number), run_attempt: number(identity.run_attempt),
     started_at: date(experiment.started_at), finished_at: date(experiment.ended_at),
     workflow: jobName(identity.workflow), mode: 'gci', experiments_file: overall.experiments_file ? basename(overall.experiments_file) : null,
