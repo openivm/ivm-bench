@@ -155,17 +155,29 @@ cleanup_attempt() {
   release_owner "$owner_run" "$owner_attempt" "$owner_ivm" && rm -f "$marker"
 }
 
+marker_is_ours() {
+  [[ -f "$marker" && "$(jq -r '"\(.run // "").\(.attempt // "")"' "$marker" 2>/dev/null || true)" == "$tag" ]]
+}
+
 if [[ "$command" == cleanup ]]; then
-  # Only the attempt that owns the marker may be cleaned, and only once its process has released the lock.
-  if [[ -f "$marker" && "$(jq -r '"\(.run // "").\(.attempt // "")"' "$marker" 2>/dev/null || true)" == "$tag" ]]; then
+  # Cleanup only ever acts while it holds the lock: the marker is read and released under it, so an
+  # attempt cannot claim the marker between the check and the release. A holder that does not own the
+  # marker is someone else's live run and nothing here belongs to this attempt.
+  lock_status=0
+  acquire_lock 0 || lock_status=$?
+  if (( lock_status == 75 )) && marker_is_ours; then
     lock_status=0
     acquire_lock 120 || lock_status=$?
-    if (( lock_status == 75 )); then
+  fi
+  if (( lock_status == 75 )); then
+    if marker_is_ours; then
       echo "ERROR: a paired attempt still holds $lock_file; refusing to clean up under a live run." >&2
       exit 1
-    elif (( lock_status != 0 )); then
-      exit 1
     fi
+    echo "Nothing to clean: another paired attempt holds $lock_file and mount/ is not owned by attempt $tag."
+    exit 0
+  elif (( lock_status != 0 )); then
+    exit 1
   fi
   cleanup_attempt
   exit

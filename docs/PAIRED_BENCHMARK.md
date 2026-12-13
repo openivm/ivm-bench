@@ -117,7 +117,7 @@ naming the attempt that owns the mutable `mount/` data and its Docker resources,
 writing or cleaning anything. Because the holder owns the lock, a marker found by a run that has the lock belongs to an
 exited process, and the run first reclaims its leftovers. Cleanup removes those compose
 projects (by their run label, never with a daemon-wide prune), the runtime images the attempt built and the mutable
-mount data, then the marker. It does nothing for a marker owned by another attempt, waits up to two minutes for the
+mount data, then the marker. It takes the lock before it reads the marker, does nothing for a marker owned by another attempt, waits up to two minutes for the
 lock of its own attempt and refuses to clean up under a live run, and never touches the output
 directory. The run installs the same cleanup on exit, interrupt and termination.
 
