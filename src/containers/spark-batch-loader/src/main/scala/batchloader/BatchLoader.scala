@@ -140,6 +140,7 @@ object BatchLoader {
       .master("local[*]")
       .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .config("spark.sql.ansi.enabled", "false") // Spark 4 defaults to ANSI; keep the 3.5 cast semantics
       .getOrCreate()
   }
 

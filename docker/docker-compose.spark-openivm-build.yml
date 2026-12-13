@@ -1,11 +1,38 @@
 services:
   spark-openivm-builder:
+    # The default image name is the one the orchestrator inspects. Parallel
+    # bundles for different revisions use SPARK_OPENIVM_BUILDER_TAG.
+    image: spark-openivm-build-spark-openivm-builder:${SPARK_OPENIVM_BUILDER_TAG:-latest}
     build:
       context: ../src/containers/spark-openivm-build
+      # An unset variable without a default keeps the Dockerfile default, which
+      # reproduces the Spark 3.5 / JDK 17 / Scala 2.12 build.
       args:
         UBUNTU_MIRROR: "${OPENIVM_UBUNTU_MIRROR:-http://archive.ubuntu.com/ubuntu}"
         SPARK_OPENIVM_DOCKERFILE_HASH: "${SPARK_OPENIVM_DOCKERFILE_HASH:-}"
+        OPENIVM_REPO:
+        OPENIVM_BRANCH:
+        OPENIVM_COMMIT:
+        EXTENSION_CI_TOOLS_COMMIT:
+        LPTS_REPO:
+        LPTS_BRANCH:
+        LPTS_COMMIT:
+        LPTS_DUCKLAKE_COMMIT:
+        DUCKDB_REF:
+        DUCKDB_COMMIT:
+        VCPKG_REPO:
+        VCPKG_COMMIT:
+        DUCKDB_CLI_VERSION:
+        DUCKDB_CLI_SHA256:
+        NATIVE_BUILD_JOBS:
+        SPARK_OPENIVM_REPO:
+        SPARK_OPENIVM_COMMIT:
+        SPARK_OPENIVM_TARGET:
+        JDK_VERSION:
+        SCALA_BINARY_VERSION:
+        SBT_VERSION:
+        SBT_SHA256:
     volumes:
-      - ../mount/bin/spark-openivm:/output
+      - ${SPARK_OPENIVM_OUT_DIR:-../mount/bin/spark-openivm}:/output
     environment:
       OUTPUT_DIR: /output
