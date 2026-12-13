@@ -168,6 +168,12 @@ spark.sql.autoBroadcastJoinThreshold=104857600
 # re-evaluated per join pass instead of materialized into a scratch
 # table — slightly higher CPU, but no plan ever feeds the 8 GiB cap.
 spark.databricks.delta.merge.materializeSource=none
+# Delta 4.x fails a MERGE whose un-materialized source reads a CACHE TABLE'd
+# relation (DELTA_MERGE_SOURCE_CACHED_DURING_EXECUTION). openivm's refresh
+# statements cache their delta/affected views and, with materialization
+# disabled above, can never satisfy that check (observed on gold.dim_trade and
+# gold.fact_watches), so their incremental refresh failed on every dbt retry.
+spark.databricks.delta.merge.failSourceCachedAfterMaterialization=false
 spark.driver.maxResultSize=4g
 spark.sql.inMemoryColumnarStorage.compressed=true
 spark.locality.wait=0s
