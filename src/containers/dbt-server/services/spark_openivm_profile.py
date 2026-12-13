@@ -205,6 +205,7 @@ def _runtime_sql_settings(livy) -> Dict[str, str]:
         "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "spark.sql.adaptive.skewJoin.enabled",
         "spark.databricks.delta.merge.materializeSource",
+        "spark.databricks.delta.merge.failSourceCachedAfterMaterialization",
     }
     result = livy.execute("SET -v")
     rows = _extract_rows(result.get("output") or {}, "SET -v")

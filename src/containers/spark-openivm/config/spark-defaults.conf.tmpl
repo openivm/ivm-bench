@@ -168,6 +168,10 @@ spark.sql.autoBroadcastJoinThreshold=104857600
 # re-evaluated per join pass instead of materialized into a scratch
 # table — slightly higher CPU, but no plan ever feeds the 8 GiB cap.
 spark.databricks.delta.merge.materializeSource=none
+# Delta 4.x fails any MERGE whose source plan is cached when it was told not
+# to materialize.  OpenIVM caches its scratch views on purpose and Delta 3.x
+# had no such check, so keep the previous behaviour.
+spark.databricks.delta.merge.failSourceCachedAfterMaterialization=false
 spark.driver.maxResultSize=4g
 spark.sql.inMemoryColumnarStorage.compressed=true
 spark.locality.wait=0s
