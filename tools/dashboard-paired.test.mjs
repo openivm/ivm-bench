@@ -139,6 +139,24 @@ test('shared-key publisher only writes owned, newer-or-equal runs under canonica
   assert.equal((await uploadPaired(container, join(tree, real.parquet), real.parquet, run)).status, 'uploaded');
   assert.equal(container.blobs.get(real.parquet).headers.blobContentType, 'application/vnd.apache.parquet');
   assert.equal((await uploadPaired(container, join(tree, 'paired-manifest.json'), `${sha}.manifest.json`, run)).status, 'uploaded');
+  // A manifest that disagrees with the Parquet beside it is not publishable as trusted metadata.
+  const manifestFile = join(tree, 'paired-manifest.json');
+  const good = JSON.parse(readFileSync(manifestFile, 'utf8'));
+  const tamper = change => {
+    writeFileSync(manifestFile, JSON.stringify(change(structuredClone(good))));
+    return assert.rejects(() => uploadPaired(fakeContainer(), manifestFile, `${sha}.manifest.json`, run));
+  };
+  await tamper(m => ({ ...m, parquet_sha256: `sha256:${'0'.repeat(64)}` }));
+  await tamper(m => ({ ...m, parquet_bytes: m.parquet_bytes + 1 }));
+  await tamper(m => { m.executions[1].e2e_s += 1; return m; });
+  await tamper(m => { m.executions[0].batch_s[1] += 1; return m; });
+  await tamper(m => { m.executions[0].execution_id = m.executions[1].execution_id; return m; });
+  await tamper(m => ({ ...m, executions: m.executions.slice(0, 1) }));
+  writeFileSync(manifestFile, JSON.stringify(good));
+  const parquetBytes = readFileSync(join(tree, real.parquet));
+  rmSync(join(tree, real.parquet));
+  await assert.rejects(() => uploadPaired(fakeContainer(), manifestFile, `${sha}.manifest.json`, run), /not beside the manifest/);
+  writeFileSync(join(tree, real.parquet), parquetBytes);
   await assert.rejects(() => uploadPaired(container, join(tree, real.parquet), real.parquet, { run_id: '1234567890', run_attempt: '2' }), /not the paired snapshot/);
   const image = `${sha}.1234567890.1.pr.png`;
   assert.deepEqual((await uploadPaired(container, png, image, run)).status, 'uploaded');

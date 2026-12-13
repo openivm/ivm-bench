@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { openDataset } from './dashboard-data.ts';
 import { pairedRetentionDays } from './dashboard-parquet.mjs';
@@ -48,6 +50,45 @@ const missing = error => {
   return undefined;
 };
 
+// Opens a paired snapshot and checks it belongs to this run and head commit.
+async function readPaired(data, name, sha, run) {
+  const source = await openDataset(new File([data], name));
+  const runs = await source.read('run');
+  if (source.report.kind !== 'paired-comparison' || source.report.comparisonId !== `${run.run_id}.${run.run_attempt}`
+      || runs.length !== 2 || runs[1].commit_sha !== sha || source.report.dataset !== 'ci') {
+    throw new Error('Parquet is not the paired snapshot of this run and head commit.');
+  }
+  return { runs, batches: await source.read('engine_batch') };
+}
+
+// The manifest is published as trusted metadata, so it must describe the Parquet that sits beside it.
+async function validateManifest(manifest, file, canonical, run) {
+  const parquet = `${canonical.sha}.parquet`;
+  const path = join(dirname(file), parquet);
+  const { size } = await stat(path).catch(() => {
+    throw new Error(`${parquet} is not beside the manifest.`);
+  });
+  if (!size || size > limits.parquet) throw new Error('Parquet size is outside the allowed range.');
+  const data = await readFile(path);
+  if (manifest.parquet_sha256 !== `sha256:${createHash('sha256').update(data).digest('hex')}` || manifest.parquet_bytes !== data.length) {
+    throw new Error('Manifest hash or size does not match the Parquet.');
+  }
+  const { runs, batches } = await readPaired(data, parquet, canonical.sha, run);
+  const expected = runs.map(row => {
+    const batch_s = [1, 2, 3].map(batch => batches.find(item => item.execution_id === row.execution_id && item.batch === batch)?.duration_s);
+    return { role: row.comparison_role, execution_id: row.execution_id, commit_sha: row.commit_sha, batch_s };
+  });
+  const same = (a, b) => a.length === b.length && a.every((value, index) => Number.isFinite(value) && Math.abs(value - b[index]) < 1e-9);
+  const matches = Array.isArray(manifest.executions) && manifest.executions.length === expected.length
+    && expected.every((want, index) => {
+      const got = manifest.executions[index];
+      return got?.role === want.role && got.execution_id === want.execution_id && got.commit_sha === want.commit_sha
+        && Array.isArray(got.batch_s) && same(want.batch_s, got.batch_s)
+        && same([want.batch_s.reduce((sum, value) => sum + value, 0)], [got.e2e_s]);
+    });
+  if (!matches) throw new Error('Manifest executions do not match the Parquet.');
+}
+
 async function validateContent(file, name, canonical, run) {
   const { size } = await stat(file);
   if (!size || size > limits[canonical.kind]) throw new Error('File size is outside the allowed range.');
@@ -59,13 +100,9 @@ async function validateContent(file, name, canonical, run) {
     const manifest = JSON.parse(data.toString('utf8'));
     if (manifest.schema !== 'ivmbench.paired-manifest/1' || manifest.comparison_id !== `${run.run_id}.${run.run_attempt}`
         || manifest.parquet !== `${canonical.sha}.parquet`) throw new Error('Manifest does not match this run.');
+    await validateManifest(manifest, file, canonical, run);
   } else {
-    const source = await openDataset(new File([data], name));
-    const runs = await source.read('run');
-    if (source.report.kind !== 'paired-comparison' || source.report.comparisonId !== `${run.run_id}.${run.run_attempt}`
-        || runs.length !== 2 || runs[1].commit_sha !== canonical.sha || source.report.dataset !== 'ci') {
-      throw new Error('Parquet is not the paired snapshot of this run and head commit.');
-    }
+    await readPaired(data, name, canonical.sha, run);
   }
 }
 
