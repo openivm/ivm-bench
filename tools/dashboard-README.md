@@ -26,6 +26,18 @@ The fixture's batch duration, CPU, and storage baselines use the successful SF10
 
 The optional `run.batch_insert_pct_json` column is a JSON object keyed by batch number, e.g. `{"1":100,"2":1,"3":2}`. Values are percentages (not fractions), and describe the actual insert workload for that commit. Missing, null, or invalid entries show as unavailable; older v1 files need no migration. The Overview plots `engine_batch.duration_s` independently for each batch on the same chronological commit axis.
 
+## Parquet 1.1 (additive)
+
+Version 1.1 adds nullable columns only, so 1.0 readers and files keep working. Every run-owned row carries an `execution_id`, and the run row adds the tested source and benchmark commits, repositories, runner labels, job URL, actual hardware and OS, source and native pins, input and config identity, validation mode and status, and artifact hashes. A column the producer cannot observe stays null; nothing is filled from today's pins.
+
+- An ordinary snapshot is one execution, `<run>.<attempt>.sf<scale>`, with `comparison_id`, `comparison_role` and `execution_order` null.
+- A paired snapshot (`tools/dashboard-paired-convert.mjs`, driven by [`paired-benchmark.sh`](../docs/PAIRED_BENCHMARK.md)) has exactly two `spark-openivm` executions, `<run>.<attempt>.main` and `<run>.<attempt>.pr`, and never carries copied baselines. Rows pair by `model_id`, `batch` and `execution_id`; `model_name` is display only.
+- Ordinary files hold several engines, so `run.engine_runtime_json` records each engine's observed `versions`, `artifact_hashes`, applicable `config` and `validation` under its engine id. The flat single-engine columns stay null there. `run.workflow`, `job_url` and `runner_labels_json` come from the real workflow run.
+- Public metadata passes field-specific allowlists in [`dashboard-metadata.mjs`](dashboard-metadata.mjs): bounded strings and patterns, no environment dumps, credentials, addresses, cloud resource ids, SQL or arbitrary error text. Host facts come from [`scripts/host-metadata.sh`](scripts/host-metadata.sh); the CPU model is kept as the OS names it, including any `@ <frequency>` suffix.
+- `input_id` and `config_id` are `sha256:` digests of the canonical JSON text (sorted keys, compact separators, integers only).
+
+`node dashboard-paired-fixture.mjs <out.parquet | out-dir> [--same-sha]` writes a synthetic paired snapshot (`dataset=synthetic`) and its `paired-manifest.json` for consumers' tests. The authoritative 49-model per-batch inventory is [`spark-openivm-model-inventory.json`](spark-openivm-model-inventory.json); the paired converter rejects an execution whose models differ from it. E2E is the sum of `engine_batch.duration_s`, the same definition the site uses.
+
 The fixture pairs the Spark OpenIVM refresh regression with compaction and spill retries, DuckDB OpenIVM's coverage drop with planner fallbacks, RisingWave's memory and initial-load shift with connector pressure, and Feldera's storage amplification with deferred compaction. Synthetic `ERROR` excerpts show recovered operations within successful runs.
 
 A remote Parquet source needs `HEAD`, `GET`, byte ranges, and a strong ETag. Cross-origin hosts must accept `Range` and `If-Match` and expose `Content-Range`, `Content-Length` and `ETag`. A change to the object mid-read fails rather than mixing revisions.

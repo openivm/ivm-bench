@@ -24,3 +24,5 @@
 | `mount/metrics/<SF>/<engine>/executions.jsonl`                                    | Per-SQL-execution → dbt model/batch sidecar              |
 | `mount/metrics/<SF>/processed/`                                                   | A/B Parquet + `spark-ab-diff.png` + `RESULTS.md`         |
 | `mount/metrics/<SF>/spark-metrics-<run_id>.zip`                                   | Bundled A/B artifacts (+ `…-latest.zip`)                 |
+| `mount/paired/<run>.<attempt>/`                                                   | Paired benchmark output (Parquet, manifest, result) and `work/` |
+| `mount/.paired-owner`                                                             | Marker naming the paired attempt that owns the mutable mount data |
