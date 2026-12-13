@@ -22,23 +22,25 @@ dispatch:
 on-run-start:
   - "{{ register_tpcdi_sources() }}"
 
+# Absolute: a relative location is written under the working directory but
+# registered under the schema directory, so the table cannot be read back.
 models:
   tpcdi:
     bronze:
       +schema: bronze
       +materialized: table
       +file_format: delta
-      +location_root: "none"
+      +location_root: "/data/processed/spark/none"
     silver:
       +schema: silver
       +materialized: table
       +file_format: delta
-      +location_root: "none"
+      +location_root: "/data/processed/spark/none"
     gold:
       +schema: gold
       +materialized: table
       +file_format: delta
-      +location_root: "none"
+      +location_root: "/data/processed/spark/none"
     work:
       +schema: work
       +materialized: ephemeral
