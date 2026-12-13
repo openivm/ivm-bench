@@ -37,11 +37,13 @@ head="$(jq -er '.commit_sha | select(type == "string" and test("^[a-f0-9]{40}$")
 curl --silent --show-error --fail \
   -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
   "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/$head" > "$scratch/commit.json"
-jq --argjson provenance "$provenance" '
+jq --argjson provenance "$provenance" --argjson host "$("$(dirname "${BASH_SOURCE[0]}")/scripts/host-metadata.sh")" '
   $provenance + { committed_at: .commit.committer.date,
     subject: (.commit.message | split("\n")[0]), author: .author.login, run_id: env.GITHUB_RUN_ID,
     run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber), runner: env.RUNNER_NAME,
-    run_url: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY + "/actions/runs/" + env.GITHUB_RUN_ID) }
+    run_url: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY + "/actions/runs/" + env.GITHUB_RUN_ID),
+    repository: env.GITHUB_REPOSITORY, workflow_job: env.GITHUB_JOB,
+    runner_os: env.RUNNER_OS, runner_arch: env.RUNNER_ARCH, host: $host }
 ' "$scratch/commit.json" > "$scratch/identity.json"
 
 image=node:22-bookworm

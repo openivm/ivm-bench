@@ -2,22 +2,23 @@ import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import contract from './dashboard-contract.json' with { type: 'json' };
+import { host as publicHost, jobName, repo } from './dashboard-metadata.mjs';
 import { sections, writeDashboard } from './dashboard-parquet.mjs';
 
-function read(root, path, optional = false) {
+export function read(root, path, optional = false) {
   try { return readFileSync(join(root, path), 'utf8'); }
   catch (error) {
     if (!optional || error.code !== 'ENOENT') throw error;
     return undefined;
   }
 }
-function json(root, path, optional) {
+export function json(root, path, optional) {
   const text = read(root, path, optional);
   return text === undefined ? undefined : JSON.parse(text);
 }
-const number = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
+export const number = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const integer64 = value => Number.isSafeInteger(value) ? BigInt(value) : null;
-const date = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value) : null;
+export const date = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value) : null;
 const text = value => typeof value === 'string' ? value : null;
 
 const logTemplates = [
@@ -95,6 +96,84 @@ export function publicError(error, stage) {
   return `${stage}: ${causes.join('; ')}.`.slice(0, 300);
 }
 
+// Emits the lineage, operator, model, resource and engine_batch rows of one engine result.
+// `source` supplies the engine's already-collected files: lineage(), sqlAnalysis(), stats(), run(batch).
+export function engineRows({ engine, result, allowFailure, source, add }) {
+  const lineage = source.lineage();
+  const layer = new Map(lineage?.nodes?.map(node => [node.unique_id, node.schema]));
+  const edges = Map.groupBy(lineage?.edges ?? [], edge => edge.to);
+  for (const node of lineage?.nodes ?? []) {
+    const values = { model_id: node.unique_id, model_name: node.name, layer: node.schema, resource_type: node.resource_type, role: node.role };
+    add('lineage', values, engine);
+    for (const edge of edges.get(node.unique_id) ?? []) add('lineage', { ...values, depends_on: edge.from }, engine);
+  }
+  for (const model of source.sqlAnalysis()?.models ?? []) {
+    if (!model.operators || model.parse_error) continue;
+    const counts = Object.fromEntries(Object.keys(contract.sections.operator).filter(k => k !== 'model_id')
+      .map(k => [k, number(model.operators[k])]));
+    add('operator', { model_id: model.unique_id, ...counts }, engine);
+  }
+  const samples = source.stats()?.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) ?? [];
+  let failed = false;
+  for (const [index, batch] of result.batches.entries()) {
+    const n = batch.batch_num;
+    if (n !== index + 1) throw new Error('Invalid batch sequence.');
+    if (batch.status !== 'completed') {
+      if (!allowFailure || result.status !== 'failed' || result.extra?.failure_kind !== 'engine'
+          || batch.duration_s !== null) throw new Error('Invalid recorded engine failure.');
+      if (batch.status === 'failed' && !failed) {
+        failed = true;
+        add('engine_batch', { status: 'failed', duration_s: null,
+          error_message: publicError(batch.error, result.extra.failure_stage) }, engine, n);
+      } else if (batch.status === 'not_run' && failed && !batch.error) {
+        add('engine_batch', { status: 'not_run', duration_s: null, error_message: null }, engine, n);
+      } else throw new Error('Invalid unattempted batch sequence.');
+      continue;
+    }
+    if (failed || number(batch.duration_s) === null || batch.duration_s < 0) {
+      throw new Error('Invalid batch in a coverage-passing experiment.');
+    }
+    const dbtRun = source.run(n);
+    const models = dbtRun?.nodes?.filter(node => node.resource_type === 'model');
+    for (const model of models ?? []) {
+      add('model', {
+        model_id: model.unique_id, model_name: model.name, layer: layer.get(model.unique_id), resource_type: model.resource_type,
+        status: model.status, execution_time_s: number(model.execution_time_s), rows_affected: integer64(model.rows_affected),
+        incremental: dbtRun.full_refresh === true ? false : null,
+        incremental_reason: dbtRun.full_refresh === true ? 'Run used dbt full refresh' : null,
+      }, engine, n);
+    }
+    const batchSamples = selectSamples(samples, batch);
+    const summary = resourceSummary(batchSamples);
+    for (const [container, points] of Map.groupBy(batchSamples, sample => sample.container)) {
+      if (!/^[a-z0-9_.-]+$/i.test(container)) continue;
+      const buckets = Math.min(points.length, 30);
+      for (let i = 0; i < buckets; i++) {
+        const sample = points[Math.round(i * (points.length - 1) / Math.max(1, buckets - 1))];
+        const base = points[0].cpu_throttled_time_ns;
+        add('resource', {
+          sample_at: new Date(sample.timestamp_s * 1000), sample_index: i, container,
+          cpu_pct: number(sample.cpu_pct), memory_mb: number(sample.mem_mb),
+          throttled_s: Number.isFinite(base) && sample.cpu_throttled_time_ns >= base ? (sample.cpu_throttled_time_ns - base) / 1e9 : null,
+        }, engine, n);
+      }
+    }
+    const compute = batch.extra?.compute_metrics, storage = batch.extra?.storage;
+    add('engine_batch', {
+      status: 'succeeded', duration_s: batch.duration_s, compute_cpu_time_s: number(compute?.cpu_time_s),
+      compute_cpu_stddev_s: number(compute?.cpu_time_stddev_s), compute_repetition_count: number(compute?.repetition_count),
+      ...Object.fromEntries(['visible_output_bytes', 'helper_data_bytes', 'metadata_bytes', 'source_bytes', 'total_bytes', 'physical_state_bytes']
+        .map(k => [k, integer64(storage?.[k])])),
+      helper_over_visible: number(storage?.overhead_ratio_helper_to_visible),
+      peak_memory_mb: summary.mem_mb, cpu_pct: summary.cpu_pct, throttled_s: summary.throttled_s,
+      models_total: models?.length ?? null, models_incremental: models && dbtRun.full_refresh === true ? 0 : null,
+      models_failed: models?.filter(m => ['error', 'fail'].includes(m.status)).length ?? null,
+      models_skipped: models?.filter(m => m.status === 'skipped').length ?? null,
+    }, engine, n);
+  }
+  if ((result.status === 'failed') !== failed) throw new Error('Engine status does not match its batches.');
+}
+
 export function convert(root, identity) {
   const coverage = json(root, 'ci-results/engine-coverage.json');
   if (coverage.passed !== true || coverage.experiments?.length !== 1) throw new Error('Dashboard publication requires one coverage-passing experiment.');
@@ -122,15 +201,24 @@ export function convert(root, identity) {
     const pct = typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : number(raw);
     return pct === null || pct < 0 || pct > 100 ? [] : [[n, pct]];
   }));
+  const execution_id = /^\d{1,20}$/.test(identity.run_id ?? '') && Number.isInteger(identity.run_attempt) && identity.run_attempt > 0
+    ? `${identity.run_id}.${identity.run_attempt}.sf${scale}` : null;
   const rows = Object.fromEntries(sections.map(section => [section, []]));
-  const add = (section, values, engine = null, batch = null) =>
-    rows[section].push({ ...values, section, engine, batch, commit_sha, committed_at: new Date(committed_at) });
+  const add = (section, values, engine = null, batch = null) => rows[section].push({
+    ...values, section, engine, batch, commit_sha, committed_at: new Date(committed_at), execution_id, comparison_role: null,
+  });
+  const machine = publicHost({ ...identity.host, runner_os: identity.runner_os, runner_arch: identity.runner_arch });
+  const repository = repo(identity.repository);
   add('run', {
-    ...Object.fromEntries(['subject', 'author', 'branch', 'pr_title', 'run_id', 'run_url', 'runner'].map(k => [k, text(identity[k])])),
+    ...machine,
+    ...Object.fromEntries(['subject', 'author', 'branch', 'pr_title', 'run_id', 'run_url'].map(k => [k, text(identity[k])])),
+    runner: text(identity.runner) ?? machine.runner,
     pr_number: number(identity.pr_number), run_attempt: number(identity.run_attempt),
     started_at: date(experiment.started_at), finished_at: date(experiment.ended_at),
     workflow: 'GCI', mode: 'gci', experiments_file: overall.experiments_file ? basename(overall.experiments_file) : null,
     scale_factor: scale, workload, batch_insert_pct_json: JSON.stringify(percentages),
+    source_repo: repository, benchmark_repo: repository, benchmark_commit_sha: commit_sha,
+    workflow_job: jobName(identity.workflow_job),
   });
   const dbt = `mount/results/${scale}/dbt-server`;
   const log = read(root, `${base}/benchmark-server.log`, true);
@@ -152,81 +240,16 @@ export function convert(root, identity) {
           || batch.duration_s !== verdict.durations_s[index])) {
       throw new Error('Engine outcomes do not match coverage.');
     }
-    const lineage = json(root, `${dbt}/lineage-${engine}.json`, true);
-    const layer = new Map(lineage?.nodes?.map(node => [node.unique_id, node.schema]));
-    const edges = Map.groupBy(lineage?.edges ?? [], edge => edge.to);
-    for (const node of lineage?.nodes ?? []) {
-      const values = { model_id: node.unique_id, model_name: node.name, layer: node.schema, resource_type: node.resource_type, role: node.role };
-      add('lineage', values, engine);
-      for (const edge of edges.get(node.unique_id) ?? []) add('lineage', { ...values, depends_on: edge.from }, engine);
-    }
-    for (const model of json(root, `${dbt}/sql-analysis-${engine}.json`, true)?.models ?? []) {
-      if (!model.operators || model.parse_error) continue;
-      const counts = Object.fromEntries(Object.keys(contract.sections.operator).filter(k => k !== 'model_id')
-        .map(k => [k, number(model.operators[k])]));
-      add('operator', { model_id: model.unique_id, ...counts }, engine);
-    }
-    const stats = read(root, `${base}/exp-000/compute/${engine}-container_stats.jsonl`, true)
-      ?? read(root, `mount/stats/${scale}/${engine}/container_stats.jsonl`, true);
-    const samples = stats?.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) ?? [];
-    let failed = false;
-    for (const [index, batch] of result.batches.entries()) {
-      const n = batch.batch_num;
-      if (n !== index + 1) throw new Error('Invalid batch sequence.');
-      if (batch.status !== 'completed') {
-        if (!allowFailure || result.status !== 'failed' || result.extra?.failure_kind !== 'engine'
-            || batch.duration_s !== null) throw new Error('Invalid recorded engine failure.');
-        if (batch.status === 'failed' && !failed) {
-          failed = true;
-          add('engine_batch', { status: 'failed', duration_s: null,
-            error_message: publicError(batch.error, result.extra.failure_stage) }, engine, n);
-        } else if (batch.status === 'not_run' && failed && !batch.error) {
-          add('engine_batch', { status: 'not_run', duration_s: null, error_message: null }, engine, n);
-        } else throw new Error('Invalid unattempted batch sequence.');
-        continue;
-      }
-      if (failed || number(batch.duration_s) === null || batch.duration_s < 0) {
-        throw new Error('Invalid batch in a coverage-passing experiment.');
-      }
-      const dbtRun = json(root, `${dbt}/run-${engine}-batch${n}.json`, true);
-      const models = dbtRun?.nodes?.filter(node => node.resource_type === 'model');
-      for (const model of models ?? []) {
-        add('model', {
-          model_id: model.unique_id, model_name: model.name, layer: layer.get(model.unique_id), resource_type: model.resource_type,
-          status: model.status, execution_time_s: number(model.execution_time_s), rows_affected: integer64(model.rows_affected),
-          incremental: dbtRun.full_refresh === true ? false : null,
-          incremental_reason: dbtRun.full_refresh === true ? 'Run used dbt full refresh' : null,
-        }, engine, n);
-      }
-      const batchSamples = selectSamples(samples, batch);
-      const summary = resourceSummary(batchSamples);
-      for (const [container, points] of Map.groupBy(batchSamples, sample => sample.container)) {
-        if (!/^[a-z0-9_.-]+$/i.test(container)) continue;
-        const buckets = Math.min(points.length, 30);
-        for (let i = 0; i < buckets; i++) {
-          const sample = points[Math.round(i * (points.length - 1) / Math.max(1, buckets - 1))];
-          const base = points[0].cpu_throttled_time_ns;
-          add('resource', {
-            sample_at: new Date(sample.timestamp_s * 1000), sample_index: i, container,
-            cpu_pct: number(sample.cpu_pct), memory_mb: number(sample.mem_mb),
-            throttled_s: Number.isFinite(base) && sample.cpu_throttled_time_ns >= base ? (sample.cpu_throttled_time_ns - base) / 1e9 : null,
-          }, engine, n);
-        }
-      }
-      const compute = batch.extra?.compute_metrics, storage = batch.extra?.storage;
-      add('engine_batch', {
-        status: 'succeeded', duration_s: batch.duration_s, compute_cpu_time_s: number(compute?.cpu_time_s),
-        compute_cpu_stddev_s: number(compute?.cpu_time_stddev_s), compute_repetition_count: number(compute?.repetition_count),
-        ...Object.fromEntries(['visible_output_bytes', 'helper_data_bytes', 'metadata_bytes', 'source_bytes', 'total_bytes', 'physical_state_bytes']
-          .map(k => [k, integer64(storage?.[k])])),
-        helper_over_visible: number(storage?.overhead_ratio_helper_to_visible),
-        peak_memory_mb: summary.mem_mb, cpu_pct: summary.cpu_pct, throttled_s: summary.throttled_s,
-        models_total: models?.length ?? null, models_incremental: models && dbtRun.full_refresh === true ? 0 : null,
-        models_failed: models?.filter(m => ['error', 'fail'].includes(m.status)).length ?? null,
-        models_skipped: models?.filter(m => m.status === 'skipped').length ?? null,
-      }, engine, n);
-    }
-    if ((result.status === 'failed') !== failed) throw new Error('Engine status does not match its batches.');
+    engineRows({
+      engine, result, allowFailure, add,
+      source: {
+        lineage: () => json(root, `${dbt}/lineage-${engine}.json`, true),
+        sqlAnalysis: () => json(root, `${dbt}/sql-analysis-${engine}.json`, true),
+        stats: () => read(root, `${base}/exp-000/compute/${engine}-container_stats.jsonl`, true)
+          ?? read(root, `mount/stats/${scale}/${engine}/container_stats.jsonl`, true),
+        run: n => json(root, `${dbt}/run-${engine}-batch${n}.json`, true),
+      },
+    });
   }
   if (!rows.engine_batch.length) throw new Error('No engine measurements were found.');
   return { rows, workload, scale };

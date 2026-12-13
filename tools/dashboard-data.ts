@@ -11,6 +11,7 @@ const sections = Object.keys(contract.sections) as Section[];
 const eager: Section[] = ['run', 'engine_batch'];
 const fields = (section: Section) => ({ ...contract.common, ...contract.sections[section] });
 const optionalColumns: Partial<Record<Section, Record<string, string>>> = contract.optional;
+const executionColumns: Record<string, string> = contract.execution;
 const core = ['section', 'commit_sha', 'committed_at', 'engine', 'batch'];
 
 export function epoch(value: unknown): number {
@@ -50,6 +51,14 @@ export function validate(metadata: FileMetaData) {
   if (BigInt([...counts.values()].reduce((sum, n) => sum + n, 0)) !== metadata.num_rows) mismatch('section row counts do not match the footer total.');
   const schema = new Map(metadata.schema.slice(1).map(field => [field.name, field]));
   if (metadata.schema[0].num_children !== schema.size || metadata.schema.length !== schema.size + 1) mismatch('expected a flat table with unique column names.');
+  const kind = kv.get('ivmbench.kind');
+  const comparisonId = kv.get('ivmbench.comparison_id');
+  if (kind === 'paired-comparison') {
+    const invalid = Object.entries({ ...executionColumns, comparison_id: 'STRING', execution_order: 'INT32' })
+      .find(([name, type]) => !matches(schema.get(name), type));
+    if (invalid) mismatch(`paired comparisons require ${invalid[0]} as ${invalid[1]}.`);
+    if (!comparisonId) mismatch('paired comparisons require comparison_id metadata.');
+  }
   const panels = new Set<Section>();
   const unavailable = new Map<Section, string>();
   for (const section of sections) {
@@ -60,7 +69,7 @@ export function validate(metadata: FileMetaData) {
     if (invalid) unavailable.set(section, `${invalid[0]} must be ${invalid[1]}`);
     else if (counts.get(section)) panels.add(section);
   }
-  return { version, dataset, generatedAt, retention, workload, counts, panels, unavailable };
+  return { version, dataset, generatedAt, retention, workload, kind, comparisonId, counts, panels, unavailable };
 }
 
 export function planGroups(metadata: FileMetaData, section: Section, filter: { since?: number; at?: number; sha?: string } = {}) {
@@ -90,9 +99,11 @@ export async function openDataset(source: File) {
   const cached = new Map<string, Promise<Row[]>>();
   async function read(section: Section, filter: { since?: number; at?: number; sha?: string } = {}, selected?: string[]) {
     if (!report.panels.has(section)) return [];
-    const optional = Object.entries(optionalColumns[section] ?? {}).filter(([name, type]) =>
+    const present = (declared: Record<string, string>) => Object.entries(declared).filter(([name, type]) =>
       matches(metadata.schema.find(field => field.name === name), type)).map(([name]) => name);
-    const columns = selected ? [...new Set([...core, ...selected])] : [...Object.keys(fields(section)), ...optional];
+    const execution = present(executionColumns);
+    const columns = selected ? [...new Set([...core, ...execution, ...selected])]
+      : [...Object.keys(fields(section)), ...execution, ...present(optionalColumns[section] ?? {})];
     const results: Row[] = [];
     const groups = planGroups(metadata, section, filter);
     for (let i = 0; i < groups.length; i += 4) {

@@ -1,0 +1,159 @@
+import { readFile, stat } from 'node:fs/promises';
+import { setTimeout } from 'node:timers/promises';
+import { openDataset } from './dashboard-data.ts';
+import { pairedRetentionDays } from './dashboard-parquet.mjs';
+
+export const producer = 'openivm_spark_sf100';
+export const pairedContainer = 'parquet-openivm-spark';
+const decimal = /^[1-9]\d{0,19}$/;
+const attemptPattern = /^[1-9]\d{0,3}$/;
+const limits = { parquet: 256 << 20, image: 20 << 20, manifest: 1 << 20 };
+const contentTypes = { parquet: 'application/vnd.apache.parquet', image: 'image/png', manifest: 'application/json' };
+const day = 86_400_000;
+
+// Returns the canonical kind of a publishable blob name, or null. Cleanup and upload share this allowlist.
+export function canonicalName(name) {
+  let match = /^([0-9a-f]{40})\.(parquet|manifest\.json)$/.exec(name);
+  if (match) return { kind: match[2] === 'parquet' ? 'parquet' : 'manifest', sha: match[1] };
+  match = /^([0-9a-f]{40})\.([1-9]\d{0,19})\.([1-9]\d{0,3})\.(main|pr|comparison)\.png$/.exec(name)
+    ?? /^images\/([0-9a-f]{40})\/([1-9]\d{0,19})-([1-9]\d{0,3})\/(main|pr|comparison)\.png$/.exec(name);
+  return match ? { kind: 'image', sha: match[1], run_id: match[2], run_attempt: match[3], role: match[4] } : null;
+}
+
+function dotenv(text) {
+  const values = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    if (match) values[match[1]] = match[2].trim().replace(/^(["'])(.*)\1$/, '$2');
+  }
+  return values;
+}
+
+export function storageSettings(env = process.env) {
+  const source = env.BASE64_ENV ? dotenv(Buffer.from(env.BASE64_ENV, 'base64').toString('utf8')) : env;
+  const account = source.BENCHMARK_STORAGE_ACCOUNT_NAME;
+  const key = source.BENCHMARK_STORAGE_ACCOUNT_KEY;
+  const container = source.BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC;
+  if (!/^[a-z0-9]{3,24}$/.test(account ?? '') || !key || /\s/.test(key) || container !== pairedContainer) {
+    throw new Error(`Missing or invalid paired benchmark storage settings (container must be ${pairedContainer}).`);
+  }
+  const run_id = env.PAIRED_RUN_ID, run_attempt = env.PAIRED_RUN_ATTEMPT;
+  if (!decimal.test(run_id ?? '') || !attemptPattern.test(run_attempt ?? '')) throw new Error('PAIRED_RUN_ID and PAIRED_RUN_ATTEMPT must be decimal.');
+  return { account, key, container, run_id, run_attempt };
+}
+
+const retryable = error => [404, 409, 412].includes(error.statusCode);
+const missing = error => {
+  if (error.statusCode !== 404) throw error;
+  return undefined;
+};
+
+async function validateContent(file, name, canonical, run) {
+  const { size } = await stat(file);
+  if (!size || size > limits[canonical.kind]) throw new Error('File size is outside the allowed range.');
+  const data = await readFile(file);
+  if (canonical.kind === 'image') {
+    if (canonical.run_id !== run.run_id || canonical.run_attempt !== run.run_attempt) throw new Error('Image name does not match the run and attempt.');
+    if (!data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) throw new Error('File is not a PNG.');
+  } else if (canonical.kind === 'manifest') {
+    const manifest = JSON.parse(data.toString('utf8'));
+    if (manifest.schema !== 'ivmbench.paired-manifest/1' || manifest.comparison_id !== `${run.run_id}.${run.run_attempt}`
+        || manifest.parquet !== `${canonical.sha}.parquet`) throw new Error('Manifest does not match this run.');
+  } else {
+    const source = await openDataset(new File([data], name));
+    const runs = await source.read('run');
+    if (source.report.kind !== 'paired-comparison' || source.report.comparisonId !== `${run.run_id}.${run.run_attempt}`
+        || runs.length !== 2 || runs[1].commit_sha !== canonical.sha || source.report.dataset !== 'ci') {
+      throw new Error('Parquet is not the paired snapshot of this run and head commit.');
+    }
+  }
+}
+
+// Overwrites only blobs this producer owns, and never replaces a newer run or retry.
+export async function uploadPaired(blobs, file, name, run) {
+  const canonical = canonicalName(name);
+  if (!canonical) throw new Error('Blob name is not a canonical paired benchmark name.');
+  await validateContent(file, name, canonical, run);
+  const blob = blobs.getBlockBlobClient(name);
+  const metadata = { producer, run_id: run.run_id, run_attempt: run.run_attempt };
+  const options = { blobHTTPHeaders: { blobContentType: contentTypes[canonical.kind], blobCacheControl: 'no-cache' }, metadata };
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const current = await blob.getProperties().catch(missing);
+    if (current) {
+      const owner = current.metadata ?? {};
+      if (owner.producer !== producer || !decimal.test(owner.run_id ?? '') || !attemptPattern.test(owner.run_attempt ?? '')) {
+        return { status: 'foreign' };
+      }
+      const existing = BigInt(owner.run_id), requested = BigInt(run.run_id);
+      if (existing > requested || (existing === requested && Number(owner.run_attempt) > Number(run.run_attempt))) {
+        return { status: 'stale' };
+      }
+    }
+    try {
+      const result = await blob.uploadFile(file, { ...options, conditions: current ? { ifMatch: current.etag } : { ifNoneMatch: '*' } });
+      return { status: 'uploaded', blob: name, etag: result?.etag ?? null };
+    } catch (error) {
+      if (!retryable(error) || attempt === 3) throw error;
+      await setTimeout(250 * 2 ** attempt);
+    }
+  }
+}
+
+export async function cleanupPaired(blobs, { days = 30, dryRun = false, now = Date.now() } = {}) {
+  if (!Number.isInteger(days) || days < 1) throw new Error('--days must be a positive integer.');
+  const cutoff = now - days * day;
+  const removed = [];
+  for await (const item of blobs.listBlobsFlat({ includeMetadata: true })) {
+    if (item.metadata?.producer !== producer || !canonicalName(item.name)) continue;
+    if (!(+item.properties.lastModified < cutoff)) continue;
+    if (!dryRun) {
+      const deleted = await blobs.getBlobClient(item.name).deleteIfExists({ conditions: { ifMatch: item.properties.etag } })
+        .then(() => true, error => {
+          if (error.statusCode !== 412) throw error;
+          return false;
+        });
+      if (!deleted) continue;
+    }
+    removed.push(item.name);
+  }
+  return { status: dryRun ? 'dry-run' : 'cleaned', days, count: removed.length, blobs: removed };
+}
+
+async function containerClient() {
+  const { BlobServiceClient, StorageSharedKeyCredential } = await import('@azure/storage-blob');
+  const settings = storageSettings();
+  const service = new BlobServiceClient(`https://${settings.account}.blob.core.windows.net`,
+    new StorageSharedKeyCredential(settings.account, settings.key));
+  return { settings, blobs: service.getContainerClient(settings.container) };
+}
+
+// Exit codes: 0 uploaded/cleaned, 3 a newer run or retry owns the blob, 4 the blob is not owned by this producer, 1 any other failure.
+export async function pairedCli(args) {
+  try {
+    const [mode, ...rest] = args;
+    const { settings, blobs } = await containerClient();
+    if (mode === 'paired') {
+      const [file, name] = rest;
+      if (!file || !name || rest.length !== 2) throw new Error('Usage: dashboard-publish.mjs paired <local-file> <blob-name>');
+      const result = await uploadPaired(blobs, file, name, settings);
+      if (result.status === 'uploaded') {
+        console.log(JSON.stringify({ status: 'uploaded', url: `https://${settings.account}.blob.core.windows.net/${settings.container}/${name}`,
+          etag: result.etag, blob: name }));
+        return 0;
+      }
+      console.log(JSON.stringify({ status: result.status }));
+      return result.status === 'stale' ? 3 : 4;
+    }
+    if (mode === 'paired-cleanup') {
+      const dryRun = rest.includes('--dry-run');
+      const index = rest.indexOf('--days');
+      const days = index < 0 ? pairedRetentionDays : Number(rest[index + 1]);
+      console.log(JSON.stringify(await cleanupPaired(blobs, { days, dryRun })));
+      return 0;
+    }
+    throw new Error('Usage: dashboard-publish.mjs paired <file> <blob> | paired-cleanup [--days N] [--dry-run]');
+  } catch (error) {
+    console.error(error.statusCode ? `Paired publish failed: Azure HTTP ${error.statusCode}.` : `Paired publish failed: ${error.message}`);
+    return 1;
+  }
+}
