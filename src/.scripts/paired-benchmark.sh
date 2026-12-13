@@ -18,7 +18,7 @@
 #   PAIRED_PR_NUMBER / PAIRED_PR_TITLE / PAIRED_PR_BRANCH / PAIRED_MAIN_BRANCH
 #   PAIRED_WORKFLOW_NAME / PAIRED_WORKFLOW_JOB / PAIRED_JOB_URL / PAIRED_RUNNER_LABELS (comma list)
 #   PAIRED_RENDERER_SHA     renderer revision chosen before measurement, recorded as-is
-#   PAIRED_OUTPUT_DIR       output directory (default mount/paired/<run>.<attempt>)
+#   PAIRED_OUTPUT_DIR       output directory, absolute or relative to the checkout (default mount/paired/<run>.<attempt>)
 #   PAIRED_SCALE_FACTOR     100 (qualification runs may use a smaller scale factor)
 #
 # Output directory:
@@ -55,6 +55,7 @@ marker="$mount_dir/.paired-owner"
 paired_dir="$mount_dir/paired/$tag"
 work_dir="$paired_dir/work"
 output_dir="${PAIRED_OUTPUT_DIR:-$paired_dir}"
+[[ "$output_dir" == /* ]] || output_dir="$repo_root/$output_dir"
 compose_file=docker/docker-compose.benchmark-server.yml
 tools_image=node:22-bookworm
 

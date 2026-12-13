@@ -145,11 +145,13 @@ class PairedRunMixin:
         env = {key: value for key, value in role_files["pins"].items() if key.startswith(("OPENIVM_", "LPTS_", "DUCKDB_",
                "VCPKG_", "EXTENSION_CI_TOOLS_", "NATIVE_BUILD_JOBS", "SBT_VERSION"))}
         target = role_files["target"]
+        scala = target.get("SCALA_VERSION", "2.13.17")
         env.update({
             "SPARK_OPENIVM_REPO": f"https://github.com/{plan['source_repo']}.git",
             "SPARK_OPENIVM_COMMIT": plan["roles"][role]["commit_sha"],
             "SPARK_OPENIVM_TARGET": "spark-4.1",
             "JDK_VERSION": target.get("JDK_VERSION", "21"),
+            "SCALA_BINARY_VERSION": ".".join(scala.split(".")[:2]),
         })
         return env
 
