@@ -196,8 +196,8 @@ fi
             instruction = stage.split("WORKDIR /src\n\n", 1)[1].split("\n\n", 1)[0]
             command = instruction.removeprefix("RUN ").replace("\\\n", "")
             subprocess.run(["sh", "-c", command], cwd=checkout, check=True,
-                           env={**os.environ, "OPENIVM_SPARK_REPO": str(source),
-                                "OPENIVM_SPARK_COMMIT": pin}, capture_output=True, text=True)
+                           env={**os.environ, "SPARK_OPENIVM_REPO": str(source),
+                                "SPARK_OPENIVM_COMMIT": pin}, capture_output=True, text=True)
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
             self.assertEqual(head, pin)
             self.assertEqual((checkout / "payload").read_text(), "pinned")
