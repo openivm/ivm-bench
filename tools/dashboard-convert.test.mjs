@@ -137,6 +137,11 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
     artifact_hashes: { runtime_image: `sha256:${'1'.repeat(64)}`, native_bundle: 'not-a-hash', other: `sha256:${'2'.repeat(64)}` },
   });
   write(`${dbt}/runtime-spark.json`, 'not json');
+  write(`${dbt}/spark-openivm-profile-export-batch1.json`, { runtime_sql_settings: {
+    'spark.databricks.delta.merge.materializeSource': 'none',
+    'spark.databricks.delta.merge.failSourceCachedAfterMaterialization': 'false',
+    'spark.hadoop.fs.azure.account.key': 'secret',
+  } });
   const identity = {
     commit_sha: 'c'.repeat(40), committed_at: '2026-12-01T08:00:00Z', workflow: 'GCI',
     job_url: 'https://github.com/openivm/ivm-bench/actions/runs/7/job/9', runner_labels: ['self-hosted', 'ivm-bench-azure', 'bad label!'],
@@ -147,7 +152,8 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
   const runtime = JSON.parse(run[0].engine_runtime_json);
   assert.deepEqual(runtime['spark-openivm'], {
     artifact_hashes: { runtime_image: `sha256:${'1'.repeat(64)}` }, versions: { spark: '4.1.0' },
-    config: { dbt_threads: 4, openivm_profile_refresh: true, openivm_query_log: false, openivm_validate: true, schedule: 'serial', storage_metrics: true },
+    config: { dbt_threads: 4, delta_merge_fail_source_cached: false, delta_merge_materialize_source: 'none', openivm_profile_refresh: true,
+      openivm_query_log: false, openivm_validate: true, schedule: 'serial', storage_metrics: true },
     validation: { mode: 'digest', status: 'passed' },
   });
   assert.deepEqual(runtime.spark.validation, { mode: 'not_applicable', status: 'not_applicable' });

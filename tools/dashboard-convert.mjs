@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import contract from './dashboard-contract.json' with { type: 'json' };
-import { engineConfig, engineRuntime, host as publicHost, jobName, jobUrl, repo, runnerLabels } from './dashboard-metadata.mjs';
+import { engineConfig, engineRuntime, host as publicHost, jobName, jobUrl, mergeConfig, repo, runnerLabels } from './dashboard-metadata.mjs';
 import { sections, writeDashboard } from './dashboard-parquet.mjs';
 
 export function read(root, path, optional = false) {
@@ -183,7 +183,7 @@ function optionalJson(root, path) {
 }
 
 // What each engine ran with. The server persists observed images/artifacts; flags come from the experiment inputs.
-function runtimeFor(engine, inputs, batchCount, readRuntime, readValidation) {
+function runtimeFor(engine, inputs, batchCount, readRuntime, readValidation, readSettings) {
   const flags = inputs.feature_flags ?? {};
   const mode = validatedEngines[engine];
   const batches = Array.from({ length: batchCount }, (_, i) => readValidation(i + 1));
@@ -199,7 +199,7 @@ function runtimeFor(engine, inputs, batchCount, readRuntime, readValidation) {
       ...(sparkTuned.test(engine) ? { dbt_threads: inputs.spark_tunables?.dbt_threads } : {}),
       ...(/^spark/.test(engine) ? { spark_metrics_capture: flags.spark_metrics_capture } : {}),
       ...(mode ? { openivm_validate: flags.openivm_validate, openivm_profile_refresh: flags.openivm_profile_refresh } : {}),
-      ...(mode && mode !== 'exact' ? { openivm_query_log: flags.openivm_query_log } : {}),
+      ...(mode && mode !== 'exact' ? { openivm_query_log: flags.openivm_query_log, ...mergeConfig(readSettings()) } : {}),
     }),
   };
 }
@@ -285,7 +285,8 @@ export function convert(root, identity) {
     runtime[engine] = runtimeFor(engine, inputs, covered.batch_count, () => {
       const observed = optionalJson(root, `${dbt}/runtime-${engine}.json`);
       return observed?.schema === 'ivmbench.engine-runtime/1' && observed.engine === engine ? observed : null;
-    }, n => optionalJson(root, `${dbt}/validation-${engine}-batch${n}.json`));
+    }, n => optionalJson(root, `${dbt}/validation-${engine}-batch${n}.json`),
+    () => optionalJson(root, `${dbt}/${engine}-profile-export-batch1.json`)?.runtime_sql_settings);
   }
   if (!rows.engine_batch.length) throw new Error('No engine measurements were found.');
   rows.run[0].engine_runtime_json = engineRuntime(runtime);

@@ -40,17 +40,19 @@ OPENIVM_TOOLCHAIN_IMAGE = "duckdb-openivm-toolchain:ubuntu22.04-gcc13"
 def _spark_builder_source_hash(
     dockerfile: str, toolchain_id: str, revisions: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Key the builder on its sources, the native toolchain image and any explicitly selected revisions."""
+    """Key the builder on every file it is built from, the native toolchain image and any selected revisions."""
     digest = hashlib.sha256(toolchain_id.encode("utf-8"))
     with open(dockerfile, "rb") as f:
         digest.update(f.read())
-    patches = os.path.join(os.path.dirname(dockerfile), "patches")
-    patch_names = sorted(os.listdir(patches)) if os.path.isdir(patches) else ()
-    for name in patch_names:
-        if name.endswith(".patch"):
-            digest.update(name.encode("utf-8"))
-            with open(os.path.join(patches, name), "rb") as f:
-                digest.update(f.read())
+    context = os.path.dirname(dockerfile)
+    for root, dirs, files in os.walk(context):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if path != dockerfile:
+                digest.update(os.path.relpath(path, context).encode("utf-8"))
+                with open(path, "rb") as f:
+                    digest.update(f.read())
     if revisions:
         digest.update(json.dumps(revisions, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()

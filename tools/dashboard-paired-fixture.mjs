@@ -65,7 +65,8 @@ export function writeFixtureTree(root, { sameSha = false, scale = 100 } = {}) {
     input_manifest: { workload: 'standard', scale_factor: scale, generator: 'digen', generator_revision: hex('generator'),
       batch_insert_pct: { 1: 100, 2: 1, 3: 2 }, delta_table_count: 20, manifest_sha256: sha256(`inputs-${scale}`) },
     engine_config: { dbt_threads: 4, schedule: 'batch', spark_driver_memory: '24g', spark_driver_cores: 8, openivm_validate: false,
-      openivm_profile_refresh: false, openivm_query_log: false, storage_metrics: true, spark_metrics_capture: true },
+      openivm_profile_refresh: false, openivm_query_log: false, storage_metrics: true, spark_metrics_capture: true,
+      delta_merge_materialize_source: 'none', delta_merge_fail_source_cached: false },
     protocol: { warmup_duration_s: 1980.5 },
     roles: {
       main: { commit_sha: main, committed_at: '2026-04-30T09:00:00Z', branch: 'main', subject: 'Synthetic main tip', author: 'synthetic-author',

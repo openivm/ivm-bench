@@ -20,6 +20,9 @@
 #   PAIRED_RENDERER_SHA     renderer revision chosen before measurement, recorded as-is
 #   PAIRED_OUTPUT_DIR       output directory, absolute or relative to the checkout (default mount/paired/<run>.<attempt>)
 #   PAIRED_SCALE_FACTOR     100 (qualification runs may use a smaller scale factor)
+#   PAIRED_VALIDATION       disabled (default) or digest. digest checks every materialized view against a
+#                           recompute after each OpenIVM batch, outside the timed window; for qualification
+#                           at a small scale factor. Real SF100 measurements keep the default.
 #
 # Output directory:
 #   <PAIRED_PR_SHA>.parquet, paired-manifest.json (only after both measured legs completed)
@@ -120,8 +123,9 @@ sha_pattern='^[0-9a-f]{40}$'
 if [[ ! "$PAIRED_MAIN_SHA" =~ $sha_pattern || ! "$PAIRED_PR_SHA" =~ $sha_pattern \
    || ! "$source_repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ || ! "$scale_factor" =~ ^[1-9][0-9]{0,3}$ \
    || ( -n "${PAIRED_RENDERER_SHA:-}" && ! "${PAIRED_RENDERER_SHA:-}" =~ $sha_pattern ) \
-   || ( -n "${PAIRED_PR_NUMBER:-}" && ! "${PAIRED_PR_NUMBER:-}" =~ ^[0-9]{1,9}$ ) ]]; then
-  echo 'ERROR: A commit, repository, scale factor or PR number is not valid.' >&2
+   || ( -n "${PAIRED_PR_NUMBER:-}" && ! "${PAIRED_PR_NUMBER:-}" =~ ^[0-9]{1,9}$ ) \
+   || ! "${PAIRED_VALIDATION:-disabled}" =~ ^(disabled|digest)$ ]]; then
+  echo 'ERROR: A commit, repository, scale factor, PR number or validation mode is not valid.' >&2
   exit 2
 fi
 
@@ -234,7 +238,7 @@ write_plan() {
     --arg run_url "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-$source_repo}/actions/runs/$PAIRED_RUN_ID" \
     --arg labels "${PAIRED_RUNNER_LABELS:-}" --arg runner_name "${RUNNER_NAME:-}" \
     --arg runner_os "${RUNNER_OS:-}" --arg runner_arch "${RUNNER_ARCH:-}" \
-    --arg renderer "${PAIRED_RENDERER_SHA:-}" \
+    --arg renderer "${PAIRED_RENDERER_SHA:-}" --arg validation "${PAIRED_VALIDATION:-disabled}" \
     --argjson host "$(tools/scripts/host-metadata.sh)" --argjson main "$main_meta" --argjson pr "$pr_meta" '
     def present: if . == "" then null else . end;
     {schema: "ivmbench.paired-plan/1", run_id: $run_id, run_attempt: $attempt, scale_factor: $scale,
@@ -243,6 +247,7 @@ write_plan() {
      workflow: {name: ($workflow | present), job: ($job | present), job_url: ($job_url | present), run_url: $run_url},
      runner: {name: ($runner_name | present), os: ($runner_os | present), arch: ($runner_arch | present),
               labels: ($labels | split(",") | map(select(length > 0)))},
+     validation_mode: $validation,
      host: $host, renderer_commit_sha: ($renderer | present), roles: {main: $main, pr: $pr}}
   ' > "$work_dir/plan.json"
 }

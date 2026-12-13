@@ -16,6 +16,15 @@ ENGINE = "spark-openivm"
 WARMUP_ENGINE = "spark"
 BATCH_PCT = {"1": "100", "2": "1", "3": "2"}
 DBT_THREADS = 4
+VALIDATION_MODES = ("disabled", "digest")
+BATCHES = (1, 2, 3)
+PROFILE_EXPORT = "spark-openivm-profile-export-batch1.json"
+# Delta MERGE settings that decide how the cached MERGE source is handled, as Spark itself reports them.
+MERGE_SETTINGS = {
+    "spark.databricks.delta.merge.materializeSource": "delta_merge_materialize_source",
+    "spark.databricks.delta.merge.failSourceCachedAfterMaterialization": "delta_merge_fail_source_cached",
+}
+_SETTING_VALUE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _REPO = re.compile(r"^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,100}$")
@@ -206,6 +215,7 @@ def validate_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
     need(isinstance(plan.get("run_id"), str) and _RUN_ID.match(plan["run_id"]), "run_id")
     need(isinstance(plan.get("run_attempt"), int) and 1 <= plan["run_attempt"] <= 1000, "run_attempt")
     need(isinstance(plan.get("scale_factor"), int) and plan["scale_factor"] >= 1, "scale_factor")
+    need(plan.get("validation_mode", "disabled") in VALIDATION_MODES, "validation_mode")
     need(_REPO.match(text(plan.get("source_repo"))), "source_repo")
     need(_HEX40.match(text(benchmark.get("commit_sha"))), "benchmark commit")
     need(_REPO.match(text(benchmark.get("repo"))), "benchmark repository")
@@ -227,9 +237,54 @@ def read_role_files(source_dir: str) -> Dict[str, Dict[str, str]]:
     return {"pins": pins_env, "target": target_env}
 
 
+def validating(plan: Dict[str, Any]) -> bool:
+    return plan.get("validation_mode", "disabled") == "digest"
+
+
+def merge_config(leg_dir: str) -> Dict[str, Any]:
+    """The MERGE settings the OpenIVM session ran with, read back from Spark after the leg's first batch."""
+    try:
+        with open(os.path.join(leg_dir, "dbt-server", PROFILE_EXPORT), encoding="utf-8") as handle:
+            settings = json.load(handle)["runtime_sql_settings"]
+        config = {}
+        for key, name in MERGE_SETTINGS.items():
+            value = settings[key]
+            if not _SETTING_VALUE.match(value):
+                raise ValueError(key)
+            config[name] = value == "true" if value in ("true", "false") else value
+        return config
+    except (OSError, ValueError, KeyError, TypeError):
+        raise PairedError("verify", "The leg did not record its effective Delta MERGE settings.") from None
+
+
+def read_validation(leg_dir: str, batch: int) -> Dict[str, Any]:
+    """One batch's digest validation of every materialized view; anything but a full pass is an error."""
+    try:
+        with open(os.path.join(leg_dir, "dbt-server", f"validation-{ENGINE}-batch{batch}.json"), encoding="utf-8") as handle:
+            data = json.load(handle)
+        passed = (data["status"] == "passed" and data["validation_method"] == "count_hash_rounded"
+                  and not data["failures"] and data["models_checked"] > 0)
+        models = sorted(f"{item['schema']}.{item['name']}" for item in data["results"])
+    except (OSError, ValueError, KeyError, TypeError):
+        passed = False
+    if not passed:
+        raise PairedError("verify", f"Batch {batch} did not record a passing digest validation.")
+    return {"batch": batch, "models_checked": data["models_checked"], "models": models}
+
+
+def validation_record(plan: Dict[str, Any], leg_dirs: Dict[str, str]) -> Dict[str, str]:
+    if not validating(plan):
+        return {"mode": "disabled", "status": "not_run"}
+    for leg_dir in leg_dirs.values():
+        for batch in BATCHES:
+            read_validation(leg_dir, batch)
+    return {"mode": "digest", "status": "passed"}
+
+
 def build_context(
     plan: Dict[str, Any], role_specs: Dict[str, Dict[str, Any]], inputs: Dict[str, Any],
     engine_config: Dict[str, Any], host: Dict[str, Any], warmup_duration_s: Optional[float],
+    validation: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     roles = {}
     for role in ROLES:
@@ -248,7 +303,7 @@ def build_context(
         "runner": plan.get("runner", {}),
         "host": host,
         "renderer_commit_sha": plan.get("renderer_commit_sha"),
-        "validation": {"mode": "disabled", "status": "not_run"},
+        "validation": validation or {"mode": "disabled", "status": "not_run"},
         "input_manifest": inputs,
         "engine_config": engine_config,
         "protocol": {"warmup_duration_s": warmup_duration_s},

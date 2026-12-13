@@ -52,7 +52,8 @@ const observedRuntime = age => ({
   'spark-openivm': {
     versions: { spark: '4.1.0', scala: '2.13.17', java: '21', delta: '4.2.0', livy: 'd59ebeccac1ef19942532b139b5f85d0d25a7518' },
     artifact_hashes: { runtime_image: digest(`spark-openivm:${age}`), spark_openivm_jar: digest(`jar:${age}`), native_bundle: digest(`native:${age}`) },
-    config: { dbt_threads: 4, schedule: 'serial', storage_metrics: true, spark_metrics_capture: true, openivm_validate: false, openivm_profile_refresh: true, openivm_query_log: true },
+    config: { dbt_threads: 4, schedule: 'serial', storage_metrics: true, spark_metrics_capture: true, openivm_validate: false, openivm_profile_refresh: true, openivm_query_log: true,
+      delta_merge_materialize_source: 'none', delta_merge_fail_source_cached: false },
     validation: { mode: 'digest', status: 'not_run' },
   },
   'duckdb-openivm': {

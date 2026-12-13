@@ -10,7 +10,13 @@ export const pinKeys = ['openivm_spark', 'openivm', 'lpts', 'lpts_ducklake', 'ex
 export const artifactKeys = ['spark_openivm_jar', 'native_bundle', 'runtime_image'];
 export const versionKeys = ['spark', 'scala', 'java', 'delta', 'livy', 'dbt', 'dbt_adapter', 'python'];
 export const configKeys = ['dbt_threads', 'schedule', 'spark_driver_memory', 'spark_driver_cores', 'container_cpu_limit',
-  'container_memory_limit_gb', 'openivm_validate', 'openivm_profile_refresh', 'openivm_query_log', 'storage_metrics', 'spark_metrics_capture'];
+  'container_memory_limit_gb', 'openivm_validate', 'openivm_profile_refresh', 'openivm_query_log', 'storage_metrics', 'spark_metrics_capture',
+  'delta_merge_materialize_source', 'delta_merge_fail_source_cached'];
+// Spark's own report of how the Delta MERGE source is treated, mapped to the configuration keys above.
+const mergeSettingKeys = {
+  'spark.databricks.delta.merge.materializeSource': 'delta_merge_materialize_source',
+  'spark.databricks.delta.merge.failSourceCachedAfterMaterialization': 'delta_merge_fail_source_cached',
+};
 
 // Identity digests hash this exact text, so Python can reproduce it with
 // json.dumps(x, sort_keys=True, separators=(',', ':'), ensure_ascii=False). Floats are excluded on purpose.
@@ -85,6 +91,10 @@ export const artifactHashes = value => nonEmpty(pick(value, artifactKeys, entry 
 export const engineVersions = value => nonEmpty(pick(value, versionKeys, entry => match(entry, word)));
 export const engineConfig = value => nonEmpty(pick(value, configKeys, entry =>
   typeof entry === 'boolean' || Number.isSafeInteger(entry) ? entry : match(entry, configString)));
+export const mergeConfig = settings => Object.fromEntries(Object.entries(mergeSettingKeys).flatMap(([key, name]) => {
+  const value = settings?.[key];
+  return typeof value === 'string' && configString.test(value) ? [[name, value === 'true' || value === 'false' ? value === 'true' : value]] : [];
+}));
 
 export const validationStates = {
   disabled: ['not_run'], digest: ['passed', 'failed', 'not_run'], exact: ['passed', 'failed', 'not_run'],

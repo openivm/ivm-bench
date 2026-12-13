@@ -169,8 +169,15 @@ spark.sql.autoBroadcastJoinThreshold=104857600
 # table — slightly higher CPU, but no plan ever feeds the 8 GiB cap.
 spark.databricks.delta.merge.materializeSource=none
 # Delta 4.x fails any MERGE whose source plan is cached when it was told not
-# to materialize.  OpenIVM caches its scratch views on purpose and Delta 3.x
-# had no such check, so keep the previous behaviour.
+# to materialize (MergeIntoCommandBase.checkSourcePlanIsNotCached).  The check
+# is static: it looks for a cached relation in the plan, not for stale data,
+# because a user cache does not pin Delta table versions.  OpenIVM's cached
+# MERGE sources are its own per-refresh scratch views over `view_deltas`; they
+# are created and uncached within one refresh, and nothing writes their inputs
+# in between, so the pinning concern does not apply.  Delta 3.x had no check, so
+# keep that behaviour.  `failIfSourceChanged` is deliberately left off: both
+# scans of a cached source read the same cache, so it could not see this hazard.
+# Digest validation (PAIRED_VALIDATION=digest) is the check that results match.
 spark.databricks.delta.merge.failSourceCachedAfterMaterialization=false
 spark.driver.maxResultSize=4g
 spark.sql.inMemoryColumnarStorage.compressed=true

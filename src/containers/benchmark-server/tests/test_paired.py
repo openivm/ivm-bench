@@ -131,6 +131,7 @@ class PlanTest(unittest.TestCase):
             lambda p: p["roles"]["pr"].update(commit_sha="HEAD"),
             lambda p: p.update(run_attempt=0),
             lambda p: p["roles"]["main"].update(source_dir="relative/main"),
+            lambda p: p.update(validation_mode="exact"),
         ):
             broken = make_plan("/mnt/paired")
             mutate(broken)
@@ -152,6 +153,44 @@ class PlanTest(unittest.TestCase):
         json.dumps(context)
 
 
+class LegEvidenceTest(unittest.TestCase):
+    def write(self, leg, name, value):
+        path = Path(leg, "dbt-server", name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+    def test_effective_merge_settings_are_typed_and_must_be_recorded(self):
+        with tempfile.TemporaryDirectory() as leg:
+            with self.assertRaises(paired.PairedError):
+                paired.merge_config(leg)
+            settings = {"spark.databricks.delta.merge.materializeSource": "none",
+                        "spark.databricks.delta.merge.failSourceCachedAfterMaterialization": "false"}
+            self.write(leg, paired.PROFILE_EXPORT, {"runtime_sql_settings": settings})
+            self.assertEqual(paired.merge_config(leg), {"delta_merge_materialize_source": "none",
+                                                        "delta_merge_fail_source_cached": False})
+            settings["spark.databricks.delta.merge.materializeSource"] = "<undefined>"
+            self.write(leg, paired.PROFILE_EXPORT, {"runtime_sql_settings": settings})
+            with self.assertRaises(paired.PairedError):
+                paired.merge_config(leg)
+
+    def test_digest_validation_is_claimed_only_when_every_batch_passed(self):
+        plan = make_plan("/mnt/paired")
+        self.assertEqual(paired.validation_record(plan, {}), {"mode": "disabled", "status": "not_run"})
+        plan["validation_mode"] = "digest"
+        passed = {"status": "passed", "validation_method": "count_hash_rounded", "failures": [], "models_checked": 1,
+                  "results": [{"schema": "gold", "name": "dim_trade", "status": "pass"}]}
+        with tempfile.TemporaryDirectory() as leg:
+            for batch in paired.BATCHES[:-1]:
+                self.write(leg, f"validation-spark-openivm-batch{batch}.json", passed)
+            with self.assertRaises(paired.PairedError):
+                paired.validation_record(plan, {"main": leg})
+            self.write(leg, "validation-spark-openivm-batch3.json", {**passed, "status": "failed"})
+            with self.assertRaises(paired.PairedError):
+                paired.validation_record(plan, {"main": leg})
+            self.write(leg, "validation-spark-openivm-batch3.json", passed)
+            self.assertEqual(paired.validation_record(plan, {"main": leg}), {"mode": "digest", "status": "passed"})
+
+
 class BuilderHashTest(unittest.TestCase):
     def test_selected_revisions_key_the_builder_without_disturbing_the_default_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,6 +201,16 @@ class BuilderHashTest(unittest.TestCase):
             main = _spark_builder_source_hash(str(dockerfile), "toolchain", {"SPARK_OPENIVM_COMMIT": MAIN_SHA})
             pr = _spark_builder_source_hash(str(dockerfile), "toolchain", {"SPARK_OPENIVM_COMMIT": PR_SHA})
             self.assertEqual(len({default, main, pr}), 3)
+
+    def test_any_file_in_the_build_context_keys_the_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dockerfile = Path(tmp, "Dockerfile")
+            dockerfile.write_text("FROM scratch\n")
+            before = _spark_builder_source_hash(str(dockerfile), "toolchain")
+            Path(tmp, "entrypoint.sh").write_text("echo one\n")
+            one = _spark_builder_source_hash(str(dockerfile), "toolchain")
+            Path(tmp, "entrypoint.sh").write_text("echo two\n")
+            self.assertEqual(len({before, one, _spark_builder_source_hash(str(dockerfile), "toolchain")}), 3)
 
 
 class LivyRevisionTest(unittest.TestCase):

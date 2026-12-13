@@ -127,8 +127,20 @@ class PairedRunMixin:
                                 "engine_versions": paired.engine_versions(files[role]["target"])}
 
         self._paired_set_stage("verify")
+        leg_dirs = {role: os.path.join(work, "legs", role) for role in paired.ROLES}
+        merge = {role: paired.merge_config(leg_dir) for role, leg_dir in leg_dirs.items()}
+        if merge["main"] != merge["pr"]:
+            raise paired.PairedError("verify", "The two legs ran with different Delta MERGE settings.")
+        self.emit(f"[paired] effective Delta MERGE settings on both legs: {json.dumps(merge['main'], sort_keys=True)}")
+        validation = paired.validation_record(plan, leg_dirs)
+        if validation["mode"] != "disabled":
+            for role, leg_dir in leg_dirs.items():
+                summary = [paired.read_validation(leg_dir, batch) for batch in paired.BATCHES]
+                self.emit(f"[paired] {role} digest validation passed: "
+                          + ", ".join(f"batch {item['batch']} {item['models_checked']} models" for item in summary))
         context = paired.build_context(
-            plan, role_specs, inputs, engine_config, plan.get("host", {}), warmup["duration_s"],
+            plan, role_specs, inputs, {**engine_config, **merge["main"]}, plan.get("host", {}), warmup["duration_s"],
+            validation,
         )
         with open(os.path.join(work, "paired-context.json"), "w", encoding="utf-8") as handle:
             json.dump(context, handle, indent=2)
@@ -184,7 +196,8 @@ class PairedRunMixin:
             schedule="serial",
             spark_tunables=SparkTunables(dbt_threads=paired.DBT_THREADS),
             feature_flags=FeatureFlags(
-                allow_engine_failures=False, openivm_validate=False, openivm_profile_refresh=True,
+                allow_engine_failures=False, openivm_validate=paired.validating(plan) and engine == paired.ENGINE,
+                openivm_profile_refresh=True,
                 openivm_query_log=True, storage_metrics=True, preserve_raw=True, spark_metrics_capture=False,
             ),
             label=f"paired-{engine}",
@@ -201,7 +214,7 @@ class PairedRunMixin:
 
     def _paired_apply(self, inputs: ExperimentInputs) -> None:
         self._apply_experiment(inputs)
-        os.environ["SPARK_OPENIVM_VALIDATE"] = "0"
+        os.environ["SPARK_OPENIVM_VALIDATE"] = "1" if inputs.feature_flags.openivm_validate else "0"
 
     def _paired_prepare_leg(self, plan: Dict[str, Any], engines: List[str], datagen: bool = False) -> None:
         """Give the next leg fresh mutable state; the generated Delta sources stay untouched."""
@@ -264,15 +277,16 @@ class PairedRunMixin:
             if role != "warmup":
                 self._paired_capture_leg(plan, role, engine, bundle, source, started_at, duration, log_offset, error)
         self.emit(f"[paired] {role} leg completed in {duration:.1f}s")
-        return {"duration_s": duration, "engine_config": self._paired_engine_config(engine)}
+        return {"duration_s": duration, "engine_config": self._paired_engine_config(plan, engine)}
 
-    def _paired_engine_config(self, engine: str) -> Dict[str, Any]:
+    def _paired_engine_config(self, plan: Dict[str, Any], engine: str) -> Dict[str, Any]:
         config = compute_engine_configs(self._config)[engine]
         return {
             "dbt_threads": paired.DBT_THREADS, "schedule": "serial",
             "container_cpu_limit": int(config.main_resources.cpus),
             "container_memory_limit_gb": int(config.main_resources.memory_gb),
-            "openivm_validate": False, "openivm_profile_refresh": True, "openivm_query_log": True,
+            "openivm_validate": paired.validating(plan) and engine == paired.ENGINE,
+            "openivm_profile_refresh": True, "openivm_query_log": True,
             "storage_metrics": True, "spark_metrics_capture": False,
         }
 

@@ -24,7 +24,7 @@ started from a clean checkout of ivm-bench.
 | Repetitions | none; one measured pass per commit |
 | E2E | the sum of `engine_batch.duration_s` over the three batches, not CI elapsed time |
 | Pins | each commit builds with the OpenIVM, LPTS and DuckDB pins of its own `spark-ext/dev/pins.env` |
-| Validation | not run at SF100; the Parquet records `validation_mode=disabled`, `validation_status=not_run` |
+| Validation | not run at SF100; the Parquet records `validation_mode=disabled`, `validation_status=not_run` (`PAIRED_VALIDATION=digest` is qualification-only) |
 
 Each leg starts from fresh mutable engine state and reads the same verified, read-only TPC-DI inputs, which are
 generated once per run. Both runtime bundles are built before any timed work, and their hashes are checked again
@@ -60,6 +60,26 @@ Optional variables: `PAIRED_SOURCE_REPO` (default `openivm/openivm-spark`), `PAI
 `PAIRED_PR_NUMBER`, `PAIRED_PR_TITLE`, `PAIRED_PR_BRANCH`, `PAIRED_MAIN_BRANCH`, `PAIRED_WORKFLOW_NAME`,
 `PAIRED_WORKFLOW_JOB`, `PAIRED_JOB_URL`, `PAIRED_RUNNER_LABELS`, `PAIRED_RENDERER_SHA`, `PAIRED_OUTPUT_DIR` and
 `PAIRED_SCALE_FACTOR`. The script does not read `.env`.
+
+`PAIRED_VALIDATION=digest` (default `disabled`) is for qualification at a small scale factor. It runs the per-model
+digest validator after every batch, outside the timed region, and the run fails if any model differs from a recompute
+of its definition. The Parquet then records `validation_mode=digest`, `validation_status=passed` only when every
+batch of both legs passed. SF100 keeps `disabled`.
+
+## Delta MERGE settings
+
+Delta 4.2 refuses a MERGE whose source plan contains a cached relation while `materializeSource=none`
+(`MergeIntoCommandBase.checkSourcePlanIsNotCached`, `failSourceCachedAfterMaterialization`). The check is static: it
+only looks for a cached relation in the plan, because a cache does not pin Delta table versions. OpenIVM caches
+its own per-refresh scratch views, uncaches them in the same refresh, and its MERGE source reads only those
+views, never the target, so the concern does not apply. `spark-defaults.conf.tmpl` therefore sets
+`materializeSource=none` (as before, to keep the multi-GiB scratch table that hits the 8 GiB broadcast cap away) and
+`failSourceCachedAfterMaterialization=false`. `failIfSourceChanged` stays off because both scans of a cached source
+read the same cache, so it could not detect staleness.
+
+Each leg reports the effective values from Spark itself. The `verify` stage fails if a role did not report them or the
+two roles differ, and records them as `delta_merge_materialize_source` and `delta_merge_fail_source_cached` in
+`engine_config_json`.
 
 `PAIRED_RENDERER_SHA` is stored as `run.renderer_commit_sha`. It records the renderer revision chosen before
 the measurement and is not evidence of which build serves a page.
