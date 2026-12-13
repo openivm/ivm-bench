@@ -30,6 +30,24 @@ Each leg starts from fresh mutable engine state and reads the same verified, rea
 generated once per run. Both runtime bundles are built before any timed work, and their hashes are checked again
 immediately before each leg.
 
+## Runtime and per-commit build
+
+The Spark and Spark OpenIVM images are public and need no registry secret: Spark 4.1.0 from the Apache archive
+(checksum-verified), JDK 21, Scala 2.13.17, Delta 4.2.0 and Apache Livy at the commit pinned by `LIVY_COMMIT` in
+`src/containers/spark/Dockerfile`. The shared TPC-DI Delta writer and batch loader use the same Spark, Scala and
+Delta versions. The TPC-DI generator is pinned to a `shannon-barrow/databricks-tpc-di` commit; the generator writes
+its revision next to the data (`.ivmbench-generator-revision`) and it is recorded as `source_pins_json.tpcdi_generator`.
+
+`docker/docker-compose.spark-openivm-build.yml` builds the openivm-spark extension and its native bundle for one
+commit. The paired harness passes it the pins and target of that commit's `spark-ext/dev/pins.env` and
+`spark-ext/dev/targets/spark-4.1.env`: `OPENIVM_*`, `LPTS_*`, `DUCKDB_*`, `VCPKG_*`, `EXTENSION_CI_TOOLS_COMMIT`, the
+Spark target, JDK, Scala binary version and sbt. The image tag is a hash of the Dockerfile, toolchain and
+those revisions, so two commits with different pins never share an image or an output directory. The builder
+writes `BUILD-INFO.json` (requested and actual revisions and the SHA-256 of each artifact) last, and the run fails
+before any timed work if an actual revision differs from the pin. Each leg mounts only its own bundle read-only, and
+the bundle hashes are verified immediately before the leg starts. The builder serves Spark, Fabric JVM 3.5 and
+Databricks OpenIVM, so its artifacts are selected per target rather than replacing a shared JAR.
+
 ## Run
 
 ```bash
@@ -60,7 +78,7 @@ benchmark commit would not describe what ran, or when the benchmark repository c
 | `paired-result.json` | always: `{schema, status, failure_stage, comparison_id}` |
 
 `failure_stage` is one of `build`, `inputs`, `warmup`, `main`, `pr`, `verify` or `convert`, never free text.
-A failed run exits non-zero and writes no Parquet. `work/` next to the output holds the plan, per-commit runtime
+A failed run exits non-zero and writes no Parquet. `mount/paired/<run>.<attempt>/work/` holds the plan, per-commit runtime
 bundles and captured leg artifacts for diagnosis and is not part of what is published.
 
 ## Cleanup

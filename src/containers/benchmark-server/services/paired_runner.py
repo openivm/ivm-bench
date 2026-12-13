@@ -97,6 +97,7 @@ class PairedRunMixin:
                 role=role, build_env=self._paired_build_env(plan, role, files[role]), out_dir=bin_dir,
                 image_log=os.path.join(work, "owned-images.txt"),
             )
+            paired.verify_build_info(bin_dir, plan["roles"][role]["commit_sha"], files[role]["pins"])
             bundles[role] = paired.bundle_hashes(bin_dir)
         self._build_batch_loader()
         runtime_image = {engine: self._paired_build_runtime(plan, engine) for engine in (paired.WARMUP_ENGINE, paired.ENGINE)}

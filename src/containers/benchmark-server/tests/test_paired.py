@@ -99,6 +99,27 @@ class BundleHashesTest(unittest.TestCase):
             self.assertEqual(raised.exception.stage, "build")
             self.assertIn("openivm.duckdb_extension", str(raised.exception))
 
+    def test_compiled_revisions_must_match_the_branch_pins(self):
+        pins = {"OPENIVM_COMMIT": "a" * 40, "LPTS_COMMIT": "b" * 40, "DUCKDB_COMMIT": "c" * 40}
+        compiled = {"spark_openivm": "d" * 40, "openivm": "a" * 40, "lpts": "b" * 40, "duckdb": "c" * 40}
+
+        def record(**override):
+            return json.dumps({"commits": {key: {"requested": value, "actual": value}
+                                           for key, value in {**compiled, **override}.items()}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            info = Path(tmp, "BUILD-INFO.json")
+            info.write_text(record())
+            paired.verify_build_info(tmp, "d" * 40, pins)
+            info.write_text(record(openivm="e" * 40))
+            with self.assertRaises(paired.PairedError) as raised:
+                paired.verify_build_info(tmp, "d" * 40, pins)
+            self.assertEqual(raised.exception.stage, "build")
+            self.assertIn("openivm", str(raised.exception))
+            info.unlink()
+            with self.assertRaises(paired.PairedError):
+                paired.verify_build_info(tmp, "d" * 40, pins)
+
 
 class PlanTest(unittest.TestCase):
     def test_a_complete_plan_is_accepted_and_incomplete_identity_is_rejected(self):

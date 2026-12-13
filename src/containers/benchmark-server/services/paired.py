@@ -158,6 +158,23 @@ def bundle_hashes(bin_dir: str) -> Dict[str, str]:
     return {"spark_openivm_jar": f"sha256:{file_sha256(jar)}", "native_bundle": f"sha256:{native.hexdigest()}"}
 
 
+def verify_build_info(bin_dir: str, source_sha: str, pins_env: Dict[str, str]) -> None:
+    """The revisions the builder actually compiled must be exactly the ones this role pins."""
+    try:
+        with open(os.path.join(bin_dir, "BUILD-INFO.json"), encoding="utf-8") as handle:
+            commits = json.load(handle)["commits"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise PairedError("build", "The OpenIVM bundle has no readable build record.") from error
+    expected = {"spark_openivm": source_sha}
+    for key, (commit_key, _) in _ROLE_PINS.items():
+        if _HEX40.match(pins_env.get(commit_key, "")):
+            expected[key] = pins_env[commit_key]
+    for key, want in expected.items():
+        entry = commits.get(key) if isinstance(commits, dict) else None
+        if not isinstance(entry, dict) or entry.get("actual") != want:
+            raise PairedError("build", f"The {key} revision compiled into the OpenIVM bundle is not its pin.")
+
+
 def input_manifest(scale_factor: int, generator_revision: str, source: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "workload": "standard",
