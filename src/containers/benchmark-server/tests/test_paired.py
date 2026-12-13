@@ -72,6 +72,14 @@ class SourceManifestTest(unittest.TestCase):
             (root / "trade" / "_delta_log" / "00000000000000000000.json").write_text('{"add":3}')
             self.assertNotEqual(paired.source_manifest(tmp), baseline)
 
+    def test_a_data_file_edited_in_place_at_the_same_size_changes_the_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_delta(root, "trade", '{"add":1}', data=b"aaaa")
+            baseline = paired.source_manifest(tmp)
+            (root / "trade" / "part-0.parquet").write_bytes(b"aaab")
+            self.assertNotEqual(paired.source_manifest(tmp), baseline)
+
     def test_sources_without_a_delta_table_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(paired.PairedError) as raised:
@@ -211,6 +219,33 @@ class BuilderHashTest(unittest.TestCase):
             one = _spark_builder_source_hash(str(dockerfile), "toolchain")
             Path(tmp, "entrypoint.sh").write_text("echo two\n")
             self.assertEqual(len({before, one, _spark_builder_source_hash(str(dockerfile), "toolchain")}), 3)
+
+
+class LocalBundleTest(unittest.TestCase):
+    REPO = Path(__file__).resolve().parents[4]
+
+    def test_the_local_spark_41_engine_gets_a_bundle_of_its_own(self):
+        local = paired.spark_openivm_bundles(["spark", "spark-openivm"], "/repo")
+        self.assertEqual([bundle["out_dir"] for bundle in local], ["/repo/mount/bin/spark-openivm-4.1"])
+        self.assertEqual(local[0]["build_env"]["SCALA_BINARY_VERSION"], "2.13")
+        self.assertEqual(local[0]["build_env"]["JDK_VERSION"], "21")
+        self.assertEqual(local[0]["build_env"]["SPARK_OPENIVM_TARGET"], "spark-4.1")
+
+        shared = paired.spark_openivm_bundles(["databricks-openivm", "fabric-openivm-jvm-35"], "/repo")
+        self.assertEqual(shared, [{"role": None, "build_env": None, "out_dir": None}])
+
+        both = paired.spark_openivm_bundles(["spark-openivm", "fabric-openivm-jvm-35"], "/repo")
+        self.assertEqual(len(both), 2)
+        self.assertEqual(paired.spark_openivm_bundles(["spark", "duckdb"], "/repo"), [])
+
+    def test_each_engine_mounts_the_bundle_built_for_it(self):
+        mount = "${SPARK_OPENIVM_BIN_DIR:-../mount/bin/%s}:/opt/spark-openivm:ro"
+        local = (self.REPO / "docker" / "docker-compose.benchmark.spark-openivm.yml").read_text()
+        self.assertIn(mount % paired.LOCAL_BUNDLE_DIR, local)
+        for engine in paired.SHARED_BUNDLE_ENGINES:
+            compose = (self.REPO / "docker" / f"docker-compose.benchmark.{engine}.yml").read_text()
+            self.assertIn("../mount/bin/spark-openivm", compose)
+            self.assertNotIn(paired.LOCAL_BUNDLE_DIR, compose)
 
 
 class LivyRevisionTest(unittest.TestCase):

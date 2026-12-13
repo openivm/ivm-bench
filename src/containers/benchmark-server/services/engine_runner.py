@@ -22,7 +22,7 @@ from models.config import (
 )
 from models.result import BatchResult, EngineResult
 from services.db import DB_LOCK, get_db
-from services import runtime_info
+from services import paired, runtime_info
 from services.docker_manager import DockerManager, compute_cpu_usage_delta
 from services.storage_sync import (
     StorageMetricsError,
@@ -352,7 +352,7 @@ class EngineRunner:
         name = self._engine.name
         try:
             bin_dir = os.environ.get("SPARK_OPENIVM_BIN_DIR") or os.path.join(
-                self._config.repo_dir, "mount", "bin", "spark-openivm",
+                self._config.repo_dir, "mount", "bin", paired.LOCAL_BUNDLE_DIR,
             )
             record = runtime_info.collect(name, self._engine_mgr.built_images(), bin_dir)
             runtime_info.write(os.path.join(

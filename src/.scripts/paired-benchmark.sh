@@ -6,7 +6,7 @@
 #   bash src/.scripts/paired-benchmark.sh [run]   build, measure, convert
 #   bash src/.scripts/paired-benchmark.sh cleanup remove this attempt's Docker resources and mutable data
 #
-# The host needs bash, Docker, curl, git and jq only. Everything else runs in containers.
+# The host needs bash, Docker, curl, git, jq and flock (util-linux) only. Everything else runs in containers.
 #
 # REQUIRED (run):
 #   PAIRED_MAIN_SHA, PAIRED_PR_SHA   40-hex openivm-spark commits to compare
@@ -18,7 +18,10 @@
 #   PAIRED_PR_NUMBER / PAIRED_PR_TITLE / PAIRED_PR_BRANCH / PAIRED_MAIN_BRANCH
 #   PAIRED_WORKFLOW_NAME / PAIRED_WORKFLOW_JOB / PAIRED_JOB_URL / PAIRED_RUNNER_LABELS (comma list)
 #   PAIRED_RENDERER_SHA     renderer revision chosen before measurement, recorded as-is
-#   PAIRED_OUTPUT_DIR       output directory, absolute or relative to the checkout (default mount/paired/<run>.<attempt>)
+#   PAIRED_OUTPUT_DIR       output directory, absolute or relative to the checkout (default mount/paired/<run>.<attempt>).
+#                           It must not be mount/ or contain it, and inside mount/ only a directory below
+#                           mount/paired/ (never this attempt's work/) is accepted, because everything else
+#                           in mount/ is deleted as mutable data.
 #   PAIRED_SCALE_FACTOR     100 (qualification runs may use a smaller scale factor)
 #   PAIRED_VALIDATION       disabled (default) or digest. digest checks every materialized view against a
 #                           recompute after each OpenIVM batch, outside the timed window; for qualification
@@ -28,11 +31,14 @@
 #   <PAIRED_PR_SHA>.parquet, paired-manifest.json (only after both measured legs completed)
 #   paired-result.json      always written: {schema, status, failure_stage, comparison_id}
 # Exit code 0 means both measured legs completed and the Parquet was written. Performance
-# differences never change the exit code.
+# differences never change the exit code. Exit code 2 is a rejected invocation and 75 means another
+# paired attempt is running on this machine; both leave the output directory and mount/ untouched.
 #
 # Ownership: mount/.paired-owner names the attempt that owns the mutable mount/ data and its Docker
-# resources. cleanup is idempotent, touches only the attempt named by that marker, never removes the
-# output directory and never prunes the Docker daemon.
+# resources, and the owner holds an exclusive flock on mount/paired/.lock for as long as it runs. A run
+# that cannot take the lock exits 75; a run that takes it knows any marker left behind belongs to a
+# finished process and reclaims it. cleanup waits for the lock, is idempotent, touches only the attempt
+# named by the marker, never removes the output directory and never prunes the Docker daemon.
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -59,8 +65,47 @@ paired_dir="$mount_dir/paired/$tag"
 work_dir="$paired_dir/work"
 output_dir="${PAIRED_OUTPUT_DIR:-$paired_dir}"
 [[ "$output_dir" == /* ]] || output_dir="$repo_root/$output_dir"
+lock_file="$mount_dir/paired/.lock"
 compose_file=docker/docker-compose.benchmark-server.yml
 tools_image=node:22-bookworm
+
+# The lock outlives every cleanup of mount/ (paired/ is preserved) and is released by the kernel when the
+# holder exits, however it exits. It is held on file descriptor 9 by the running attempt.
+acquire_lock() {
+  local wait_s="$1"
+  if ! command -v flock >/dev/null 2>&1; then
+    echo 'ERROR: flock (util-linux) is required on the host.' >&2
+    return 2
+  fi
+  if ! mkdir -p "$mount_dir/paired" 2>/dev/null || ! { exec 9>>"$lock_file"; } 2>/dev/null; then
+    echo "ERROR: $lock_file cannot be opened for writing." >&2
+    return 2
+  fi
+  if (( wait_s > 0 )); then
+    flock -w "$wait_s" 9 || return 75
+  else
+    flock -n 9 || return 75
+  fi
+}
+
+# Everything in mount/ except the preserved directories is deleted as mutable data, and an attempt's
+# work/ directory is deleted by its cleanup, so results must be written elsewhere.
+validate_output_dir() {
+  local resolved mount_real
+  resolved="$(realpath -m -- "$output_dir")" && mount_real="$(realpath -m -- "$mount_dir")" || return 1
+  resolved="${resolved%/}/"
+  mount_real="${mount_real%/}/"
+  if [[ "$mount_real" == "$resolved"* ]]; then
+    echo "ERROR: PAIRED_OUTPUT_DIR $output_dir is mount/ or contains it, and cleanup deletes mount/." >&2
+    return 1
+  fi
+  if [[ "$resolved" == "$mount_real"* ]]; then
+    if [[ "$resolved" != "${mount_real}paired/"?* || "$resolved" == "${mount_real}paired/"*"/work/"* ]]; then
+      echo "ERROR: PAIRED_OUTPUT_DIR $output_dir is inside mount/, where cleanup deletes it; use a directory outside mount/ or below mount/paired/ (not a work/ directory)." >&2
+      return 1
+    fi
+  fi
+}
 
 # Mutable data written by containers is owned by root or nobody, so it is removed from inside a container.
 remove_mutable_data() {
@@ -111,6 +156,17 @@ cleanup_attempt() {
 }
 
 if [[ "$command" == cleanup ]]; then
+  # Only the attempt that owns the marker may be cleaned, and only once its process has released the lock.
+  if [[ -f "$marker" && "$(jq -r '"\(.run // "").\(.attempt // "")"' "$marker" 2>/dev/null || true)" == "$tag" ]]; then
+    lock_status=0
+    acquire_lock 120 || lock_status=$?
+    if (( lock_status == 75 )); then
+      echo "ERROR: a paired attempt still holds $lock_file; refusing to clean up under a live run." >&2
+      exit 1
+    elif (( lock_status != 0 )); then
+      exit 1
+    fi
+  fi
   cleanup_attempt
   exit
 fi
@@ -128,6 +184,7 @@ if [[ ! "$PAIRED_MAIN_SHA" =~ $sha_pattern || ! "$PAIRED_PR_SHA" =~ $sha_pattern
   echo 'ERROR: A commit, repository, scale factor, PR number or validation mode is not valid.' >&2
   exit 2
 fi
+validate_output_dir || exit 2
 
 current_stage=build
 result_written=0
@@ -167,6 +224,7 @@ finish() {
 }
 
 claim_mount() {
+  # The caller holds the lock, so a marker that is still here belongs to a process that has exited.
   if [[ -f "$marker" ]]; then
     local stale_run stale_attempt stale_ivm
     stale_run="$(jq -r '.run // empty' "$marker" 2>/dev/null || true)"
@@ -302,6 +360,14 @@ await_server() {
 }
 
 run_paired() {
+  # Refuse before anything is written or any exit trap exists: finish() would clean up the live attempt.
+  local lock_status=0
+  acquire_lock 0 || lock_status=$?
+  if (( lock_status == 75 )); then
+    echo "ERROR: another paired benchmark attempt is running on this machine ($lock_file is held)." >&2
+  fi
+  (( lock_status == 0 )) || exit "$lock_status"
+
   trap finish EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM

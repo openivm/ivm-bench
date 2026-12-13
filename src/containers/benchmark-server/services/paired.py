@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 PLAN_SCHEMA = "ivmbench.paired-plan/1"
@@ -50,6 +51,25 @@ _VERSIONS = {"SPARK_VERSION": "spark", "SCALA_VERSION": "scala", "JDK_VERSION": 
 
 NATIVE_FILES = ("duckdb", "openivm.duckdb_extension")
 JAR_FILE = "openivm-extension.jar"
+
+# The local spark-openivm engine runs Spark 4.1 / Scala 2.13 / JDK 21, so its extension is built for that
+# target into a bundle of its own. The default bundle stays Spark 3.5 for the Fabric and Databricks engines.
+LOCAL_BUNDLE_DIR = "spark-openivm-4.1"
+LOCAL_BUILD_ENV = {"SPARK_OPENIVM_TARGET": "spark-4.1", "SCALA_BINARY_VERSION": "2.13", "JDK_VERSION": "21"}
+SHARED_BUNDLE_ENGINES = ("fabric-openivm-jvm-35", "databricks-openivm")
+
+
+def spark_openivm_bundles(engines: List[str], repo_dir: str) -> List[Dict[str, Any]]:
+    """The OpenIVM bundles an ordinary run builds: role, build arguments and output directory of each."""
+    bundles: List[Dict[str, Any]] = []
+    if ENGINE in engines:
+        bundles.append({
+            "role": "spark41", "build_env": dict(LOCAL_BUILD_ENV),
+            "out_dir": os.path.join(repo_dir, "mount", "bin", LOCAL_BUNDLE_DIR),
+        })
+    if any(engine in engines for engine in SHARED_BUNDLE_ENGINES):
+        bundles.append({"role": None, "build_env": None, "out_dir": None})
+    return bundles
 
 
 class PairedError(RuntimeError):
@@ -129,29 +149,28 @@ def file_sha256(path: str) -> str:
 
 
 def source_manifest(delta_dir: str) -> Dict[str, Any]:
-    """Identify the read-only Delta sources.
+    """Identify the read-only Delta sources by the path, size and SHA-256 of every file.
 
-    Every file contributes its path and size and every Delta transaction log its content;
-    data files are immutable and content-addressed by those logs. ``staging*`` directories are
-    mutable per-leg state and are excluded.
+    Contents are hashed, not just names and sizes, so an in-place edit of a data file is
+    detected. ``staging*`` directories are mutable per-leg state and are excluded.
     """
-    digest = hashlib.sha256()
+    paths: List[str] = []
     tables = 0
     for root, dirs, files in os.walk(delta_dir):
         if os.path.samefile(root, delta_dir):
             dirs[:] = [name for name in dirs if not name.startswith("staging")]
         dirs.sort()
-        in_log = os.path.basename(root) == "_delta_log"
-        if in_log:
+        if os.path.basename(root) == "_delta_log":
             tables += 1
-        for name in sorted(files):
-            path = os.path.join(root, name)
-            relative = os.path.relpath(path, delta_dir).replace(os.sep, "/")
-            digest.update(f"{relative}\t{os.path.getsize(path)}\n".encode("utf-8"))
-            if in_log and name.endswith(".json"):
-                digest.update(file_sha256(path).encode("ascii"))
+        paths.extend(os.path.join(root, name) for name in sorted(files))
     if not tables:
         raise PairedError("inputs", "No Delta tables were found in the generated sources.")
+    with ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 1) * 2)) as pool:
+        hashes = list(pool.map(file_sha256, paths))
+    digest = hashlib.sha256()
+    for path, content in zip(paths, hashes):
+        relative = os.path.relpath(path, delta_dir).replace(os.sep, "/")
+        digest.update(f"{relative}\t{os.path.getsize(path)}\t{content}\n".encode("utf-8"))
     return {"manifest_sha256": f"sha256:{digest.hexdigest()}", "delta_table_count": tables}
 
 

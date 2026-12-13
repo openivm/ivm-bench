@@ -49,3 +49,8 @@ Spark/Fabric image directly with Docker Compose, prepare the same toolchain firs
 docker compose -f docker/docker-compose.duckdb-openivm-build.yml build duckdb-openivm-toolchain
 docker compose -f docker/docker-compose.spark-openivm-build.yml build
 ```
+
+That command builds the default Spark 3.5 / Scala 2.12 / JDK 17 bundle used by the Fabric and Databricks engines. The
+local Spark OpenIVM engine runs Spark 4.1, so the harness builds its bundle with
+`SPARK_OPENIVM_TARGET=spark-4.1 SCALA_BINARY_VERSION=2.13 JDK_VERSION=21` into `mount/bin/spark-openivm-4.1/`
+(`SPARK_OPENIVM_OUT_DIR`); mixing the two bundles fails at class loading.

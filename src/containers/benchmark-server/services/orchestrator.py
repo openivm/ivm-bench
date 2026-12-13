@@ -23,7 +23,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from models.config import BenchmarkConfig, is_cloud_engine
 from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, BenchmarkResult, EngineResult
-from services import oat_runner
+from services import oat_runner, paired
 from services.source_row_counts import (
     collect_source_row_counts, load_generation_manifest, validate_against_manifest,
 )
@@ -444,6 +444,7 @@ class Orchestrator(PairedRunMixin):
             f"mount/results/{sf}/dbt-server",
             f"mount/bin/duckdb-openivm",
             f"mount/bin/spark-openivm",
+            f"mount/bin/{paired.LOCAL_BUNDLE_DIR}",
         ])
         dirs.append(f"mount/datagen-cache/{sf}/digen")
         for d in dirs:
@@ -514,8 +515,9 @@ class Orchestrator(PairedRunMixin):
         # duckdb-openivm would skip the build it depends on.
         if "duckdb-openivm" in self._config.engines or compiler_bench or cost_model_bench:
             callables.append(self._run_duckdb_openivm_build)
-        if set(self._config.engines) & {"spark-openivm", "fabric-openivm-jvm-35", "databricks-openivm"}:
-            callables.append(self._run_spark_openivm_build)
+        bundles = paired.spark_openivm_bundles(self._config.engines, self._config.repo_dir)
+        if bundles:
+            callables.append(lambda: [self._run_spark_openivm_build(**bundle) for bundle in bundles])
         if compiler_bench:
             callables.append(self._run_lpts_build)
 

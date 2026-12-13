@@ -118,7 +118,7 @@ SPARK_OPENIVM_DIR=/opt/spark-openivm
 for artifact in openivm-extension.jar openivm.duckdb_extension duckdb libstdc++.so.6 libgcc_s.so.1; do
   if [[ ! -f "${SPARK_OPENIVM_DIR}/${artifact}" ]]; then
     echo "FATAL: missing required artifact ${SPARK_OPENIVM_DIR}/${artifact}" >&2
-    echo "       (built by spark-openivm-build; bind-mount mount/bin/spark-openivm/)" >&2
+    echo "       (built by spark-openivm-build; bind-mount mount/bin/spark-openivm-4.1/)" >&2
     exit 1
   fi
 done

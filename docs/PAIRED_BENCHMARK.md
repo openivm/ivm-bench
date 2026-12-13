@@ -10,7 +10,7 @@ other on the same machine, and writes one Parquet snapshot containing exactly th
 Spark OpenIVM runs. It exists so a pull request can be compared with `main` on the same benchmark,
 hardware and inputs. Timing differences never change the exit code; reporting them is the caller's job.
 
-The host needs bash, Docker, curl, git and jq. Everything else runs in containers, and the harness must be
+The host needs bash, Docker, curl, git, jq and flock (util-linux). Everything else runs in containers, and the harness must be
 started from a clean checkout of ivm-bench.
 
 ## What is measured
@@ -27,8 +27,9 @@ started from a clean checkout of ivm-bench.
 | Validation | not run at SF100; the Parquet records `validation_mode=disabled`, `validation_status=not_run` (`PAIRED_VALIDATION=digest` is qualification-only) |
 
 Each leg starts from fresh mutable engine state and reads the same verified, read-only TPC-DI inputs, which are
-generated once per run. Both runtime bundles are built before any timed work, and their hashes are checked again
-immediately before each leg.
+generated once per run. The inputs are identified by the path, size and SHA-256 of every file under the Delta source
+directory (`staging*` excluded), not by names and sizes alone, and that identity is checked again before each leg.
+Both runtime bundles are built before any timed work, and their hashes are checked again immediately before each leg.
 
 ## Runtime and per-commit build
 
@@ -46,7 +47,10 @@ those revisions, so two commits with different pins never share an image or an o
 writes `BUILD-INFO.json` (requested and actual revisions and the SHA-256 of each artifact) last, and the run fails
 before any timed work if an actual revision differs from the pin. Each leg mounts only its own bundle read-only, and
 the bundle hashes are verified immediately before the leg starts. The builder serves Spark, Fabric JVM 3.5 and
-Databricks OpenIVM, so its artifacts are selected per target rather than replacing a shared JAR.
+Databricks OpenIVM, so its artifacts are selected per target rather than replacing a shared JAR. An ordinary run of
+the local `spark-openivm` engine builds its Spark 4.1 bundle (Scala 2.13, JDK 21) into `mount/bin/spark-openivm-4.1/`,
+because the local image runs Spark 4.1; the default `mount/bin/spark-openivm/` stays the Spark 3.5 bundle for the Fabric
+and Databricks engines.
 
 ## Run
 
@@ -89,7 +93,11 @@ benchmark commit would not describe what ran, or when the benchmark repository c
 
 ## Output
 
-`$PAIRED_OUTPUT_DIR` defaults to `mount/paired/<run>.<attempt>/`.
+`$PAIRED_OUTPUT_DIR` defaults to `mount/paired/<run>.<attempt>/`. Cleanup deletes everything in `mount/` except
+`benchmark-state/`, `oat-state/`, `paired/` and the owner marker, and removes this attempt's `paired/<run>.<attempt>/work/`,
+so the run refuses (exit 2, before writing anything) an output directory that is `mount/` or contains it, that is inside
+`mount/` but not strictly below `mount/paired/`, or that is a `work/` directory. A directory outside `mount/` is the
+usual choice in CI.
 
 | File | Written |
 |---|---|
@@ -104,11 +112,14 @@ bundles and captured leg artifacts for diagnosis and is not part of what is publ
 ## Cleanup
 
 `paired-benchmark.sh cleanup` needs only `PAIRED_RUN_ID` and `PAIRED_RUN_ATTEMPT`. The run writes `mount/.paired-owner`
-naming the attempt that owns the mutable `mount/` data and its Docker resources. Cleanup removes those compose
+naming the attempt that owns the mutable `mount/` data and its Docker resources, and holds an exclusive `flock` on
+`mount/paired/.lock` for as long as it runs. A second run on the same checkout fails at once with exit 75 without
+writing or cleaning anything. Because the holder owns the lock, a marker found by a run that has the lock belongs to an
+exited process, and the run first reclaims its leftovers. Cleanup removes those compose
 projects (by their run label, never with a daemon-wide prune), the runtime images the attempt built and the mutable
-mount data, then the marker. It does nothing for a marker owned by another attempt and never touches the output
-directory. The run installs the same cleanup on exit, interrupt and termination, and a new run first reclaims
-the leftovers of a stale marker.
+mount data, then the marker. It does nothing for a marker owned by another attempt, waits up to two minutes for the
+lock of its own attempt and refuses to clean up under a live run, and never touches the output
+directory. The run installs the same cleanup on exit, interrupt and termination.
 
 ## Parquet contract
 
