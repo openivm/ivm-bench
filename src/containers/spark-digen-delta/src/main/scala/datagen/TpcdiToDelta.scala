@@ -85,6 +85,18 @@ object TpcdiToDelta {
   private def sourceExists(path: String): Boolean =
     new File(path).exists()
 
+  // Spark 4's native XML reader no longer emits the empty `_VALUE` text field that spark-xml did; keep the table schema stable.
+  private def withLegacyValueTag(df: DataFrame): DataFrame = {
+    val customer = df.schema("Customer").dataType.asInstanceOf[StructType]
+    if (customer.fieldNames.contains("_VALUE")) df
+    else df.withColumn(
+      "Customer",
+      col("Customer")
+        .withField("Account", col("Customer.Account").withField("_VALUE", lit(null).cast(StringType)))
+        .withField("_VALUE", lit(null).cast(StringType))
+    )
+  }
+
   def main(args: Array[String]): Unit = {
     val repeated = sys.env.getOrElse("REPEATED_REFRESH", "0") == "1"
     val horizon = sys.env.getOrElse("DIGEN_INCREMENTAL_BATCHES", "2").toInt
@@ -137,6 +149,7 @@ object TpcdiToDelta {
       .master("local[*]")
       .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .config("spark.sql.ansi.enabled", "false") // Spark 4 defaults to ANSI; keep the 3.5 cast semantics
     if (iceberg) {
       sparkBuilder
         .config("spark.sql.catalog.ivm", "org.apache.iceberg.spark.SparkCatalog")
@@ -600,10 +613,10 @@ object TpcdiToDelta {
       .add("lcl_tx_id", StringType)
       .add("nat_tx_id", StringType)
 
-    lazy val customerActions = spark.read
+    lazy val customerActions = withLegacyValueTag(spark.read
       .format("xml")
       .option("rowTag", "TPCDI:Action")
-      .load(s"$digenPath/Batch1/CustomerMgmt.xml")
+      .load(s"$digenPath/Batch1/CustomerMgmt.xml"))
       .withColumn("action_ts", to_timestamp(col("_ActionTS")))
 
     if (augmented) {
