@@ -85,7 +85,7 @@ object TpcdiToDelta {
   private def sourceExists(path: String): Boolean =
     new File(path).exists()
 
-  // Spark 4's native XML reader no longer emits the empty `_VALUE` text field that spark-xml did; keep the table schema stable.
+  // Spark 4's native XML reader emits no empty `_VALUE` text field, unlike spark-xml; re-add it so the table schema stays stable.
   private def withLegacyValueTag(df: DataFrame): DataFrame = {
     val customer = df.schema("Customer").dataType.asInstanceOf[StructType]
     if (customer.fieldNames.contains("_VALUE")) df
@@ -616,6 +616,8 @@ object TpcdiToDelta {
     lazy val customerActions = withLegacyValueTag(spark.read
       .format("xml")
       .option("rowTag", "TPCDI:Action")
+      // Native XML trims values by default; spark-xml kept the surrounding whitespace.
+      .option("ignoreSurroundingSpaces", "false")
       .load(s"$digenPath/Batch1/CustomerMgmt.xml"))
       .withColumn("action_ts", to_timestamp(col("_ActionTS")))
 
