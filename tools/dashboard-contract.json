@@ -16,7 +16,7 @@
       "source_pins_json": "STRING", "source_pin_repos_json": "STRING", "artifact_hashes_json": "STRING",
       "engine_config_json": "STRING", "input_manifest_json": "STRING", "input_id": "STRING",
       "config_id": "STRING", "validation_mode": "STRING", "validation_status": "STRING",
-      "protocol_json": "STRING", "renderer_commit_sha": "STRING"
+      "protocol_json": "STRING", "renderer_commit_sha": "STRING", "engine_runtime_json": "STRING"
     },
     "engine_batch": { "error_message": "STRING" }
   },

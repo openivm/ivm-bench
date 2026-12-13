@@ -30,14 +30,17 @@ from services.source_row_counts import (
 from services.db import DB_LOCK, get_db
 from services.docker_manager import DockerManager
 from services.engine_runner import EngineRunner, OpenIvmValidationError
+from services.paired_runner import PairedRunMixin
 from services.resource_calc import compute_engine_configs
 
 logger = logging.getLogger(__name__)
 OPENIVM_TOOLCHAIN_IMAGE = "duckdb-openivm-toolchain:ubuntu22.04-gcc13"
 
 
-def _spark_builder_source_hash(dockerfile: str, toolchain_id: str) -> str:
-    """Key the builder on its sources and the native toolchain image."""
+def _spark_builder_source_hash(
+    dockerfile: str, toolchain_id: str, revisions: Optional[Dict[str, str]] = None,
+) -> str:
+    """Key the builder on its sources, the native toolchain image and any explicitly selected revisions."""
     digest = hashlib.sha256(toolchain_id.encode("utf-8"))
     with open(dockerfile, "rb") as f:
         digest.update(f.read())
@@ -48,6 +51,8 @@ def _spark_builder_source_hash(dockerfile: str, toolchain_id: str) -> str:
             digest.update(name.encode("utf-8"))
             with open(os.path.join(patches, name), "rb") as f:
                 digest.update(f.read())
+    if revisions:
+        digest.update(json.dumps(revisions, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -100,7 +105,7 @@ def _average_compute_metrics(batch_extras: List[dict]) -> dict:
     return result
 
 
-class Orchestrator:
+class Orchestrator(PairedRunMixin):
     """
     Orchestrates the full benchmark pipeline:
       Phase 1: Data generation + DuckDB-OpenIVM build (parallel)
@@ -218,6 +223,7 @@ class Orchestrator:
             self._oat_per_exp_dicts = []
             self._oat_fatal_validation_error = None
             self._benchmark_id = None
+            self._paired_plan = None
 
             if not os.path.exists(experiments_file):
                 self._running = False
@@ -284,9 +290,12 @@ class Orchestrator:
             conn.close()
 
     def _run(self) -> None:
-        """Entry point for the OAT sweep thread."""
+        """Entry point for the benchmark thread: a paired comparison or an OAT sweep."""
         try:
-            self._run_oat()
+            if self._paired_plan:
+                self._run_paired()
+            else:
+                self._run_oat()
         finally:
             self._running = False
             self._log_queue.put("__DONE__")
@@ -394,7 +403,7 @@ class Orchestrator:
             # Always preserve oat-state/ — the OAT runner writes artifacts there
             # BEFORE this method runs (we create the directory + inputs.json
             # eagerly so even a crash leaves a trace).
-            preserve = {"benchmark-state", "oat-state"}
+            preserve = {"benchmark-state", "oat-state", "paired", ".paired-owner"}
             if preserve_raw:
                 preserve.update({"raw", "bin"})
                 self.emit("=== Cleaning mount/ (preserving benchmark-state/, oat-state/, raw/, bin/) ===")
@@ -897,29 +906,53 @@ class Orchestrator:
             )
         self.emit("=== compiler-bench prep: Complete ===")
 
-    def _run_spark_openivm_build(self) -> None:
+    def _run_spark_openivm_build(
+        self,
+        role: Optional[str] = None,
+        build_env: Optional[Dict[str, str]] = None,
+        out_dir: Optional[str] = None,
+        image_log: Optional[str] = None,
+    ) -> str:
         """Build the spark-openivm assembly jar + duckdb extension + CLI (idempotent).
 
-        Reuse the builder image when its source and toolchain hash matches.
+        Reuse the builder image when its source, toolchain and selected revisions hash matches.
+        ``build_env`` selects explicit Spark and native revisions and ``out_dir`` receives that
+        bundle, so branches built side by side never share an image tag or an output directory.
+        ``image_log`` receives the builder image reference before it is built so the caller can
+        remove exactly the images it created. Returns the directory holding the bundle.
         """
-        self.emit("  [spark-openivm-build] Building")
+        label = f"spark-openivm-build{f'/{role}' if role else ''}"
+        self.emit(f"  [{label}] Building")
         repo = self._config.repo_dir
         dockerfile = os.path.join(
             repo, "src/containers/spark-openivm-build/Dockerfile"
         )
-        with self._heartbeat("spark-openivm-build/toolchain"):
+        with self._heartbeat(f"{label}/toolchain"):
             toolchain_id = self._openivm_toolchain_id()
-        dockerfile_hash = _spark_builder_source_hash(dockerfile, toolchain_id)
+        dockerfile_hash = _spark_builder_source_hash(dockerfile, toolchain_id, build_env)
+        tag = dockerfile_hash[:16] if build_env else "latest"
+        image = f"spark-openivm-build-spark-openivm-builder:{tag}"
+        if image_log:
+            with open(image_log, "a", encoding="utf-8") as handle:
+                handle.write(image + "\n")
+        bin_dir = out_dir or os.path.join(repo, "mount", "bin", "spark-openivm")
+        if out_dir:
+            shutil.rmtree(bin_dir, ignore_errors=True)
+            os.makedirs(bin_dir, exist_ok=True)
         mgr = DockerManager(
             os.path.join(repo, "docker/docker-compose.spark-openivm-build.yml"),
-            project_name="spark-openivm-build",
-            env={"SPARK_OPENIVM_DOCKERFILE_HASH": dockerfile_hash},
+            project_name=f"spark-openivm-build-{role}" if role else "spark-openivm-build",
+            env={
+                **(build_env or {}),
+                "SPARK_OPENIVM_DOCKERFILE_HASH": dockerfile_hash,
+                "SPARK_OPENIVM_BUILDER_TAG": tag,
+                "SPARK_OPENIVM_OUT_DIR": bin_dir,
+            },
             cwd=repo,
         )
         image_hash = subprocess.run(
             [
-                "docker", "image", "inspect",
-                "spark-openivm-build-spark-openivm-builder:latest",
+                "docker", "image", "inspect", image,
                 "--format", "{{ index .Config.Labels \"org.openivm.spark.dockerfile_hash\" }}",
             ],
             capture_output=True,
@@ -928,16 +961,16 @@ class Orchestrator:
         )
         if image_hash.returncode != 0 or image_hash.stdout.strip() != dockerfile_hash:
             self.emit(
-                "  [spark-openivm-build] Cold cache: compiling DuckDB+OpenIVM "
+                f"  [{label}] Cold cache: compiling DuckDB+OpenIVM "
                 "and sbt-assembling spark extension from source (~10 min)"
             )
-            with self._heartbeat("spark-openivm-build/build"):
+            with self._heartbeat(f"{label}/build"):
                 mgr.build()
         else:
             self.emit(
-                f"  [spark-openivm-build] Reusing image (dockerfile {dockerfile_hash[:7]})"
+                f"  [{label}] Reusing image (dockerfile {dockerfile_hash[:7]})"
             )
-        with self._heartbeat("spark-openivm-build/run"):
+        with self._heartbeat(f"{label}/run"):
             mgr.up(
                 services=["spark-openivm-builder"],
                 detach=False,
@@ -947,7 +980,6 @@ class Orchestrator:
             )
         mgr.down()
 
-        bin_dir = os.path.join(repo, "mount", "bin", "spark-openivm")
         for f in ("openivm-extension.jar", "openivm.duckdb_extension", "duckdb"):
             path = os.path.join(bin_dir, f)
             if not os.path.exists(path):
@@ -955,7 +987,8 @@ class Orchestrator:
                     f"spark-openivm artifact missing at {path}"
                 )
 
-        self.emit("  [spark-openivm-build] Complete")
+        self.emit(f"  [{label}] Complete")
+        return bin_dir
 
     def _build_batch_loader(self) -> None:
         """Build the batch-loader image."""

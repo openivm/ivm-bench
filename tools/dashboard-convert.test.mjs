@@ -105,3 +105,54 @@ test('exports real failure causes without secrets, and keeps prior successful ba
   assert.throws(() => publicError('out of memory', 'build'), /execution-stage/);
   assert.equal(publicError('Connection refused https://private/?sig=SECRET', 'startup'), 'startup: Connection refused.');
 });
+
+test('ordinary runs carry per-engine runtime, validation and job context, and drop anything outside the allowlists', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dashboard-runtime-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (name, value) => {
+    const path = join(root, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, typeof value === 'string' ? value : JSON.stringify(value));
+  };
+  const names = ['spark', 'spark-openivm', 'duckdb'];
+  const durations = [2, 3, 4];
+  write('ci-results/engine-coverage.json', { passed: true, experiments: [{
+    batch_count: 3, params: { scale_factor: 10, workload: 'standard' },
+    engines: Object.fromEntries(names.map(engine => [engine, {
+      passed: true, status: 'completed', durations_s: durations, batch_statuses: ['completed', 'completed', 'completed'],
+    }])),
+  }] });
+  write('mount/oat-state/latest/outputs.json', {});
+  write('mount/oat-state/latest/exp-000/outputs.json', {
+    status: 'completed', scale_factor: 10, engines: Object.fromEntries(names.map(engine => [engine, {
+      status: 'completed', batches: durations.map((duration_s, i) => ({ batch_num: i + 1, status: 'completed', duration_s })),
+    }])),
+    inputs: { workload: 'standard', schedule: 'serial', spark_tunables: { dbt_threads: 4 },
+      feature_flags: { openivm_validate: true, storage_metrics: true, openivm_profile_refresh: true, openivm_query_log: false } },
+  });
+  const dbt = 'mount/results/10/dbt-server';
+  for (const n of [1, 2, 3]) write(`${dbt}/validation-spark-openivm-batch${n}.json`, { status: 'passed', models_checked: 49 });
+  write(`${dbt}/runtime-spark-openivm.json`, {
+    schema: 'ivmbench.engine-runtime/1', engine: 'spark-openivm', versions: { spark: '4.1.0', secret: 'x', java: 'bad value' },
+    artifact_hashes: { runtime_image: `sha256:${'1'.repeat(64)}`, native_bundle: 'not-a-hash', other: `sha256:${'2'.repeat(64)}` },
+  });
+  write(`${dbt}/runtime-spark.json`, 'not json');
+  const identity = {
+    commit_sha: 'c'.repeat(40), committed_at: '2026-12-01T08:00:00Z', workflow: 'GCI',
+    job_url: 'https://github.com/openivm/ivm-bench/actions/runs/7/job/9', runner_labels: ['self-hosted', 'ivm-bench-azure', 'bad label!'],
+  };
+  const { run } = convert(root, identity).rows;
+  assert.deepEqual([run[0].workflow, run[0].job_url, run[0].runner_labels_json],
+    ['GCI', identity.job_url, '["self-hosted","ivm-bench-azure"]']);
+  const runtime = JSON.parse(run[0].engine_runtime_json);
+  assert.deepEqual(runtime['spark-openivm'], {
+    artifact_hashes: { runtime_image: `sha256:${'1'.repeat(64)}` }, versions: { spark: '4.1.0' },
+    config: { dbt_threads: 4, openivm_profile_refresh: true, openivm_query_log: false, openivm_validate: true, schedule: 'serial', storage_metrics: true },
+    validation: { mode: 'digest', status: 'passed' },
+  });
+  assert.deepEqual(runtime.spark.validation, { mode: 'not_applicable', status: 'not_applicable' });
+  assert.equal(runtime.spark.versions, undefined);
+  assert.equal(run[0].input_id ?? null, null);
+  const loose = convert(root, { ...identity, job_url: 'https://evil.example/x', runner_labels: 'self-hosted', workflow: 'a\nb' }).rows.run[0];
+  assert.deepEqual([loose.workflow, loose.job_url, loose.runner_labels_json], [null, null, null]);
+});

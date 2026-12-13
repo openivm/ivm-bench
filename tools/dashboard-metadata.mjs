@@ -86,6 +86,28 @@ export const engineVersions = value => nonEmpty(pick(value, versionKeys, entry =
 export const engineConfig = value => nonEmpty(pick(value, configKeys, entry =>
   typeof entry === 'boolean' || Number.isSafeInteger(entry) ? entry : match(entry, configString)));
 
+export const validationStates = {
+  disabled: ['not_run'], digest: ['passed', 'failed', 'not_run'], exact: ['passed', 'failed', 'not_run'],
+  not_applicable: ['not_applicable'],
+};
+
+// Ordinary files hold several engines per run, so what was observed for each engine is kept under its own id.
+export function engineRuntime(value) {
+  const entries = Object.entries(plain(value)).sort(([a], [b]) => a.localeCompare(b)).flatMap(([engine, raw]) => {
+    if (!/^[a-z0-9-]{1,64}$/.test(engine)) return [];
+    const validation = plain(raw?.validation);
+    const entry = {
+      versions: engineVersions(raw?.versions), artifact_hashes: artifactHashes(raw?.artifact_hashes),
+      config: engineConfig(raw?.config),
+      validation: validationStates[validation.mode]?.includes(validation.status)
+        ? { mode: validation.mode, status: validation.status } : null,
+    };
+    const present = Object.fromEntries(Object.entries(entry).filter(([, v]) => v));
+    return Object.keys(present).length ? [[engine, present]] : [];
+  });
+  return entries.length ? canonical(Object.fromEntries(entries)) : null;
+}
+
 export function inputManifest(value) {
   const source = plain(value);
   const percentages = plain(source.batch_insert_pct);

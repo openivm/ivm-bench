@@ -128,9 +128,9 @@ export function convertPaired(dir) {
   return { snapshots, workload: validated.workload, comparison_id: context.comparison_id, ...validated };
 }
 
-export function writePairedSnapshot(dir, { dataset = 'ci', generatedAt = new Date().toISOString(), output } = {}) {
+export function writePairedSnapshot(dir, { dataset = 'ci', generatedAt = new Date().toISOString(), output, outputDir = dir } = {}) {
   const paired = convertPaired(dir);
-  const file = output ?? join(dir, `${paired.snapshots[1].run[0].commit_sha}.parquet`);
+  const file = output ?? join(outputDir, `${paired.snapshots[1].run[0].commit_sha}.parquet`);
   writeDashboard(file, paired.snapshots, {
     dataset, generatedAt, workload: paired.workload, retention: pairedRetentionDays,
     kind: 'paired-comparison', comparisonId: paired.comparison_id,
@@ -154,9 +154,9 @@ export function writePairedSnapshot(dir, { dataset = 'ci', generatedAt = new Dat
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [dir] = process.argv.slice(2);
-    if (!dir) throw new Error('Usage: dashboard-paired-convert.mjs <paired output dir>');
-    console.log(JSON.stringify(writePairedSnapshot(dir)));
+    const [dir, outputDir] = process.argv.slice(2);
+    if (!dir) throw new Error('Usage: dashboard-paired-convert.mjs <paired work dir> [output dir]');
+    console.log(JSON.stringify(writePairedSnapshot(dir, { outputDir: outputDir ?? dir })));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

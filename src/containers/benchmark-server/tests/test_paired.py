@@ -1,0 +1,157 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+BENCHMARK_SERVER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BENCHMARK_SERVER))
+
+from services import paired  # noqa: E402
+from services.orchestrator import _spark_builder_source_hash  # noqa: E402
+
+MAIN_SHA = "a" * 40
+PR_SHA = "b" * 40
+PINS_MAIN = {
+    "OPENIVM_COMMIT": "1" * 40, "OPENIVM_REPO": "https://github.com/openivm/openivm.git",
+    "LPTS_COMMIT": "2" * 40, "LPTS_REPO": "https://github.com/cwida/lpts.git",
+    "DUCKDB_COMMIT": "3" * 40,
+}
+PINS_PR = {**PINS_MAIN, "OPENIVM_COMMIT": "4" * 40, "LPTS_COMMIT": "not-a-commit"}
+
+
+def make_plan(root: str) -> dict:
+    return {
+        "schema": paired.PLAN_SCHEMA, "run_id": "123456789", "run_attempt": 2, "scale_factor": 100,
+        "source_repo": "openivm/openivm-spark", "benchmark": {"repo": "openivm/ivm-bench", "commit_sha": "c" * 40},
+        "output_dir": f"{root}/out", "work_dir": f"{root}/work",
+        "roles": {
+            "main": {"commit_sha": MAIN_SHA, "source_dir": f"{root}/main", "branch": "main", "pr_number": None},
+            "pr": {"commit_sha": PR_SHA, "source_dir": f"{root}/pr", "branch": "feature", "pr_number": 7, "subject": "Faster"},
+        },
+    }
+
+
+def write_delta(root: Path, table: str, log: str, data: bytes = b"x") -> None:
+    (root / table / "_delta_log").mkdir(parents=True, exist_ok=True)
+    (root / table / "_delta_log" / "00000000000000000000.json").write_text(log)
+    (root / table / "part-0.parquet").write_bytes(data)
+
+
+class RolePinsTest(unittest.TestCase):
+    def test_each_branch_keeps_its_own_native_pins_and_the_shared_benchmark_pins(self):
+        bench = {"tpcdi_generator": "5" * 40, "livy": "6" * 40}
+        main_pins, main_repos = paired.role_pins(MAIN_SHA, "openivm/openivm-spark", PINS_MAIN, bench)
+        pr_pins, pr_repos = paired.role_pins(PR_SHA, "openivm/openivm-spark", PINS_PR, bench)
+
+        self.assertEqual(main_pins["openivm"], "1" * 40)
+        self.assertEqual(pr_pins["openivm"], "4" * 40)
+        self.assertEqual(main_pins["openivm_spark"], MAIN_SHA)
+        self.assertEqual(pr_pins["openivm_spark"], PR_SHA)
+        self.assertEqual(main_repos["lpts"], "cwida/lpts")
+        self.assertEqual(main_repos["duckdb"], "duckdb/duckdb")
+        self.assertEqual(main_pins["tpcdi_generator"], pr_pins["tpcdi_generator"])
+        self.assertEqual(main_repos["livy"], "apache/livy")
+        self.assertNotIn("lpts", pr_pins, "a pin that is not a commit must stay unavailable")
+        self.assertNotIn("lpts", pr_repos)
+
+
+class SourceManifestTest(unittest.TestCase):
+    def test_manifest_follows_delta_logs_and_ignores_per_leg_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_delta(root, "trade", '{"add":1}')
+            write_delta(root, "account", '{"add":2}')
+            baseline = paired.source_manifest(tmp)
+            self.assertEqual(baseline["delta_table_count"], 2)
+
+            write_delta(root / "staging_batch1", "trade", '{"add":9}')
+            self.assertEqual(paired.source_manifest(tmp), baseline)
+
+            (root / "trade" / "_delta_log" / "00000000000000000000.json").write_text('{"add":3}')
+            self.assertNotEqual(paired.source_manifest(tmp), baseline)
+
+    def test_sources_without_a_delta_table_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(paired.PairedError) as raised:
+                paired.source_manifest(tmp)
+            self.assertEqual(raised.exception.stage, "inputs")
+
+
+class BundleHashesTest(unittest.TestCase):
+    def test_bundle_changes_when_any_native_file_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (paired.JAR_FILE, *paired.NATIVE_FILES):
+                (root / name).write_bytes(name.encode())
+            first = paired.bundle_hashes(tmp)
+            (root / "duckdb").write_bytes(b"other")
+            second = paired.bundle_hashes(tmp)
+            self.assertEqual(first["spark_openivm_jar"], second["spark_openivm_jar"])
+            self.assertNotEqual(first["native_bundle"], second["native_bundle"])
+
+    def test_missing_artifacts_fail_the_build_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, paired.JAR_FILE).write_bytes(b"jar")
+            with self.assertRaises(paired.PairedError) as raised:
+                paired.bundle_hashes(tmp)
+            self.assertEqual(raised.exception.stage, "build")
+            self.assertIn("openivm.duckdb_extension", str(raised.exception))
+
+
+class PlanTest(unittest.TestCase):
+    def test_a_complete_plan_is_accepted_and_incomplete_identity_is_rejected(self):
+        plan = make_plan("/mnt/paired")
+        self.assertIs(paired.validate_plan(plan), plan)
+
+        for mutate in (
+            lambda p: p["benchmark"].update(repo=None),
+            lambda p: p["roles"]["pr"].update(commit_sha="HEAD"),
+            lambda p: p.update(run_attempt=0),
+            lambda p: p["roles"]["main"].update(source_dir="relative/main"),
+        ):
+            broken = make_plan("/mnt/paired")
+            mutate(broken)
+            with self.assertRaises(paired.PairedError):
+                paired.validate_plan(broken)
+
+    def test_context_records_honest_validation_and_only_known_role_facts(self):
+        plan = make_plan("/mnt/paired")
+        specs = {role: {"pins": {"openivm_spark": plan["roles"][role]["commit_sha"]}, "pin_repos": {}, "engine_versions": {}}
+                 for role in paired.ROLES}
+        context = paired.build_context(plan, specs, {"scale_factor": 100}, {"dbt_threads": 4}, {}, 12.5)
+
+        self.assertEqual(context["comparison_id"], "123456789.2")
+        self.assertEqual(context["validation"], {"mode": "disabled", "status": "not_run"})
+        self.assertEqual(context["workflow"]["run_id"], "123456789")
+        self.assertEqual(context["roles"]["pr"]["pr_number"], 7)
+        self.assertNotIn("pr_number", context["roles"]["main"])
+        self.assertNotIn("author", context["roles"]["pr"])
+        json.dumps(context)
+
+
+class BuilderHashTest(unittest.TestCase):
+    def test_selected_revisions_key_the_builder_without_disturbing_the_default_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dockerfile = Path(tmp, "Dockerfile")
+            dockerfile.write_text("FROM scratch\n")
+            default = _spark_builder_source_hash(str(dockerfile), "toolchain")
+            self.assertEqual(default, _spark_builder_source_hash(str(dockerfile), "toolchain", {}))
+            main = _spark_builder_source_hash(str(dockerfile), "toolchain", {"SPARK_OPENIVM_COMMIT": MAIN_SHA})
+            pr = _spark_builder_source_hash(str(dockerfile), "toolchain", {"SPARK_OPENIVM_COMMIT": PR_SHA})
+            self.assertEqual(len({default, main, pr}), 3)
+
+
+class LivyRevisionTest(unittest.TestCase):
+    def test_livy_pin_is_read_from_the_runtime_dockerfile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(paired.livy_revision(tmp))
+            dockerfile = Path(tmp, "src", "containers", "spark", "Dockerfile")
+            dockerfile.parent.mkdir(parents=True)
+            dockerfile.write_text(f"ARG LIVY_REPO=https://github.com/apache/livy.git\nARG LIVY_COMMIT={'d' * 40}\n")
+            self.assertEqual(paired.livy_revision(tmp), "d" * 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

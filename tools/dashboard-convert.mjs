@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import contract from './dashboard-contract.json' with { type: 'json' };
-import { host as publicHost, jobName, repo } from './dashboard-metadata.mjs';
+import { engineConfig, engineRuntime, host as publicHost, jobName, jobUrl, repo, runnerLabels } from './dashboard-metadata.mjs';
 import { sections, writeDashboard } from './dashboard-parquet.mjs';
 
 export function read(root, path, optional = false) {
@@ -174,6 +174,36 @@ export function engineRows({ engine, result, allowFailure, source, add }) {
   if ((result.status === 'failed') !== failed) throw new Error('Engine status does not match its batches.');
 }
 
+const validatedEngines = { 'duckdb-openivm': 'exact', 'spark-openivm': 'digest', 'fabric-openivm-jvm-35': 'digest' };
+const sparkTuned = /^(spark|fabric)/;
+
+// Telemetry files can be absent or damaged without invalidating the benchmark itself.
+function optionalJson(root, path) {
+  try { return json(root, path, true) ?? null; } catch { return null; }
+}
+
+// What each engine ran with. The server persists observed images/artifacts; flags come from the experiment inputs.
+function runtimeFor(engine, inputs, batchCount, readRuntime, readValidation) {
+  const flags = inputs.feature_flags ?? {};
+  const mode = validatedEngines[engine];
+  const batches = Array.from({ length: batchCount }, (_, i) => readValidation(i + 1));
+  const validation = !mode ? { mode: 'not_applicable', status: 'not_applicable' }
+    : flags.openivm_validate !== true ? { mode: 'disabled', status: 'not_run' }
+    : { mode, status: batches.some(batch => batch && batch.status !== 'passed') ? 'failed'
+      : batches.every(batch => batch?.status === 'passed') ? 'passed' : 'not_run' };
+  const observed = readRuntime();
+  return {
+    versions: observed?.versions, artifact_hashes: observed?.artifact_hashes, validation,
+    config: engineConfig({
+      schedule: inputs.schedule, storage_metrics: flags.storage_metrics,
+      ...(sparkTuned.test(engine) ? { dbt_threads: inputs.spark_tunables?.dbt_threads } : {}),
+      ...(/^spark/.test(engine) ? { spark_metrics_capture: flags.spark_metrics_capture } : {}),
+      ...(mode ? { openivm_validate: flags.openivm_validate, openivm_profile_refresh: flags.openivm_profile_refresh } : {}),
+      ...(mode && mode !== 'exact' ? { openivm_query_log: flags.openivm_query_log } : {}),
+    }),
+  };
+}
+
 export function convert(root, identity) {
   const coverage = json(root, 'ci-results/engine-coverage.json');
   if (coverage.passed !== true || coverage.experiments?.length !== 1) throw new Error('Dashboard publication requires one coverage-passing experiment.');
@@ -215,12 +245,14 @@ export function convert(root, identity) {
     runner: text(identity.runner) ?? machine.runner,
     pr_number: number(identity.pr_number), run_attempt: number(identity.run_attempt),
     started_at: date(experiment.started_at), finished_at: date(experiment.ended_at),
-    workflow: 'GCI', mode: 'gci', experiments_file: overall.experiments_file ? basename(overall.experiments_file) : null,
+    workflow: jobName(identity.workflow), mode: 'gci', experiments_file: overall.experiments_file ? basename(overall.experiments_file) : null,
     scale_factor: scale, workload, batch_insert_pct_json: JSON.stringify(percentages),
     source_repo: repository, benchmark_repo: repository, benchmark_commit_sha: commit_sha,
-    workflow_job: jobName(identity.workflow_job),
+    workflow_job: jobName(identity.workflow_job), job_url: jobUrl(identity.job_url),
+    runner_labels_json: runnerLabels(identity.runner_labels),
   });
   const dbt = `mount/results/${scale}/dbt-server`;
+  const runtime = {};
   const log = read(root, `${base}/benchmark-server.log`, true);
   if (log) for (const { engine, ...entry } of curatedLogs(log, new Set(Object.keys(experiment.engines)))) add('log', entry, engine);
   for (const [engine, result] of Object.entries(experiment.engines)) {
@@ -250,8 +282,13 @@ export function convert(root, identity) {
         run: n => json(root, `${dbt}/run-${engine}-batch${n}.json`, true),
       },
     });
+    runtime[engine] = runtimeFor(engine, inputs, covered.batch_count, () => {
+      const observed = optionalJson(root, `${dbt}/runtime-${engine}.json`);
+      return observed?.schema === 'ivmbench.engine-runtime/1' && observed.engine === engine ? observed : null;
+    }, n => optionalJson(root, `${dbt}/validation-${engine}-batch${n}.json`));
   }
   if (!rows.engine_batch.length) throw new Error('No engine measurements were found.');
+  rows.run[0].engine_runtime_json = engineRuntime(runtime);
   return { rows, workload, scale };
 }
 
