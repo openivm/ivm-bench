@@ -112,13 +112,18 @@ export async function publishSnapshots(blobs, rows, workload, scale, identity) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    const [root, identityPath] = process.argv.slice(2);
-    if (!root || !identityPath) throw new Error('Usage: dashboard-publish.mjs <artifact root> <identity JSON>');
-    await publish(root, identityPath);
-  } catch (error) {
-    console.error(error.statusCode ? `Dashboard publish failed: Azure HTTP ${error.statusCode}.`
-      : `Dashboard publish failed: ${error.message}`);
-    process.exitCode = 1;
+  const args = process.argv.slice(2);
+  if (['paired', 'paired-cleanup'].includes(args[0])) {
+    process.exitCode = await (await import('./dashboard-paired-publish.mjs')).pairedCli(args);
+  } else {
+    try {
+      const [root, identityPath] = args;
+      if (!root || !identityPath) throw new Error('Usage: dashboard-publish.mjs <artifact root> <identity JSON>');
+      await publish(root, identityPath);
+    } catch (error) {
+      console.error(error.statusCode ? `Dashboard publish failed: Azure HTTP ${error.statusCode}.`
+        : `Dashboard publish failed: ${error.message}`);
+      process.exitCode = 1;
+    }
   }
 }

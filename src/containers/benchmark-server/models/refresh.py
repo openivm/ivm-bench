@@ -3,8 +3,14 @@
 from decimal import Decimal, InvalidOperation
 
 
-def refresh_batch_count(repeated_refresh: bool, refresh_count: int = 20) -> int:
-    return int(refresh_count) + 1 if repeated_refresh else 3
+def refresh_batch_count(repeated_refresh: bool, refresh_count: int = 20, legacy_batch_count: int = 3) -> int:
+    return int(refresh_count) + 1 if repeated_refresh else legacy_batch_count
+
+
+def validate_legacy_batch_count(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 3:
+        raise ValueError("legacy_batch_count must be an integer from 1 to 3")
+    return value
 
 
 def refresh_env(config):

@@ -4,10 +4,18 @@ export const sections = Object.keys(contract.sections);
 const indexed = new Set(['section', 'committed_at', 'commit_sha']);
 export const requiredFields = Object.assign({}, contract.common, ...Object.values(contract.sections));
 export const retentionDays = 365;
+export const pairedRetentionDays = 30;
 
-export function writeDashboard(filename, snapshots, { dataset, generatedAt, workload, legacy = false, schemaVersion = contract.version }) {
-  const sorted = [...snapshots].sort((a, b) => +a.run[0].committed_at - +b.run[0].committed_at
-    || a.run[0].commit_sha.localeCompare(b.run[0].commit_sha));
+const order = snapshot => snapshot.run[0].execution_order ?? 0;
+
+export function writeDashboard(filename, snapshots, {
+  dataset, generatedAt, workload, legacy = false, schemaVersion = legacy ? '1.0' : contract.version,
+  retention = retentionDays, kind, comparisonId,
+}) {
+  const sorted = [...snapshots].sort((a, b) => order(a) - order(b)
+    || +a.run[0].committed_at - +b.run[0].committed_at
+    || a.run[0].commit_sha.localeCompare(b.run[0].commit_sha)
+    || String(a.run[0].execution_id).localeCompare(String(b.run[0].execution_id)));
   const groups = sections.flatMap(section => {
     const source = section === 'engine_batch' ? sorted.toReversed() : sorted;
     const size = section === 'run' ? Math.max(1, source.length) : section === 'engine_batch' ? 24 : 18;
@@ -16,12 +24,13 @@ export function writeDashboard(filename, snapshots, { dataset, generatedAt, work
   });
   const rows = groups.flat();
   const counts = Object.fromEntries(sections.map(section => [section, sorted.reduce((n, snapshot) => n + snapshot[section].length, 0)]));
-  const fields = legacy ? requiredFields : Object.assign({}, requiredFields, ...Object.values(contract.optional));
+  const fields = legacy ? requiredFields : Object.assign({}, requiredFields, contract.execution, ...Object.values(contract.optional));
   parquetWriteFile({
     filename, codec: 'SNAPPY', rowGroupSize: groups.map(group => group.length), statisticsTruncateLength: 64,
     kvMetadata: Object.entries({
-      'ivmbench.schema_version': schemaVersion, dataset, generated_at: generatedAt, retention_days: String(retentionDays),
+      'ivmbench.schema_version': schemaVersion, dataset, generated_at: generatedAt, retention_days: String(retention),
       workload, section_rows: JSON.stringify(counts),
+      ...(kind ? { 'ivmbench.kind': kind } : {}), ...(comparisonId ? { 'ivmbench.comparison_id': comparisonId } : {}),
     }).map(([key, value]) => ({ key, value })),
     columnData: Object.entries(fields).map(([name, type]) => ({
       name, type: type === 'TIMESTAMP_MILLIS' ? 'TIMESTAMP' : type,

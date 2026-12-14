@@ -1,11 +1,23 @@
 {
-  "version": "1.0",
+  "version": "1.1",
   "common": {
     "section": "STRING", "commit_sha": "STRING", "committed_at": "TIMESTAMP_MILLIS",
     "engine": "STRING", "batch": "INT32"
   },
+  "execution": { "execution_id": "STRING", "comparison_role": "STRING" },
   "optional": {
-    "run": { "batch_insert_pct_json": "STRING" },
+    "run": {
+      "batch_insert_pct_json": "STRING", "comparison_id": "STRING", "execution_order": "INT32",
+      "source_repo": "STRING", "benchmark_repo": "STRING", "benchmark_commit_sha": "STRING",
+      "workflow_job": "STRING", "job_url": "STRING", "runner_labels_json": "STRING",
+      "runner_os": "STRING", "runner_arch": "STRING", "vm_size": "STRING", "vm_region": "STRING",
+      "cpu_model": "STRING", "cpu_logical_count": "INT32", "host_memory_bytes": "INT64",
+      "os_description": "STRING", "kernel_release": "STRING", "docker_version": "STRING",
+      "source_pins_json": "STRING", "source_pin_repos_json": "STRING", "artifact_hashes_json": "STRING",
+      "engine_config_json": "STRING", "input_manifest_json": "STRING", "input_id": "STRING",
+      "config_id": "STRING", "validation_mode": "STRING", "validation_status": "STRING",
+      "protocol_json": "STRING", "renderer_commit_sha": "STRING", "engine_runtime_json": "STRING"
+    },
     "engine_batch": { "error_message": "STRING" }
   },
   "sections": {

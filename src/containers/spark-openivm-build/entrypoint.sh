@@ -1,12 +1,17 @@
 #!/bin/bash
-# spark-openivm-build entrypoint — idempotently copy the runtime
-# artifacts to the bind-mounted output directory.
+# spark-openivm-build entrypoint — copy the runtime artifacts to the
+# bind-mounted output directory.
 #
 # Artifacts:
 #   * openivm-extension.jar      — Spark SQL extension fat jar
 #   * openivm.duckdb_extension   — DuckDB extension loaded by OpenIvmCompiler
-#   * duckdb                     — pinned DuckDB CLI
+#   * duckdb                     — DuckDB CLI matching the extension ABI
 #   * libstdc++.so.6, libgcc_s.so.1 — matching GCC 13 runtime for that CLI
+#   * SHA256SUMS, BUILD-INFO.json — provenance of the bundle
+#
+# An output directory holds exactly one (target, revision) bundle. A file whose
+# content differs from the image's is replaced, and BUILD-INFO.json is written
+# last, so its presence means the bundle in the directory is complete.
 
 set -euo pipefail
 
@@ -14,6 +19,7 @@ OUTPUT_DIR="${OUTPUT_DIR:-/output}"
 SOURCE_DIR="/opt/spark-openivm"
 
 mkdir -p "${OUTPUT_DIR}"
+rm -f "${OUTPUT_DIR}/BUILD-INFO.json"
 
 copy_if_missing() {
   local name="$1"
@@ -49,5 +55,7 @@ chmod +x "${OUTPUT_DIR}/duckdb"
 if [[ -f "${SOURCE_DIR}/SHA256SUMS" ]]; then
   cp "${SOURCE_DIR}/SHA256SUMS" "${OUTPUT_DIR}/SHA256SUMS"
 fi
+
+cp "${SOURCE_DIR}/BUILD-INFO.json" "${OUTPUT_DIR}/BUILD-INFO.json"
 
 echo "spark-openivm: all artifacts ready at ${OUTPUT_DIR}"

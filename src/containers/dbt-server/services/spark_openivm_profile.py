@@ -194,6 +194,13 @@ def _fetch_profile_rows(livy: LivyClient) -> List[Dict[str, Any]]:
     return rows
 
 
+# `SET -v` lists only documented confs; Delta's MERGE guards are internal, so they are read by name.
+_DELTA_MERGE_SETTINGS = (
+    "spark.databricks.delta.merge.materializeSource",
+    "spark.databricks.delta.merge.failSourceCachedAfterMaterialization",
+)
+
+
 def _runtime_sql_settings(livy) -> Dict[str, str]:
     # Persist only execution settings: a complete SET dump may contain secrets.
     keys = {
@@ -204,11 +211,18 @@ def _runtime_sql_settings(livy) -> Dict[str, str]:
         "spark.sql.adaptive.coalescePartitions.enabled",
         "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "spark.sql.adaptive.skewJoin.enabled",
-        "spark.databricks.delta.merge.materializeSource",
+        *_DELTA_MERGE_SETTINGS,
     }
     result = livy.execute("SET -v")
     rows = _extract_rows(result.get("output") or {}, "SET -v")
-    return {str(row[0]): str(row[1]) for row in rows if len(row) >= 2 and row[0] in keys}
+    settings = {str(row[0]): str(row[1]) for row in rows if len(row) >= 2 and row[0] in keys}
+    for key in _DELTA_MERGE_SETTINGS:
+        if key not in settings:
+            rows = _extract_rows(livy.execute(f"SET {key}").get("output") or {}, f"SET {key}")
+            value = next((str(row[1]) for row in rows if len(row) >= 2 and row[0] == key), None)
+            if value is not None:
+                settings[key] = value
+    return settings
 
 
 def export_profile(run_id: str, batch_num: int, *, client=None) -> dict:

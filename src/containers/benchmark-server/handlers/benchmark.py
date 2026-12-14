@@ -26,9 +26,14 @@ def _resolve_experiments_file(body: dict) -> str:
     return (os.environ.get("BENCHMARK_EXPERIMENTS_FILE", "") or "").strip()
 
 
+def _paired_plan_file() -> str:
+    """Return the paired-comparison plan path (``BENCHMARK_PAIRED_PLAN_FILE``), or '' for an OAT run."""
+    return (os.environ.get("BENCHMARK_PAIRED_PLAN_FILE", "") or "").strip()
+
+
 @bp.route("/benchmark", methods=["POST"])
 def start_benchmark():
-    """Start an OAT sweep.
+    """Start an OAT sweep, or the paired main/PR comparison when a paired plan is configured.
 
     Body fields (all optional):
       * ``experiments_file``  — absolute path inside the benchmark-server
@@ -38,6 +43,14 @@ def start_benchmark():
     orch = get_orchestrator()
     if orch.is_running:
         return jsonify({"error": "Benchmark already running"}), 409
+
+    plan_file = _paired_plan_file()
+    if plan_file:
+        try:
+            orch.start_paired(plan_file)
+        except (OSError, ValueError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+        return jsonify({"status": "started", "paired_plan": plan_file}), 202
 
     body = request.get_json(silent=True) or {}
     if body:
@@ -80,17 +93,27 @@ def stream_benchmark():
 
     # Auto-start if not running yet. Picks up BENCHMARK_EXPERIMENTS_FILE.
     if not orch.is_running and orch.result.status == "pending":
-        experiments_file = _resolve_experiments_file({})
-        if not experiments_file:
+        plan_file = _paired_plan_file()
+        if plan_file:
+            logger.info("GET /benchmark/stream — auto-starting paired comparison (plan=%r)", plan_file)
+            try:
+                orch.start_paired(plan_file)
+            except (OSError, ValueError, RuntimeError) as e:
+                return jsonify({"error": str(e)}), 400
+            experiments_file = None
+        else:
+            experiments_file = _resolve_experiments_file({})
+        if not plan_file and not experiments_file:
             return jsonify({
                 "error": "experiments_file is required — set BENCHMARK_EXPERIMENTS_FILE "
                          "before hitting /benchmark/stream",
             }), 400
-        logger.info("GET /benchmark/stream — auto-starting OAT (file=%r)", experiments_file)
-        try:
-            orch.start(experiments_file=experiments_file)
-        except (FileNotFoundError, ValueError, RuntimeError) as e:
-            return jsonify({"error": str(e)}), 400
+        if experiments_file:
+            logger.info("GET /benchmark/stream — auto-starting OAT (file=%r)", experiments_file)
+            try:
+                orch.start(experiments_file=experiments_file)
+            except (FileNotFoundError, ValueError, RuntimeError) as e:
+                return jsonify({"error": str(e)}), 400
 
     def generate():
         while True:
@@ -125,6 +148,8 @@ def benchmark_status():
     if orch._oat_run_id:
         result["oat_run_id"] = orch._oat_run_id
         result["experiments_file"] = orch._experiments_file
+    elif orch._paired_plan:
+        result["paired_stage"] = orch._paired_stage
     logger.info("GET /benchmark/status → status=%s", result.get("status"))
     return jsonify(result)
 

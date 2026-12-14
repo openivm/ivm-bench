@@ -4,6 +4,10 @@ spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
 spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
 spark.sql.sources.default=delta
 
+# Spark 4 turns ANSI mode on by default; the TPC-DI models were written for the
+# non-ANSI cast/overflow semantics of Spark 3.5.
+spark.sql.ansi.enabled=false
+
 # Delta schema options
 spark.databricks.delta.schema.autoMerge.enabled=true
 

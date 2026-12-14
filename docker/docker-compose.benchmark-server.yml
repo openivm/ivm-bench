@@ -51,6 +51,9 @@ services:
       # file that POST /benchmark expects; benchmark.sh resolves the host
       # path and uses the existing repo bind-mount to make it visible.
       BENCHMARK_EXPERIMENTS_FILE: "${BENCHMARK_EXPERIMENTS_FILE:-}"
+      # Paired main/PR protocol: the in-container path of the plan written by
+      # paired-benchmark.sh. When set it replaces the OAT run.
+      BENCHMARK_PAIRED_PLAN_FILE: "${BENCHMARK_PAIRED_PLAN_FILE:-}"
       OAT_MIN_FREE_PCT: "${OAT_MIN_FREE_PCT:-10}"
       # Databricks Serverless SQL credentials for the databricks-enzyme
       # engine. The orchestrator forwards these into each per-engine

@@ -12,6 +12,9 @@ umask 077
 scratch="$(mktemp -d "$RUNNER_TEMP/ivm-dashboard.XXXXXXXX")"
 trap 'rm -f -- "$scratch/commit.json" "$scratch/identity.json"; rmdir -- "$scratch"' EXIT
 
+# A pull request run benchmarks GitHub's merge commit, so the executed checkout differs from the PR head.
+executed_sha="$(git rev-parse --verify HEAD)"
+
 case "$GITHUB_EVENT_NAME" in
   pull_request)
     provenance="$(jq -ce --arg repo "$GITHUB_REPOSITORY" '
@@ -20,7 +23,6 @@ case "$GITHUB_EVENT_NAME" in
     ' "$GITHUB_EVENT_PATH")" || { echo 'Dashboard publication requires a same-repository PR.' >&2; exit 1; }
     ;;
   workflow_dispatch|push)
-    executed_sha="$(git rev-parse --verify HEAD)"
     if [[ "$executed_sha" != "$GITHUB_SHA" || "$GITHUB_REF" != refs/heads/* ]]; then
       echo 'Dashboard publication requires the dispatched or pushed branch checkout.' >&2
       exit 1
@@ -37,11 +39,18 @@ head="$(jq -er '.commit_sha | select(type == "string" and test("^[a-f0-9]{40}$")
 curl --silent --show-error --fail \
   -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
   "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/$head" > "$scratch/commit.json"
-jq --argjson provenance "$provenance" '
-  $provenance + { committed_at: .commit.committer.date,
+# The running job's URL and labels are context only: an ambiguous or failed lookup leaves them unset.
+job="$(curl --silent --fail -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+    "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" 2>/dev/null |
+  jq -c --arg runner "${RUNNER_NAME:-}" '[.jobs[] | select(.status == "in_progress" and .runner_name == $runner)] |
+    if length == 1 then {job_url: .[0].html_url, runner_labels: .[0].labels} else {} end' 2>/dev/null)" || job=
+jq --argjson provenance "$provenance" --arg executed "$executed_sha" --argjson job "${job:-null}" --argjson host "$("$(dirname "${BASH_SOURCE[0]}")/scripts/host-metadata.sh")" '
+  $provenance + ($job // {}) + { executed_sha: $executed, committed_at: .commit.committer.date,
     subject: (.commit.message | split("\n")[0]), author: .author.login, run_id: env.GITHUB_RUN_ID,
-    run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber), runner: env.RUNNER_NAME,
-    run_url: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY + "/actions/runs/" + env.GITHUB_RUN_ID) }
+    run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber), runner: env.RUNNER_NAME, workflow: env.GITHUB_WORKFLOW,
+    run_url: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY + "/actions/runs/" + env.GITHUB_RUN_ID),
+    repository: env.GITHUB_REPOSITORY, workflow_job: env.GITHUB_JOB,
+    runner_os: env.RUNNER_OS, runner_arch: env.RUNNER_ARCH, host: $host }
 ' "$scratch/commit.json" > "$scratch/identity.json"
 
 image=node:22-bookworm

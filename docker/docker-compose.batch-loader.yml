@@ -1,13 +1,15 @@
 services:
   spark-batch-loader:
+    # One name for every project (build, init and per-engine appends), so each run uses the image built for it.
+    image: ${BATCH_LOADER_IMAGE:-ivm-bench/spark-batch-loader:spark-4.1}
     build:
       context: ../src/containers/spark-batch-loader
       args:
-        SBT_IMAGE: "sbtscala/scala-sbt:eclipse-temurin-17.0.15_6_1.12.6_2.12.21"
-        SPARK_VERSION: "3.5.8"
-        SCALA_VERSION: "2.12.18"
-        DELTA_VERSION: "3.3.2"
-        HADOOP_VERSION: "3.3.4"
+        SBT_IMAGE: "sbtscala/scala-sbt:eclipse-temurin-21.0.8_9_1.12.6_2.13.18"
+        SPARK_VERSION: "4.1.0"
+        SCALA_VERSION: "2.13.17"
+        DELTA_VERSION: "4.2.0"
+        HADOOP_VERSION: "3.4.2"
     cpus: ${BATCH_LOADER_CPUS:-32}
     mem_limit: ${BATCH_LOADER_MEM:-128g}
     volumes:
