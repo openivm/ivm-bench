@@ -1,0 +1,34 @@
+{
+  "baseline": {
+    "scale_factor": 3,
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 900,
+      "verify": true,
+      "delta_batch_size": 10,
+      "classify_only": false
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-enzyme-query-1948",
+      "compiler_bench": {
+        "query_offset": 2271,
+        "limit": 1
+      }
+    }
+  ]
+}
