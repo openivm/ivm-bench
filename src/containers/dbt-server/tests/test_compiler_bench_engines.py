@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from services.compiler_bench.engines import (  # noqa: E402
     EngineAdapter,
+    EngineCrashed,
     FULL,
     INCREMENTAL,
     UNKNOWN,
@@ -658,6 +659,28 @@ class FelderaChunkedProbeTest(unittest.TestCase):
     @staticmethod
     def _views(n):
         return [(f"cb_mv_{i}", f"SELECT {i}") for i in range(1, n + 1)]
+
+    def test_ingest_panics_are_isolated_before_rebuilding_survivors(self):
+        adapter = self._adapter(set())
+        adapter._discard_program = Mock()
+        adapter._pipeline = "test"
+        def load(views, timeout_s):
+            if {"cb_mv_2", "cb_mv_4"}.intersection(dict(views)):
+                raise EngineCrashed("DBSP error: worker panicked")
+        adapter._deploy_views = Mock(side_effect=load)
+        adapter.build_batch(self._views(5), timeout_s=60)
+        self.assertEqual(adapter._deploy_views.call_args.args[0], self._views(5)[::2])
+        for name in ("cb_mv_2", "cb_mv_4"):
+            with self.assertRaisesRegex(EngineCrashed, "panicked"):
+                adapter.create_mv(name, "", timeout_s=1)
+        adapter.create_mv("cb_mv_1", "", timeout_s=1)
+
+    def test_infrastructure_failure_does_not_blame_views(self):
+        adapter = self._adapter(set())
+        adapter._deploy_views = Mock(side_effect=EngineCrashed("connection refused"))
+        with self.assertRaisesRegex(EngineCrashed, "connection refused"):
+            adapter.build_batch(self._views(4), timeout_s=60)
+        adapter._deploy_views.assert_called_once()
 
     def test_all_good_chunk_costs_one_compile(self):
         adapter = self._adapter(bad_names=set())

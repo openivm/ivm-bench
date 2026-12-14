@@ -313,6 +313,7 @@ class FelderaAdapter(EngineAdapter):
         self._corpus: Optional[Corpus] = None
         self._schema_sql: List[str] = []
         #: views that survived the per-view SQL probe and are in the batch program
+        self._ingest_crashes = {}
         self._accepted: dict = {}
         self._rejected: dict = {}
         self._reference_resources = ExitStack()
@@ -521,24 +522,63 @@ class FelderaAdapter(EngineAdapter):
             "[%s] batch: %d views accepted, %d rejected by the SQL compiler",
             self.name, len(self._accepted), len(self._rejected),
         )
-        if not self._accepted:
-            return
+        self._ingest_crashes = {}
+        while self._accepted:
+            views = list(self._accepted.items())
+            if self._load_views(views, timeout_s):
+                self._deployed = True
+                return
+            if len(views) == len(self._accepted):
+                raise EngineCrashed("Feldera panic only reproduced with combined views")
+
+    def _load_views(self, views, timeout_s):
+        """Isolate initial DBSP panics, then rebuild survivors on fresh inputs."""
+        logger.info("[feldera] loading %d views starting at %s", len(views), views[0][0])
+        try:
+            self._deploy_views(views, timeout_s)
+            return True
+        except EngineCrashed as exc:
+            if "panicked" not in str(exc) or "DBSP" not in str(exc):
+                raise
+            self._discard_program()
+            if len(views) == 1:
+                name = views[0][0]
+                logger.warning("[feldera] isolated %s: %s", name, exc)
+                self._ingest_crashes[name] = str(exc)
+                del self._accepted[name]
+            else:
+                mid = len(views) // 2
+                for part in (views[:mid], views[mid:]):
+                    if self._load_views(part, timeout_s):
+                        self._discard_program()
+            return False
+
+    def _discard_program(self):
+        path = f"/v0/pipelines/{self._pipeline}"
+        self._request("POST", path + "/stop", params={"force": "true"}, timeout_s=60)
+        deadline = time.monotonic() + 120
+        while self._request("GET", path, timeout_s=30).json()["deployment_status"] != "Stopped":
+            if time.monotonic() >= deadline:
+                raise EngineTimeout("Feldera recovery timed out stopping benchmark program")
+            time.sleep(self._COMPILE_POLL_S)
+        self._request("DELETE", path, timeout_s=60).raise_for_status()
+
+    def _deploy_views(self, views, timeout_s):
         self._request(
             "PUT",
             f"/v0/pipelines/{self._pipeline}",
             json_body={
                 "name": self._pipeline,
-                "program_code": self._program(list(self._accepted.items())),
+                "program_code": self._program(views),
             },
             timeout_s=timeout_s,
         )
-        # The Rust stage is the expensive one and is paid exactly once here.
         # Its generated program grows with the number of views.  The old fixed
         # 30-minute ceiling was enough for 500 views (~10 minutes) but could
         # abort a healthy full-corpus compile.  Scale the allowance while
         # retaining the same 30-minute floor for smaller validation runs.
         compile_timeout_s = max(
-            self._batch_compile_timeout(timeout_s, len(self._accepted)),
+            self._batch_compile_timeout(timeout_s, len(views)),
             float(os.environ.get("FELDERA_COMPILER_BENCH_RUST_TIMEOUT_S", "0")),
         )
         self._await_program(self._pipeline, until=("Success",), timeout_s=compile_timeout_s)
@@ -549,7 +589,6 @@ class FelderaAdapter(EngineAdapter):
         # "PipelineInteractionNotDeployed".
         self._await_deployment(timeout_s=900)
         self._ingest(timeout_s=1800)
-        self._deployed = True
 
     def _ingest(self, *, timeout_s: float) -> None:
         """Push the TPC-C CSV into each input table over HTTP."""
@@ -576,6 +615,8 @@ class FelderaAdapter(EngineAdapter):
         return None
 
     def create_mv(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
+        if mv_name in self._ingest_crashes:
+            raise EngineCrashed(self._ingest_crashes[mv_name])
         if mv_name in self._rejected:
             raise QueryFailed(self._rejected[mv_name])
         if mv_name not in self._accepted:
