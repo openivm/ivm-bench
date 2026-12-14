@@ -106,6 +106,11 @@ def render(query, engine):
             if window.args.get('over') and not window.args.get('partition_by') and not window.args.get('alias'):
                 # A typed constant represents one partition of all the rows.
                 window.set('partition_by', [exp.cast(exp.Literal.number(1), 'INT')])
+        for comparison in list(tree.find_all(exp.NullSafeEQ, exp.NullSafeNEQ)):
+            # RisingWave parses everything after IS [NOT] DISTINCT FROM as the
+            # right operand, so `x IS NOT DISTINCT FROM y AND p` binds as and(y, p).
+            if not isinstance(comparison.parent, exp.Paren):
+                comparison.replace(exp.Paren(this=comparison.copy()))
     for interval in list(tree.find_all(exp.Interval)):
         if not isinstance(interval.this, exp.Literal):
             unit_interval = exp.Interval(this=exp.Literal.string('1'), unit=interval.args['unit'].copy())
@@ -243,7 +248,7 @@ def apply_update(connection, cursor, directory, operation, fields, assignments, 
                 raise ValueError('update image has duplicate or NULL physical identities: '+target)
 
         def check_image(image):
-            same = ' AND '.join(f't.{ident(name)} IS NOT DISTINCT FROM i.{ident(name)}' for name in fields)
+            same = ' AND '.join(f'(t.{ident(name)} IS NOT DISTINCT FROM i.{ident(name)})' for name in fields)
             cursor.execute(f'SELECT count(*) FROM {target} WHERE {key} IN (SELECT {key} FROM {image})')
             located = cursor.fetchone()[0]
             cursor.execute(f'SELECT count(*) FROM {target} AS t JOIN {image} AS i ON t.{key} = i.{key} AND {same}')
