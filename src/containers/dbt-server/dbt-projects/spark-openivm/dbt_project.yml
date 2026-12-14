@@ -23,6 +23,11 @@ dispatch:
 # `/sources/spark-openivm/init` before the first dbt build (mirrors the
 # duckdb-openivm pattern).
 
+# Bench-only experiment: AQE off for the initial load (batch 1), restored for
+# batches 2-3. Every batch shares one Livy session, so each build sets it.
+on-run-start:
+  - "SET spark.sql.adaptive.enabled = {{ 'false' if env_var('FABRIC_BATCH_NUM', '1') == '1' else 'true' }}"
+
 models:
   tpcdi:
     bronze:
