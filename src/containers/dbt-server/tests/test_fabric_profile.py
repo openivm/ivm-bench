@@ -330,29 +330,38 @@ class ProfileRowLimitTest(unittest.TestCase):
     def test_batch_one_metadata_contains_effective_settings(self):
         client = MagicMock()
         client.__enter__.return_value = client
+        def table(*rows):
+            return {"output": {"data": {"application/json": {"data": list(rows)}}}}
+
+        merge = spark_openivm_profile._DELTA_MERGE_SETTINGS
         client.execute.side_effect = [
-            {"output": {"data": {"application/json": {"data": []}}}},
-            {"output": {"data": {"application/json": {"data": [
-                ["spark.sql.autoBroadcastJoinThreshold", "10485760"]
-            ]}}}},
+            table(),
+            table(["spark.sql.autoBroadcastJoinThreshold", "10485760"]),
+            table([merge[0], "none"]),
+            table([merge[1], "false"]),
         ]
         result = spark_openivm_profile.export_profile("run", 1, client=client)
         self.assertEqual(result["runtime_sql_settings"], {
-            "spark.sql.autoBroadcastJoinThreshold": "10485760"
+            "spark.sql.autoBroadcastJoinThreshold": "10485760",
+            merge[0]: "none",
+            merge[1]: "false",
         })
         self.assertEqual([call.args[0] for call in client.execute.call_args_list],
-                         ["SHOW OPENIVM REFRESH PROFILE", "SET -v"])
+                         ["SHOW OPENIVM REFRESH PROFILE", "SET -v", f"SET {merge[0]}", f"SET {merge[1]}"])
 
     def test_configuration_snapshot_excludes_unrelated_and_sensitive_settings(self):
         client = Mock()
-        client.execute.return_value = {"output": {"data": {"application/json": {"data": [
+        listed = {"output": {"data": {"application/json": {"data": [
             ["spark.sql.shuffle.partitions", "200", "description"],
             ["spark.databricks.delta.merge.materializeSource", "auto", "description"],
+            ["spark.databricks.delta.merge.failSourceCachedAfterMaterialization", "true", "description"],
             ["spark.hadoop.fs.azure.account.key", "secret", "description"],
         ]}}}}
+        client.execute.return_value = listed
         self.assertEqual(spark_openivm_profile._runtime_sql_settings(client), {
             "spark.sql.shuffle.partitions": "200",
             "spark.databricks.delta.merge.materializeSource": "auto",
+            "spark.databricks.delta.merge.failSourceCachedAfterMaterialization": "true",
         })
         client.execute.assert_called_once_with("SET -v")
 
