@@ -107,16 +107,23 @@ class BundleHashesTest(unittest.TestCase):
             self.assertEqual(raised.exception.stage, "build")
             self.assertIn("openivm.duckdb_extension", str(raised.exception))
 
-    def test_compiled_revisions_must_match_the_branch_pins(self):
+    def test_compiled_revisions_and_exported_files_must_match_the_build_record(self):
         pins = {"OPENIVM_COMMIT": "a" * 40, "LPTS_COMMIT": "b" * 40, "DUCKDB_COMMIT": "c" * 40}
         compiled = {"spark_openivm": "d" * 40, "openivm": "a" * 40, "lpts": "b" * 40, "duckdb": "c" * 40}
 
-        def record(**override):
-            return json.dumps({"commits": {key: {"requested": value, "actual": value}
-                                           for key, value in {**compiled, **override}.items()}})
-
         with tempfile.TemporaryDirectory() as tmp:
+            for name in (paired.JAR_FILE, *paired.NATIVE_FILES):
+                Path(tmp, name).write_bytes(name.encode())
             info = Path(tmp, "BUILD-INFO.json")
+
+            def record(**override):
+                return json.dumps({
+                    "commits": {key: {"requested": value, "actual": value}
+                                for key, value in {**compiled, **override}.items()},
+                    "sha256": {name: paired.file_sha256(str(Path(tmp, name)))
+                               for name in (paired.JAR_FILE, *paired.NATIVE_FILES)},
+                })
+
             info.write_text(record())
             paired.verify_build_info(tmp, "d" * 40, pins)
             info.write_text(record(openivm="e" * 40))
@@ -124,6 +131,11 @@ class BundleHashesTest(unittest.TestCase):
                 paired.verify_build_info(tmp, "d" * 40, pins)
             self.assertEqual(raised.exception.stage, "build")
             self.assertIn("openivm", str(raised.exception))
+            info.write_text(record())
+            Path(tmp, "libstdc++.so.6").write_bytes(b"swapped after the build")
+            with self.assertRaises(paired.PairedError) as raised:
+                paired.verify_build_info(tmp, "d" * 40, pins)
+            self.assertIn("libstdc++.so.6", str(raised.exception))
             info.unlink()
             with self.assertRaises(paired.PairedError):
                 paired.verify_build_info(tmp, "d" * 40, pins)

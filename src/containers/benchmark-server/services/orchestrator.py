@@ -650,9 +650,9 @@ class Orchestrator(PairedRunMixin):
             "scale_factor": inputs.scale_factor,
             "batch_2_days": inputs.batch_2_days,
             "configured_insert_pct": {
-                "1": inputs.batch_1_pct,
-                "2": inputs.batch_2_pct,
-                "3": inputs.batch_3_pct,
+                batch: pct for batch, pct in (
+                    ("1", inputs.batch_1_pct), ("2", inputs.batch_2_pct), ("3", inputs.batch_3_pct),
+                )[:self._config.batch_count]
             },
         })
         self._current_source_row_counts = counts

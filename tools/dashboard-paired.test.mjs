@@ -9,7 +9,7 @@ import { convert } from './dashboard-convert.mjs';
 import { canonical, digest, host } from './dashboard-metadata.mjs';
 import { convertPaired, writePairedSnapshot } from './dashboard-paired-convert.mjs';
 import { buildFixture, writeFixtureTree } from './dashboard-paired-fixture.mjs';
-import { canonicalName, cleanupPaired, producer, storageSettings, uploadPaired } from './dashboard-paired-publish.mjs';
+import { canonicalName, cleanupPaired, parseCleanupArgs, producer, storageSettings, uploadPaired } from './dashboard-paired-publish.mjs';
 
 const temp = t => {
   const dir = mkdtempSync(join(tmpdir(), 'dashboard-paired-'));
@@ -66,6 +66,10 @@ test('rejects incomplete, unverified or mismatched comparisons instead of produc
   mutate(dir => edit(dir, 'legs/pr/experiment.json', run => { run.engines.spark = run.engines['spark-openivm']; }), /experiment is incomplete/);
   mutate(dir => edit(dir, 'paired-context.json', context => { context.validation.status = 'passed'; }), /validation record/);
   mutate(dir => edit(dir, 'paired-context.json', context => { context.engine_config.dbt_threads = 0; }), /engine configuration/);
+  mutate(dir => edit(dir, 'legs/pr/experiment.json', run => { run.inputs.spark_tunables.dbt_threads = 8; }), /different dbt thread count/);
+  const single = temp(t);
+  writeFixtureTree(single, { dbtThreads: 1 });
+  assert.equal(JSON.parse(convertPaired(single).snapshots[0].run[0].engine_config_json).dbt_threads, 1);
   mutate(dir => edit(dir, 'paired-context.json', context => { context.engine_config.batches = [1, 2]; }), /executed batches/);
   mutate(dir => edit(dir, 'paired-context.json', context => {
     context.engine_config.batches = [1, 2];
@@ -138,6 +142,13 @@ test('shared-key publisher only writes owned, newer-or-equal runs under canonica
   // Only a real CI dataset may be published, never the synthetic fixture.
   await assert.rejects(() => uploadPaired(container, join(dir, 'synthetic', synthetic.parquet), synthetic.parquet, run), /not the paired snapshot/);
   assert.equal(container.blobs.size, 0);
+  // A qualification run at another scale shares the dataset and SHA-keyed names, so it must never reach the SF100 container.
+  const small = join(dir, 'small');
+  writeFixtureTree(small, { scale: 10 });
+  const smallResult = writePairedSnapshot(small, { dataset: 'ci' });
+  await assert.rejects(() => uploadPaired(container, join(small, smallResult.parquet), smallResult.parquet, run), /Only the tpc-di\/standard\/sf100 workload/);
+  await assert.rejects(() => uploadPaired(container, join(small, 'paired-manifest.json'), `${smallResult.parquet.slice(0, 40)}.manifest.json`, run), /Only the tpc-di\/standard\/sf100 workload/);
+  assert.equal(container.blobs.size, 0);
   const tree = join(dir, 'tree');
   writeFixtureTree(tree);
   const real = writePairedSnapshot(tree, { dataset: 'ci' });
@@ -157,6 +168,10 @@ test('shared-key publisher only writes owned, newer-or-equal runs under canonica
   await tamper(m => { m.executions[0].batch_s[1] += 1; return m; });
   await tamper(m => { m.executions[0].execution_id = m.executions[1].execution_id; return m; });
   await tamper(m => ({ ...m, executions: m.executions.slice(0, 1) }));
+  await tamper(m => ({ ...m, input_id: `sha256:${'1'.repeat(64)}` }));
+  await tamper(m => ({ ...m, config_id: undefined }));
+  await tamper(m => ({ ...m, validation_status: 'passed' }));
+  await tamper(m => ({ ...m, benchmark_commit_sha: 'f'.repeat(40) }));
   writeFileSync(manifestFile, JSON.stringify(good));
   const parquetBytes = readFileSync(join(tree, real.parquet));
   rmSync(join(tree, real.parquet));
@@ -224,6 +239,11 @@ test('cleanup removes only expired blobs this producer owns under canonical name
   assert.deepEqual(cleaned.blobs.sort(), [`${sha}.1.1.main.png`, `${sha}.parquet`, `images/${sha}/1-1/pr.png`].sort());
   assert.deepEqual([...container.blobs.keys()].sort(), [`${'b'.repeat(40)}.parquet`, `${'c'.repeat(40)}.parquet`, `${sha}.manifest.json`, 'notes.txt'].sort());
   assert.equal(canonicalName('a.parquet'), null);
+  assert.deepEqual(parseCleanupArgs([]), { days: 30, dryRun: false });
+  assert.deepEqual(parseCleanupArgs(['--dry-run', '--days', '7']), { days: 7, dryRun: true });
+  for (const bad of [['--dryrun'], ['--days'], ['--days', '0'], ['--days', 'x'], ['--days', '7', '--days', '8'], ['--dry-run', 'extra']]) {
+    assert.throws(() => parseCleanupArgs(bad), /Unsupported paired-cleanup argument/, bad.join(' '));
+  }
 });
 
 test('storage settings accept BASE64_ENV or plain variables but only for the paired container', () => {

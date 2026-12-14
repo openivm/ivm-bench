@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from models.experiments import ExperimentInputs, FeatureFlags, SparkTunables
 from models.result import BenchmarkResult
-from services import oat_runner, paired
+from services import oat_runner, paired, runtime_info
 from services.engine_runner import EngineRunner
 from services.resource_calc import compute_engine_configs
 
@@ -29,6 +29,7 @@ class PairedRunMixin:
 
     _paired_plan: Optional[Dict[str, Any]] = None
     _paired_stage: str = "build"
+    _paired_images: Dict[str, str] = {}
 
     def start_paired(self, plan_file: str) -> None:
         plan = paired.load_plan(plan_file)
@@ -97,12 +98,14 @@ class PairedRunMixin:
                 role=role, build_env=self._paired_build_env(plan, role, files[role]), out_dir=bin_dir,
                 image_log=os.path.join(work, "owned-images.txt"),
             )
-            paired.verify_build_info(bin_dir, plan["roles"][role]["commit_sha"], files[role]["pins"])
             bundles[role] = paired.bundle_hashes(bin_dir)
+            paired.verify_build_info(bin_dir, plan["roles"][role]["commit_sha"], files[role]["pins"])
         self._build_batch_loader()
         runtime_image = {engine: self._paired_build_runtime(plan, engine) for engine in (paired.WARMUP_ENGINE, paired.ENGINE)}
+        self._paired_images = runtime_image
         for role in paired.ROLES:
             bundles[role]["runtime_image"] = runtime_image[paired.ENGINE]
+        versions = runtime_info.image_versions(self._paired_runner(paired.ENGINE).image_ids())
 
         self._paired_set_stage("inputs")
         self._paired_prepare_leg(plan, [paired.WARMUP_ENGINE], datagen=True)
@@ -123,8 +126,7 @@ class PairedRunMixin:
                 plan["roles"][role]["commit_sha"], plan["source_repo"], files[role]["pins"],
                 self._paired_bench_pins(generator),
             )
-            role_specs[role] = {"pins": pins, "pin_repos": pin_repos,
-                                "engine_versions": paired.engine_versions(files[role]["target"])}
+            role_specs[role] = {"pins": pins, "pin_repos": pin_repos, "engine_versions": versions}
 
         self._paired_set_stage("verify")
         leg_dirs = {role: os.path.join(work, "legs", role) for role in paired.ROLES}
@@ -215,14 +217,17 @@ class PairedRunMixin:
 
     def _paired_apply(self, inputs: ExperimentInputs) -> None:
         self._apply_experiment(inputs)
+        self._config.prebuilt_images = True
         os.environ["SPARK_OPENIVM_VALIDATE"] = "1" if inputs.feature_flags.openivm_validate else "0"
 
     def _paired_prepare_leg(self, plan: Dict[str, Any], engines: List[str], datagen: bool = False) -> None:
         """Give the next leg fresh mutable state; the generated Delta sources stay untouched."""
         sf = str(plan["scale_factor"])
         repo = self._config.repo_dir
-        self._paired_apply(self._paired_inputs(plan, engines[0]))
-        self._init_benchmark_run_record_from_config()
+        inputs = self._paired_inputs(plan, engines[0])
+        self._paired_apply(inputs)
+        if not datagen:
+            self._init_benchmark_run_record_from_config()
         self._teardown_existing()
         self._clean_benchmark_outputs()
         delta = os.path.join(repo, "mount", "raw", sf, "delta")
@@ -234,6 +239,7 @@ class PairedRunMixin:
         self._pre_create_dirs()
         if datagen:
             self._run_datagen()
+            self._record_source_row_counts(0, inputs)
 
     def _paired_verify(self, plan: Dict[str, Any], source: Dict[str, Any], bin_dir: Optional[str],
                        bundle: Optional[Dict[str, str]], engine: str) -> None:
@@ -241,14 +247,13 @@ class PairedRunMixin:
         current = paired.source_manifest(os.path.join(repo, "mount", "raw", str(plan["scale_factor"]), "delta"))
         if current != source:
             raise paired.PairedError("verify", "The generated sources changed after they were prepared.")
+        if paired.image_identity(self._paired_runner(engine).image_ids()) != self._paired_images[engine]:
+            raise paired.PairedError("verify", "The engine runtime image changed after it was built.")
         if bundle is None:
             return
         actual = paired.bundle_hashes(bin_dir)
         if any(actual[key] != bundle[key] for key in actual):
             raise paired.PairedError("verify", "The OpenIVM bundle changed after it was built.")
-        manager = self._paired_runner(engine)
-        if paired.image_identity(manager.image_ids()) != bundle["runtime_image"]:
-            raise paired.PairedError("verify", "The engine runtime image changed after it was built.")
 
     def _paired_leg(self, plan: Dict[str, Any], role: str, engine: str, source: Dict[str, Any],
                     bundle: Optional[Dict[str, str]]) -> Dict[str, Any]:

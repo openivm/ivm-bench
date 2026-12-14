@@ -204,6 +204,7 @@ class BenchmarkConfig:
     refresh_count: int = 20
     refresh_pct: str = "1"
     legacy_batch_count: int = 3
+    prebuilt_images: bool = False
     batch_2_days: int = 0
     batch_1_pct: str = "1"
     batch_2_pct: str = "0.001"

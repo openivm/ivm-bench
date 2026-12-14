@@ -6,7 +6,7 @@ val scalaVer      = sys.props.getOrElse("scala.version", "2.13.17")
 val sparkMajor = sparkVersion.split('.')(0).toInt
 val sparkLine  = sparkVersion.split('.').take(2).mkString(".")
 
-// Delta 4 publishes one artifact per Spark line (delta-spark_4.1_2.13); Delta 3 a single delta-spark.
+// Delta 4 publishes one artifact per Spark line. The name omits the Scala suffix because %% appends it, giving delta-spark_4.1_2.13. Delta 3 uses delta-spark.
 val deltaArtifact = if (sparkMajor >= 4) s"delta-spark_$sparkLine" else "delta-spark"
 
 ThisBuild / scalaVersion := scalaVer

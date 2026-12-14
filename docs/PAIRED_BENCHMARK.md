@@ -30,7 +30,9 @@ started from a clean checkout of ivm-bench.
 Each leg starts from fresh mutable engine state and reads the same verified, read-only TPC-DI inputs, which are
 generated once per run. The inputs are identified by the path, size and SHA-256 of every file under the Delta source
 directory (`staging*` excluded), not by names and sizes alone, and that identity is checked again before each leg.
-Both runtime bundles are built before any timed work, and their hashes are checked again immediately before each leg.
+Both runtime bundles are built before any timed work, and their hashes are checked again immediately before each leg. The
+runtime images are built and identified once; the timed legs reuse them, and the engine image identity is verified before every
+leg, so nothing is rebuilt inside a timed region.
 
 ## Runtime and per-commit build
 
@@ -46,7 +48,9 @@ commit. The paired harness passes it the pins and target of that commit's `spark
 Spark target, JDK, Scala binary version and sbt. The image tag is a hash of the Dockerfile, toolchain and
 those revisions, so two commits with different pins never share an image or an output directory. The builder
 writes `BUILD-INFO.json` (requested and actual revisions and the SHA-256 of each artifact) last, and the run fails
-before any timed work if an actual revision differs from the pin. Each leg mounts only its own bundle read-only, and
+before any timed work if an actual revision differs from the pin or if the recorded SHA-256 of the JAR, the DuckDB
+binary, the OpenIVM extension or the bundled `libstdc++`/`libgcc_s` differs from the exported file. The
+`native_bundle` hash covers all of those files. Each leg mounts only its own bundle read-only, and
 the bundle hashes are verified immediately before the leg starts. The builder serves Spark, Fabric JVM 3.5 and
 Databricks OpenIVM, so its artifacts are selected per target rather than replacing a shared JAR. An ordinary run of
 the local `spark-openivm` engine builds its Spark 4.1 bundle (Scala 2.13, JDK 21) into `mount/bin/spark-openivm-4.1/`,
@@ -98,8 +102,11 @@ benchmark commit would not describe what ran, or when the benchmark repository c
 `benchmark-state/`, `oat-state/`, `paired/` and the owner marker, and removes this attempt's `paired/<run>.<attempt>/work/`,
 so the run refuses (exit 2, before writing anything) an output directory that is `mount/` or contains it, that is inside
 `mount/` but not strictly below `mount/paired/`, or that is a `work/` directory. A directory outside `mount/` is the
-usual choice in CI.
-
+usual choice in CI. The output directory is validated by its resolved path, and `mount` itself must be the real
+`<repo>/mount`: a `mount` that is a symlink or points outside the checkout is refused (exit 2) by both `run` and `cleanup`.
+`engine_versions_json` is read from the labels of the runtime image that ran, not from build arguments. A preflight failure
+(dirty checkout, unknown benchmark repository) removes any Parquet, manifest or result left in a reused output directory
+before reporting the failure.
 | File | Written |
 |---|---|
 | `<PAIRED_PR_SHA>.parquet` | after both measured legs completed |
@@ -155,6 +162,8 @@ variants because the batch set is part of both. Parquet written before this fiel
 shared storage key (`BASE64_ENV` or the three `BENCHMARK_STORAGE_ACCOUNT_*` variables). Blobs carry the metadata
 `producer=openivm_spark_sf100`, `run_id` and `run_attempt`. Only canonical names are accepted:
 `<sha>.parquet`, `<sha>.manifest.json` and `<sha>.<run>.<attempt>.(main|pr|comparison).png`. An older run or
-attempt never overwrites a newer one (exit 3), an unowned blob is never replaced (exit 4), and
+attempt never overwrites a newer one (exit 3), an unowned blob is never replaced (exit 4), only the SF100 workload
+(`scale_factor=100`, `tpc-di/standard/sf100`) is accepted, and a manifest is accepted only if its hash, size, executions,
+`input_id`, `config_id`, validation fields and benchmark commit match the Parquet beside it.
 `dashboard-paired-publish.sh cleanup [--days 30] [--dry-run]` deletes only owned canonical blobs older than the
-limit. The ordinary `parquet` container publisher and its 365-day history are unchanged.
+limit and rejects any other argument before deleting anything. The ordinary `parquet` container publisher and its 365-day history are unchanged.

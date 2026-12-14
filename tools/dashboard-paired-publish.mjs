@@ -13,6 +13,7 @@ const attemptPattern = /^[1-9]\d{0,3}$/;
 const limits = { parquet: 256 << 20, image: 20 << 20, manifest: 1 << 20 };
 const contentTypes = { parquet: 'application/vnd.apache.parquet', image: 'image/png', manifest: 'application/json' };
 const day = 86_400_000;
+const sf100 = { scale_factor: 100, workload: 'tpc-di/standard/sf100' };
 
 // Returns the canonical kind of a publishable blob name, or null. Cleanup and upload share this allowlist.
 export function canonicalName(name) {
@@ -59,6 +60,10 @@ async function readPaired(data, name, sha, run) {
       || runs.length !== 2 || runs[1].commit_sha !== sha || source.report.dataset !== 'ci') {
     throw new Error('Parquet is not the paired snapshot of this run and head commit.');
   }
+  // Smaller qualification runs share the dataset and the SHA-keyed name, so they must not replace an SF100 measurement.
+  if (runs.some(row => Number(row.scale_factor) !== sf100.scale_factor || row.workload !== sf100.workload)) {
+    throw new Error(`Only the ${sf100.workload} workload may be published.`);
+  }
   return { runs, batches: await source.read('engine_batch') };
 }
 
@@ -95,6 +100,11 @@ async function validateManifest(manifest, file, canonical, run) {
         && same([want.batch_s.reduce((sum, value) => sum + value, 0)], [got.e2e_s]);
     });
   if (!matches) throw new Error('Manifest executions do not match the Parquet.');
+  // Provenance the manifest advertises must be the identity both measured runs carry.
+  const identity = ['input_id', 'config_id', 'validation_mode', 'validation_status', 'benchmark_commit_sha'];
+  if (identity.some(key => !manifest[key] || runs.some(row => row[key] !== manifest[key]))) {
+    throw new Error('Manifest identity does not match the Parquet.');
+  }
 }
 
 async function validateContent(file, name, canonical, run) {
@@ -164,6 +174,19 @@ export async function cleanupPaired(blobs, { days = 30, dryRun = false, now = Da
   return { status: dryRun ? 'dry-run' : 'cleaned', days, count: removed.length, blobs: removed };
 }
 
+// Accepts only `--dry-run` and `--days N`; any other argument must stop the run before a blob is deleted.
+export function parseCleanupArgs(args) {
+  const options = { days: pairedRetentionDays, dryRun: false };
+  for (let index = 0; index < args.length; index++) {
+    if (args[index] === '--dry-run' && !options.dryRun) options.dryRun = true;
+    else if (args[index] === '--days' && /^[1-9]\d{0,3}$/.test(args[index + 1] ?? '') && !options.daysSet) {
+      options.days = Number(args[++index]);
+      options.daysSet = true;
+    } else throw new Error(`Unsupported paired-cleanup argument: ${String(args[index]).slice(0, 40)}`);
+  }
+  return { days: options.days, dryRun: options.dryRun };
+}
+
 async function containerClient() {
   const { BlobServiceClient, StorageSharedKeyCredential } = await import('@azure/storage-blob');
   const settings = storageSettings();
@@ -190,10 +213,7 @@ export async function pairedCli(args) {
       return result.status === 'stale' ? 3 : 4;
     }
     if (mode === 'paired-cleanup') {
-      const dryRun = rest.includes('--dry-run');
-      const index = rest.indexOf('--days');
-      const days = index < 0 ? pairedRetentionDays : Number(rest[index + 1]);
-      console.log(JSON.stringify(await cleanupPaired(blobs, { days, dryRun })));
+      console.log(JSON.stringify(await cleanupPaired(blobs, parseCleanupArgs(rest))));
       return 0;
     }
     throw new Error('Usage: dashboard-publish.mjs paired <file> <blob> | paired-cleanup [--days N] [--dry-run]');

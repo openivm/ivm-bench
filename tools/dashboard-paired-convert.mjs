@@ -37,6 +37,8 @@ function roleRows(dir, role, context, manifest, validated) {
   check(result?.status === 'completed' && result.batches?.length === validated.batches.length,
     `${role} engine did not complete every requested batch.`);
   check(experiment.scale_factor === manifest.scale_factor && experiment.inputs?.workload === manifest.workload, `${role} workload does not match the inputs.`);
+  check(experiment.inputs?.spark_tunables?.dbt_threads === context.engine_config?.dbt_threads,
+    `${role} ran with a different dbt thread count than the recorded configuration.`);
   for (const n of validated.batches) {
     check(Number(experiment.inputs?.[`batch_${n}_pct`]) === manifest.batch_insert_pct[n], `${role} batch mix does not match the inputs.`);
   }

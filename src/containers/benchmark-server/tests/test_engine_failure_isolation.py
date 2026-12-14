@@ -39,7 +39,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         runner = EngineRunner.__new__(EngineRunner)
         runner._engine = SimpleNamespace(name="materialize-emulator")
         runner._config = SimpleNamespace(
-            repeated_refresh=False, workload="standard", batch_count=3, scale_factor=3,
+            repeated_refresh=False, workload="standard", batch_count=3, scale_factor=3, prebuilt_images=False,
         )
         runner._result = EngineResult(engine="materialize-emulator")
         runner._parallel = False

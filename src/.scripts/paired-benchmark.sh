@@ -110,11 +110,26 @@ validate_output_dir() {
       return 1
     fi
   fi
+  # Everything after this validation uses the resolved path, so a symlink that resets of mount/ remove
+  # cannot be what the output bind mount follows.
+  output_dir="${resolved%/}"
+}
+
+# mount/ is bind-mounted and emptied by cleanup, so it must be the checkout's own directory and not a
+# link to somewhere else.
+validate_mount_root() {
+  local repo_real mount_real
+  repo_real="$(realpath -m -- "$repo_root")" && mount_real="$(realpath -m -- "$mount_dir")" || return 1
+  if [[ "$mount_real" != "${repo_real%/}/mount" ]]; then
+    echo "ERROR: $mount_dir resolves to $mount_real instead of the checkout's mount/ directory; it is neither used nor cleaned." >&2
+    return 1
+  fi
 }
 
 # Mutable data written by containers is owned by root or nobody, so it is removed from inside a container.
 remove_mutable_data() {
   local owned_tag="$1"
+  validate_mount_root || return 1
   [[ -d "$mount_dir" ]] || return 0
   docker run --rm --entrypoint sh -v "$mount_dir:/mount" "$tools_image" -c '
     cd /mount || exit 0
@@ -165,6 +180,7 @@ marker_is_ours() {
 }
 
 if [[ "$command" == cleanup ]]; then
+  validate_mount_root || exit 2
   # Cleanup only ever acts while it holds the lock: the marker is read and released under it, so an
   # attempt cannot claim the marker between the check and the release. A holder that does not own the
   # marker is someone else's live run and nothing here belongs to this attempt.
@@ -203,6 +219,7 @@ if [[ ! "$PAIRED_MAIN_SHA" =~ $sha_pattern || ! "$PAIRED_PR_SHA" =~ $sha_pattern
   echo 'ERROR: A commit, repository, scale factor, PR number, validation mode, DBT_THREADS (1-999) or PAIRED_BATCHES (1,2,3 or 1,2) is not valid.' >&2
   exit 2
 fi
+validate_mount_root || exit 2
 validate_output_dir || exit 2
 
 current_stage=build
@@ -251,7 +268,8 @@ claim_mount() {
     stale_ivm="$(jq -r '.ivm_bench_run_id // empty' "$marker" 2>/dev/null || true)"
     if [[ "$stale_run" =~ ^[0-9]{1,20}$ && "$stale_attempt" =~ ^[0-9]{1,4}$ ]]; then
       echo "=== Reclaiming leftovers of paired attempt $stale_run.$stale_attempt ==="
-      release_owner "$stale_run" "$stale_attempt" "$stale_ivm" || true
+      # Its marker is the only record of that attempt's Docker run, so it stays until the release succeeds.
+      release_owner "$stale_run" "$stale_attempt" "$stale_ivm" || return 1
     fi
     rm -f "$marker"
   fi
@@ -392,13 +410,17 @@ run_paired() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
+  # A snapshot left by an earlier attempt in a reused output directory must never sit beside this attempt's
+  # result, including a preflight failure.
+  mkdir -p "$output_dir"
+  rm -f "$output_dir/$PAIRED_PR_SHA.parquet" "$output_dir/paired-manifest.json" "$output_dir/paired-result.json"
+
   if [[ -n "$(git status --porcelain)" ]]; then
     fail build 'the benchmark checkout has uncommitted changes, so its commit would not identify the harness.'
   fi
   [[ -n "$(benchmark_repo)" ]] || fail build 'the benchmark repository is unknown; set PAIRED_BENCHMARK_REPO.'
-  claim_mount
-  mkdir -p "$output_dir" "$work_dir/src"
-  rm -f "$output_dir/$PAIRED_PR_SHA.parquet" "$output_dir/paired-manifest.json" "$output_dir/paired-result.json"
+  claim_mount || fail build 'the leftovers of an earlier paired attempt could not be released; its owner marker was kept for a retry.'
+  mkdir -p "$work_dir/src"
 
   echo "=== Fetching $source_repo sources ==="
   fetch_source main "$PAIRED_MAIN_SHA" || fail build 'the main commit could not be fetched.'
@@ -457,7 +479,7 @@ run_paired() {
     || fail convert 'the converter did not write the snapshot.'
 
   write_result completed
-  if [[ "$output_dir" == "$paired_dir" ]]; then
+  if [[ "$output_dir" == "$(realpath -m -- "$paired_dir")" ]]; then
     ln -sfn "$tag" "$mount_dir/paired/latest"
   fi
   echo "=== Paired benchmark finished: $output_dir/$PAIRED_PR_SHA.parquet ==="

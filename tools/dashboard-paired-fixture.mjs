@@ -11,7 +11,7 @@ const layers = { bronze: 0, silver: 1, gold: 2 };
 
 const mix = { 1: 100, 2: 1, 3: 2 };
 
-function writeLeg(root, role, sha, scale, factor, executed) {
+function writeLeg(root, role, sha, scale, factor, executed, threads) {
   const dir = join(root, 'legs', role);
   mkdirSync(join(dir, 'dbt-server'), { recursive: true });
   const start = Date.parse(role === 'main' ? '2026-05-01T10:00:00Z' : '2026-05-01T11:00:00Z');
@@ -21,7 +21,7 @@ function writeLeg(root, role, sha, scale, factor, executed) {
   }));
   writeFileSync(join(dir, 'experiment.json'), JSON.stringify({
     status: 'completed', scale_factor: scale, started_at: new Date(start).toISOString(), ended_at: new Date(start + 4_000_000).toISOString(),
-    inputs: { workload: 'standard', batch_1_pct: '100', batch_2_pct: '1', batch_3_pct: '2' },
+    inputs: { workload: 'standard', batch_1_pct: '100', batch_2_pct: '1', batch_3_pct: '2', spark_tunables: { dbt_threads: threads } },
     engines: { [engine]: { status: 'completed', batches } },
   }));
   writeFileSync(join(dir, 'dbt-server', `lineage-${engine}.json`), JSON.stringify({
@@ -45,7 +45,7 @@ function writeLeg(root, role, sha, scale, factor, executed) {
 }
 
 // Writes a synthetic but fully valid paired input tree into `root`.
-export function writeFixtureTree(root, { sameSha = false, scale = 100, batches = [1, 2, 3] } = {}) {
+export function writeFixtureTree(root, { sameSha = false, scale = 100, batches = [1, 2, 3], dbtThreads = 4 } = {}) {
   mkdirSync(root, { recursive: true });
   const main = hex('main-tip'), pr = sameSha ? main : hex('pr-head');
   const pins = sha => ({ openivm: hex(`openivm-${sha}`), lpts: hex(`lpts-${sha}`), duckdb: hex(`duckdb-${sha}`),
@@ -66,7 +66,7 @@ export function writeFixtureTree(root, { sameSha = false, scale = 100, batches =
     validation: { mode: 'disabled', status: 'not_run' },
     input_manifest: { workload: 'standard', scale_factor: scale, generator: 'digen', generator_revision: hex('generator'),
       batch_insert_pct: Object.fromEntries(batches.map(n => [n, mix[n]])), delta_table_count: 20, manifest_sha256: sha256(`inputs-${scale}`) },
-    engine_config: { dbt_threads: 4, batches, schedule: 'batch', spark_driver_memory: '24g', spark_driver_cores: 8, openivm_validate: false,
+    engine_config: { dbt_threads: dbtThreads, batches, schedule: 'batch', spark_driver_memory: '24g', spark_driver_cores: 8, openivm_validate: false,
       openivm_profile_refresh: false, openivm_query_log: false, storage_metrics: true, spark_metrics_capture: true,
       delta_merge_materialize_source: 'none', delta_merge_fail_source_cached: false },
     protocol: { warmup_duration_s: 1980.5 },
@@ -78,8 +78,8 @@ export function writeFixtureTree(root, { sameSha = false, scale = 100, batches =
     },
   };
   writeFileSync(join(root, 'paired-context.json'), JSON.stringify(context));
-  writeLeg(root, 'main', main, scale, 1, batches);
-  writeLeg(root, 'pr', pr, scale, 0.93, batches);
+  writeLeg(root, 'main', main, scale, 1, batches, dbtThreads);
+  writeLeg(root, 'pr', pr, scale, 0.93, batches, dbtThreads);
   return { context, main, pr };
 }
 

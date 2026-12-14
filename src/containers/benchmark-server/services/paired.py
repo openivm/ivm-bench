@@ -50,9 +50,8 @@ _DEFAULT_PIN_REPOS = {
     "livy": "apache/livy",
     "tpcdi_generator": "shannon-barrow/databricks-tpc-di",
 }
-_VERSIONS = {"SPARK_VERSION": "spark", "SCALA_VERSION": "scala", "JDK_VERSION": "java", "DELTA_VERSION": "delta"}
 
-NATIVE_FILES = ("duckdb", "openivm.duckdb_extension")
+NATIVE_FILES = ("duckdb", "openivm.duckdb_extension", "libstdc++.so.6", "libgcc_s.so.1")
 JAR_FILE = "openivm-extension.jar"
 
 # The local spark-openivm engine runs Spark 4.1 / Scala 2.13 / JDK 21, so its extension is built for that
@@ -139,10 +138,6 @@ def image_identity(image_ids: List[str]) -> str:
     return "sha256:" + hashlib.sha256("\n".join(sorted(image_ids)).encode("utf-8")).hexdigest()
 
 
-def engine_versions(target_env: Dict[str, str]) -> Dict[str, str]:
-    return {name: target_env[key] for key, name in _VERSIONS.items() if target_env.get(key)}
-
-
 def file_sha256(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -190,10 +185,11 @@ def bundle_hashes(bin_dir: str) -> Dict[str, str]:
 
 
 def verify_build_info(bin_dir: str, source_sha: str, pins_env: Dict[str, str]) -> None:
-    """The revisions the builder actually compiled must be exactly the ones this role pins."""
+    """The revisions the builder actually compiled must be exactly the ones this role pins, in the files exported."""
     try:
         with open(os.path.join(bin_dir, "BUILD-INFO.json"), encoding="utf-8") as handle:
-            commits = json.load(handle)["commits"]
+            info = json.load(handle)
+        commits = info["commits"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise PairedError("build", "The OpenIVM bundle has no readable build record.") from error
     expected = {"spark_openivm": source_sha}
@@ -204,6 +200,11 @@ def verify_build_info(bin_dir: str, source_sha: str, pins_env: Dict[str, str]) -
         entry = commits.get(key) if isinstance(commits, dict) else None
         if not isinstance(entry, dict) or entry.get("actual") != want:
             raise PairedError("build", f"The {key} revision compiled into the OpenIVM bundle is not its pin.")
+    recorded = info.get("sha256")
+    for name in (JAR_FILE, *NATIVE_FILES):
+        built = recorded.get(name) if isinstance(recorded, dict) else None
+        if built != file_sha256(os.path.join(bin_dir, name)):
+            raise PairedError("build", f"{name} in the OpenIVM bundle is not the file the builder recorded.")
 
 
 def input_manifest(scale_factor: int, generator_revision: str, source: Dict[str, Any],

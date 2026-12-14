@@ -9,7 +9,7 @@ val hadoopMajor = hadoopVersion.split('.')(0).toInt
 val hadoopMinor = hadoopVersion.split('.')(1).toInt
 val sparkLine   = s"$sparkMajor.$sparkMinor"
 
-// Delta 4 publishes one artifact per Spark line (delta-spark_4.1_2.13); Delta 3 a single delta-spark.
+// Delta 4 publishes one artifact per Spark line. The name omits the Scala suffix because %% appends it, giving delta-spark_4.1_2.13. Delta 3 uses delta-spark.
 val deltaArtifact  = if (sparkMajor >= 4) s"delta-spark_$sparkLine" else "delta-spark"
 val icebergVersion = sys.props.getOrElse("iceberg.version", if (sparkMajor >= 4) "1.11.0" else "1.10.1")
 

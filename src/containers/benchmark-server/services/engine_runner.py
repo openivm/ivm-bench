@@ -402,7 +402,10 @@ class EngineRunner:
             # Start engine stack
             self._emit(f"[{name}] Building and starting compose stack")
             self._stage = "build"
-            self._engine_mgr.build()
+            if self._config.prebuilt_images:
+                self._emit(f"[{name}] Using the images built and verified before the timed run")
+            else:
+                self._engine_mgr.build()
             self._stage = "startup"
             self._up_with_retry()
             self._resolve_dbt_server_port()
