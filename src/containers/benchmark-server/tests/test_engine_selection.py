@@ -49,7 +49,8 @@ class ManifestTest(unittest.TestCase):
         projects = REPO / "src/containers/dbt-server/dbt-projects"
         for engine, compose in ENGINE_COMPOSE_FILES.items():
             with self.subTest(engine=engine):
-                self.assertEqual(selector.classify(compose, MANIFEST), ("engine", {engine}))
+                owners = {name for name, path in ENGINE_COMPOSE_FILES.items() if path == compose}
+                self.assertEqual(selector.classify(compose, MANIFEST), ("engine", owners))
         for project in projects.glob("*/dbt_project.yml"):
             with self.subTest(project=project.parent.name):
                 path = project.relative_to(REPO).as_posix()
@@ -92,7 +93,7 @@ class SelectTest(unittest.TestCase):
         four = ("docker/docker-compose.benchmark.spark.yml", "docker/docker-compose.benchmark.feldera.yml",
                 "docker/docker-compose.benchmark.dbspnet.yml")
         self.assertEqual(self.select(*four)[0], "subset")
-        self.assertEqual(self.select(*four, "docker/docker-compose.benchmark.risingwave.yml")[0], "full")
+        self.assertEqual(self.select(*four, "docker/docker-compose.benchmark.cedardb.yml")[0], "full")
 
     def test_catalog_changes_select_the_engines_whose_rendered_sql_changed(self):
         path = "src/containers/sql_catalog/sql/spark/models/a.sql"

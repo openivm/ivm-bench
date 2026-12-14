@@ -26,7 +26,8 @@ LOCAL_ENGINES = {"spark", "spark-openivm", "feldera", "dbspnet", "databricks-enz
 DUCKLAKE_ENGINES = {"duckdb", "duckdb-openivm"}
 FABRIC_ENGINES = {"fabric-jvm-35", "fabric-openivm-jvm-35"}
 RISINGWAVE_ENGINES = {"risingwave"}
-SUPPORTED_ENGINES = LOCAL_ENGINES | DUCKLAKE_ENGINES | FABRIC_ENGINES | RISINGWAVE_ENGINES
+CEDARDB_ENGINES = {"cedardb", "cedardb-mv"}
+SUPPORTED_ENGINES = CEDARDB_ENGINES | LOCAL_ENGINES | DUCKLAKE_ENGINES | FABRIC_ENGINES | RISINGWAVE_ENGINES
 
 PROCESSED_ROOTS = {
     "spark": Path("/data/processed/spark"),
@@ -1159,6 +1160,32 @@ def _materialize_storage(deadline: float):
     return items, totals, errors
 
 
+def _cedardb_storage(engine: str, *, deadline: float) -> tuple[list, dict, list]:
+    from contextlib import closing
+
+    from services.cedardb_sources import connect
+
+    items, totals, errors = [], _empty_totals(), []
+    try:
+        with closing(connect()) as db, db.cursor() as cursor:
+            db.autocommit = True
+            cursor.execute("SET statement_timeout = %s", (max(1, int((deadline - time.monotonic()) * 1000)),))
+            cursor.execute(load_sql("cedardb", "inline", "dbt_server/services_storage_metrics/relation_sizes"))
+            for schema, table, size in cursor:
+                name = f"{schema}.{table}"
+                category = "visible_output"
+                if schema == "tpcdi":
+                    category = "metadata" if table == "loaded_batches" else "source"
+                if size is None:
+                    errors.append(f"CedarDB relation size unavailable for {name}")
+                    continue
+                _add_item(items, totals, engine=engine, name=name, category=category,
+                          bytes_=size, file_count=0, path=name, kind="cedardb_relation")
+    except Exception as exc:
+        errors.append(f"CedarDB storage unavailable: {exc}")
+    return items, totals, errors
+
+
 def collect_storage_metrics(engine: str, batch_num: Optional[int] = None) -> Dict[str, Any]:
     items: List[Dict[str, Any]] = []
     totals = _empty_totals()
@@ -1184,6 +1211,8 @@ def collect_storage_metrics(engine: str, batch_num: Optional[int] = None) -> Dic
     deadline = time.monotonic() + timeout_s
     if engine == "materialize-emulator":
         local_items, local_totals, local_errors = _materialize_storage(deadline)
+    elif engine in CEDARDB_ENGINES:
+        local_items, local_totals, local_errors = _cedardb_storage(engine, deadline=deadline)
     elif engine in DUCKLAKE_ENGINES:
         local_items, local_totals, local_errors = _collect_ducklake_storage(
             engine, PROCESSED_ROOTS[engine], deadline=deadline
@@ -1269,6 +1298,8 @@ def collect_storage_metrics(engine: str, batch_num: Optional[int] = None) -> Dic
         result["physical_state"] = physical_state
     if engine in PROCESSED_ROOTS:
         result["roots"] = {"processed": str(PROCESSED_ROOTS[engine])}
+    if engine in CEDARDB_ENGINES:
+        result["footprint_scope"] = "relations"
     if engine == "materialize-emulator":
         result["measurement_semantics"] = (
             "Approximate non-atomic live scan of persistent files and compute scratch; "

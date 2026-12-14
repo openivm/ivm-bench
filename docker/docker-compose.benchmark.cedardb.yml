@@ -1,0 +1,34 @@
+services:
+  cedardb:
+    image: ${CEDARDB_IMAGE:-cedardb/cedardb:v2026-12-02}
+    cpus: ${CEDARDB_CPUS:-4}
+    mem_limit: ${CEDARDB_MEM:-8g}
+    environment:
+      CEDAR_PASSWORD: ${CEDAR_PASSWORD:-ivm-bench-Cedar2026}
+    volumes:
+      - cedardb-data:/var/lib/cedardb/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  dbt-server:
+    extends:
+      file: docker-compose.base.yml
+      service: dbt-server-base
+    cpus: ${DBT_SERVER_CPUS:-2}
+    mem_limit: ${DBT_SERVER_MEM:-4g}
+    environment:
+      CEDAR_HOST: cedardb
+      CEDAR_PASSWORD: ${CEDAR_PASSWORD:-ivm-bench-Cedar2026}
+    volumes:
+      - ../mount/raw/${SCALE_FACTOR:-3}/delta:/data/raw/delta:ro
+    depends_on:
+      cedardb:
+        condition: service_healthy
+
+volumes:
+  cedardb-data:
+    labels:
+      org.ivm-bench.run-id: "${IVM_BENCH_RUN_ID:-}"
