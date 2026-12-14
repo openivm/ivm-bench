@@ -43,7 +43,7 @@ FROM duckdb-openivm-toolchain:ubuntu22.04-gcc13 AS openivm-builder
 WORKDIR /src
 
 ARG OPENIVM_REPO=https://github.com/openivm/openivm.git
-ARG OPENIVM_COMMIT=f700a83a77d72fa8c7cd2275c4ab0ce391443223
+ARG OPENIVM_COMMIT=25f0758369c9e7ead1a18e36fad6fa0aa358349f
 
 # The OpenIVM revision pins matching DuckDB 2.0 and LPTS submodules.
 RUN git init -q && \
