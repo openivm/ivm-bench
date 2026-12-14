@@ -85,7 +85,7 @@ gh workflow run gci.yaml --ref <trusted-branch> -f trusted_branch=true
 Add `-f sf100_only=true` to run and publish only the five SF100 engines without
 rerunning or changing SF10, and `-f sf100_openivm_validate=true` to validate SF100.
 
-The run records the executed checkout SHA, even when the branch later advances.
+`commit_sha` stays the commit the history is keyed by (the pull request head), while `benchmark_commit_sha` records the checkout the run actually executed, even when the branch later advances. The Materialize Emulator and Databricks OpenIVM validation status is read from each batch's recorded verdict rather than from a validation file.
 Unrecorded engine versions and incrementalization measurements remain null; an
 empty log section means no matching safe messages were captured.
 

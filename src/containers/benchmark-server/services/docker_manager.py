@@ -275,12 +275,12 @@ class DockerManager:
             "containers": containers,
         }
 
-    def built_images(self) -> List[str]:
-        """Image IDs of the services this stack builds, resolved from the Compose model."""
+    def runtime_images(self) -> List[str]:
+        """Image IDs of every service image in the stack, built or only pulled, resolved from the Compose model."""
         config = json.loads(self._run(["config", "--format", "json"], timeout=120).stdout)
         names = sorted({
             service.get("image") or f"{self._original_project_name}-{name}"
-            for name, service in config["services"].items() if service.get("build")
+            for name, service in config["services"].items()
         })
         if not names:
             return []
@@ -291,6 +291,10 @@ class DockerManager:
         if result.returncode:
             raise RuntimeError(f"Cannot inspect built images: {result.stderr[-1000:]}")
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+    def pull_prebuilt(self, timeout: int = 1800) -> None:
+        """Pull the image-only services; ``build`` leaves them untouched."""
+        self._run(["pull", "--ignore-buildable"], timeout=timeout)
 
     def build(self, services: Optional[List[str]] = None, timeout: int = 3600) -> None:
         """Build images."""

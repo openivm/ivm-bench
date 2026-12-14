@@ -25,7 +25,7 @@ started from a clean checkout of ivm-bench.
 | Repetitions | none; one measured pass per commit |
 | E2E | the sum of `engine_batch.duration_s` over the executed batches (all three by default), not CI elapsed time |
 | Pins | each commit builds with the OpenIVM, LPTS and DuckDB pins of its own `spark-ext/dev/pins.env` |
-| Validation | not run at SF100; the Parquet records `validation_mode=disabled`, `validation_status=not_run` (`PAIRED_VALIDATION=digest` is qualification-only) |
+| Validation | not run at SF100; the Parquet records `validation_mode=disabled`, `validation_status=not_run` (`PAIRED_VALIDATION=digest` is qualification-only and exits 2 at SF100) |
 
 Each leg starts from fresh mutable engine state and reads the same verified, read-only TPC-DI inputs, which are
 generated once per run. The inputs are identified by the path, size and SHA-256 of every file under the Delta source
@@ -55,7 +55,12 @@ the bundle hashes are verified immediately before the leg starts. The builder se
 Databricks OpenIVM, so its artifacts are selected per target rather than replacing a shared JAR. An ordinary run of
 the local `spark-openivm` engine builds its Spark 4.1 bundle (Scala 2.13, JDK 21) into `mount/bin/spark-openivm-4.1/`,
 because the local image runs Spark 4.1; the default `mount/bin/spark-openivm/` stays the Spark 3.5 bundle for the Fabric
-and Databricks engines.
+and Databricks engines. The builder also receives the pinned `SBT_VERSION` and `SBT_SHA256`.
+
+The batch loader is one image (`BATCH_LOADER_IMAGE`, default `ivm-bench/spark-batch-loader:spark-4.1`) shared by its init,
+build and per-engine Compose projects. The runtime image identity covers every service of an engine's Compose model,
+built or pulled (`docker compose pull --ignore-buildable` runs after the build), so an image-only service such as the MSSQL metastore is
+recorded too.
 
 ## Run
 
@@ -73,7 +78,7 @@ Optional variables: `PAIRED_SOURCE_REPO` (default `openivm/openivm-spark`), `PAI
 `PAIRED_VALIDATION=digest` (default `disabled`) is for qualification at a small scale factor. It runs the per-model
 digest validator after every batch, outside the timed region, and the run fails if any model differs from a recompute
 of its definition. The Parquet then records `validation_mode=digest`, `validation_status=passed` only when every
-batch of both legs passed. SF100 keeps `disabled`.
+batch of both legs passed. SF100 keeps `disabled`: the run rejects `digest` with `PAIRED_SCALE_FACTOR=100` (exit 2).
 
 ## Delta MERGE settings
 
@@ -106,7 +111,9 @@ usual choice in CI. The output directory is validated by its resolved path, and 
 `<repo>/mount`: a `mount` that is a symlink or points outside the checkout is refused (exit 2) by both `run` and `cleanup`.
 `engine_versions_json` is read from the labels of the runtime image that ran, not from build arguments. A preflight failure
 (dirty checkout, unknown benchmark repository) removes any Parquet, manifest or result left in a reused output directory
-before reporting the failure.
+before reporting the failure. A run that exits non-zero for any reason, including an interrupt or termination during
+`convert`, also removes this head's Parquet and manifest, so a failed result never sits beside a publishable-looking snapshot.
+
 | File | Written |
 |---|---|
 | `<PAIRED_PR_SHA>.parquet` | after both measured legs completed |

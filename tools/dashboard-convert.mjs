@@ -175,6 +175,11 @@ export function engineRows({ engine, result, allowFailure, source, add }) {
 }
 
 const validatedEngines = { 'duckdb-openivm': 'exact', 'spark-openivm': 'digest', 'fabric-openivm-jvm-35': 'digest' };
+// These engines validate inside the run and keep the verdict on each batch result instead of in a validation file.
+const recordedValidation = {
+  'materialize-emulator': { mode: 'exact', flagged: false, verdict: extra => extra?.correctness_validation?.status === 'passed' },
+  'databricks-openivm': { mode: 'exact', flagged: true, verdict: extra => extra?.openivm_validation?.status === 'ok' },
+};
 const sparkTuned = /^(spark|fabric)/;
 
 // Telemetry files can be absent or damaged without invalidating the benchmark itself.
@@ -186,10 +191,12 @@ function optionalJson(root, path) {
 function runtimeFor(engine, inputs, batchCount, readRuntime, readValidation, readSettings) {
   const flags = inputs.feature_flags ?? {};
   const mode = validatedEngines[engine];
+  const recorded = recordedValidation[engine];
+  const validationMode = mode ?? recorded?.mode;
   const batches = Array.from({ length: batchCount }, (_, i) => readValidation(i + 1));
-  const validation = !mode ? { mode: 'not_applicable', status: 'not_applicable' }
-    : flags.openivm_validate !== true ? { mode: 'disabled', status: 'not_run' }
-    : { mode, status: batches.some(batch => batch && batch.status !== 'passed') ? 'failed'
+  const validation = !validationMode ? { mode: 'not_applicable', status: 'not_applicable' }
+    : (recorded ? recorded.flagged : true) && flags.openivm_validate !== true ? { mode: 'disabled', status: 'not_run' }
+    : { mode: validationMode, status: batches.some(batch => batch && batch.status !== 'passed') ? 'failed'
       : batches.every(batch => batch?.status === 'passed') ? 'passed' : 'not_run' };
   const observed = readRuntime();
   return {
@@ -213,6 +220,9 @@ export function convert(root, identity) {
   if (experiment.status !== 'completed') throw new Error('Benchmark experiment did not complete.');
   const { commit_sha, committed_at } = identity;
   if (!/^[0-9a-f]{40}$/.test(commit_sha) || !date(committed_at)) throw new Error('Missing benchmark commit identity.');
+  // The row history stays keyed by the head commit; the benchmark revision is the checkout that actually ran.
+  const executed_sha = identity.executed_sha ?? commit_sha;
+  if (!/^[0-9a-f]{40}$/.test(executed_sha)) throw new Error('Missing executed benchmark revision.');
   const scale = experiment.scale_factor;
   const inputs = experiment.inputs;
   if (!Number.isInteger(scale) || scale < 1 || typeof inputs?.workload !== 'string') throw new Error('Missing workload or scale factor.');
@@ -247,7 +257,7 @@ export function convert(root, identity) {
     started_at: date(experiment.started_at), finished_at: date(experiment.ended_at),
     workflow: jobName(identity.workflow), mode: 'gci', experiments_file: overall.experiments_file ? basename(overall.experiments_file) : null,
     scale_factor: scale, workload, batch_insert_pct_json: JSON.stringify(percentages),
-    source_repo: repository, benchmark_repo: repository, benchmark_commit_sha: commit_sha,
+    source_repo: repository, benchmark_repo: repository, benchmark_commit_sha: executed_sha,
     workflow_job: jobName(identity.workflow_job), job_url: jobUrl(identity.job_url),
     runner_labels_json: runnerLabels(identity.runner_labels),
   });
@@ -285,7 +295,13 @@ export function convert(root, identity) {
     runtime[engine] = runtimeFor(engine, inputs, covered.batch_count, () => {
       const observed = optionalJson(root, `${dbt}/runtime-${engine}.json`);
       return observed?.schema === 'ivmbench.engine-runtime/1' && observed.engine === engine ? observed : null;
-    }, n => optionalJson(root, `${dbt}/validation-${engine}-batch${n}.json`),
+    }, n => {
+      const recorded = recordedValidation[engine];
+      if (!recorded) return optionalJson(root, `${dbt}/validation-${engine}-batch${n}.json`);
+      const extra = result.batches[n - 1]?.extra;
+      return extra && (extra.correctness_validation || extra.openivm_validation)
+        ? { status: recorded.verdict(extra) ? 'passed' : 'failed' } : null;
+    },
     () => optionalJson(root, `${dbt}/${engine}-profile-export-batch1.json`)?.runtime_sql_settings);
   }
   if (!rows.engine_batch.length) throw new Error('No engine measurements were found.');

@@ -158,7 +158,7 @@ class PairedRunMixin:
     def _paired_build_env(self, plan: Dict[str, Any], role: str, role_files: Dict[str, Dict[str, str]]) -> Dict[str, str]:
         """Compose build arguments for one branch: its own native pins, target and source revision."""
         env = {key: value for key, value in role_files["pins"].items() if key.startswith(("OPENIVM_", "LPTS_", "DUCKDB_",
-               "VCPKG_", "EXTENSION_CI_TOOLS_", "NATIVE_BUILD_JOBS", "SBT_VERSION"))}
+               "VCPKG_", "EXTENSION_CI_TOOLS_", "NATIVE_BUILD_JOBS", "SBT_VERSION", "SBT_SHA256"))}
         target = role_files["target"]
         scala = target.get("SCALA_VERSION", "2.13.17")
         env.update({
@@ -226,8 +226,6 @@ class PairedRunMixin:
         repo = self._config.repo_dir
         inputs = self._paired_inputs(plan, engines[0])
         self._paired_apply(inputs)
-        if not datagen:
-            self._init_benchmark_run_record_from_config()
         self._teardown_existing()
         self._clean_benchmark_outputs()
         delta = os.path.join(repo, "mount", "raw", sf, "delta")
@@ -262,6 +260,7 @@ class PairedRunMixin:
         bin_dir = os.path.join(work, "bin", role) if bundle else None
         self._paired_prepare_leg(plan, [engine])
         self._paired_verify(plan, source, bin_dir, bundle, engine)
+        self._init_benchmark_run_record_from_config()
         if bin_dir:
             os.environ["SPARK_OPENIVM_BIN_DIR"] = bin_dir
         log_offset = os.path.getsize(SERVER_LOG) if os.path.exists(SERVER_LOG) else 0

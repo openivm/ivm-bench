@@ -1,5 +1,7 @@
 services:
   spark-batch-loader:
+    # One name for every project (build, init and per-engine appends), so each run uses the image built for it.
+    image: ${BATCH_LOADER_IMAGE:-ivm-bench/spark-batch-loader:spark-4.1}
     build:
       context: ../src/containers/spark-batch-loader
       args:

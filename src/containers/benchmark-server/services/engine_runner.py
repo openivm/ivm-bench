@@ -342,10 +342,11 @@ class EngineRunner:
     def build_images(self) -> List[str]:
         """Build the engine stack images ahead of the timed run and return their image IDs."""
         self._engine_mgr.build()
-        return self._engine_mgr.built_images()
+        self._engine_mgr.pull_prebuilt()
+        return self._engine_mgr.runtime_images()
 
     def image_ids(self) -> List[str]:
-        return self._engine_mgr.built_images()
+        return self._engine_mgr.runtime_images()
 
     def _record_runtime(self) -> None:
         """Best effort: publication metadata must never fail a benchmark."""
@@ -354,7 +355,7 @@ class EngineRunner:
             bin_dir = os.environ.get("SPARK_OPENIVM_BIN_DIR") or os.path.join(
                 self._config.repo_dir, "mount", "bin", paired.LOCAL_BUNDLE_DIR,
             )
-            record = runtime_info.collect(name, self._engine_mgr.built_images(), bin_dir)
+            record = runtime_info.collect(name, self._engine_mgr.runtime_images(), bin_dir)
             runtime_info.write(os.path.join(
                 self._config.repo_dir, "mount", "results", str(self._config.scale_factor), "dbt-server",
             ), record)

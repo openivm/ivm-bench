@@ -123,7 +123,7 @@ function fakeContainer(initial = {}) {
       blobs.set(name, { etag: String(++revision), metadata, headers: blobHTTPHeaders, data: readFileSync(path), lastModified: new Date() });
       return { etag: String(revision) };
     },
-    async deleteIfExists() { blobs.delete(name); },
+    async deleteIfExists() { return { succeeded: blobs.delete(name) }; },
   });
   return { blobs, getBlockBlobClient: client, getBlobClient: client,
     async *listBlobsFlat() {
@@ -221,6 +221,13 @@ test('a skipped batch 3 is recorded as the executed batch set instead of being i
   await assert.rejects(() => uploadPaired(fakeContainer(), file, name, run), /batches/);
 });
 
+test('a fixture written to a custom file name records that name in its manifest', t => {
+  const dir = temp(t);
+  const manifest = buildFixture(join(dir, 'sample.parquet'));
+  assert.equal(manifest.parquet, 'sample.parquet');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'paired-manifest.json'), 'utf8')).parquet, 'sample.parquet');
+});
+
 test('cleanup removes only expired blobs this producer owns under canonical names', async () => {
   const old = new Date(Date.now() - 40 * 86_400_000), recent = new Date();
   const sha = 'a'.repeat(40);
@@ -238,6 +245,10 @@ test('cleanup removes only expired blobs this producer owns under canonical name
   const cleaned = await cleanupPaired(container);
   assert.deepEqual(cleaned.blobs.sort(), [`${sha}.1.1.main.png`, `${sha}.parquet`, `images/${sha}/1-1/pr.png`].sort());
   assert.deepEqual([...container.blobs.keys()].sort(), [`${'b'.repeat(40)}.parquet`, `${'c'.repeat(40)}.parquet`, `${sha}.manifest.json`, 'notes.txt'].sort());
+  const racing = fakeContainer({ [`${sha}.parquet`]: entry(owner, old) });
+  const list = racing.listBlobsFlat.bind(racing);
+  racing.listBlobsFlat = async function* () { for await (const item of list()) { racing.blobs.clear(); yield item; } };
+  assert.deepEqual(await cleanupPaired(racing), { status: 'cleaned', days: 30, count: 0, blobs: [] });
   assert.equal(canonicalName('a.parquet'), null);
   assert.deepEqual(parseCleanupArgs([]), { days: 30, dryRun: false });
   assert.deepEqual(parseCleanupArgs(['--dry-run', '--days', '7']), { days: 7, dryRun: true });

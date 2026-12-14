@@ -214,16 +214,17 @@ if [[ ! "$PAIRED_MAIN_SHA" =~ $sha_pattern || ! "$PAIRED_PR_SHA" =~ $sha_pattern
    || ( -n "${PAIRED_RENDERER_SHA:-}" && ! "${PAIRED_RENDERER_SHA:-}" =~ $sha_pattern ) \
    || ( -n "${PAIRED_PR_NUMBER:-}" && ! "${PAIRED_PR_NUMBER:-}" =~ ^[0-9]{1,9}$ ) \
    || ! "${PAIRED_VALIDATION:-disabled}" =~ ^(disabled|digest)$ \
+   || ( "${PAIRED_VALIDATION:-disabled}" == digest && "$scale_factor" == 100 ) \
    || ! "${DBT_THREADS:-4}" =~ ^[1-9][0-9]{0,2}$ \
    || ! "${PAIRED_BATCHES:-1,2,3}" =~ ^(1,2,3|1,2)$ ]]; then
-  echo 'ERROR: A commit, repository, scale factor, PR number, validation mode, DBT_THREADS (1-999) or PAIRED_BATCHES (1,2,3 or 1,2) is not valid.' >&2
+  echo 'ERROR: A commit, repository, scale factor, PR number, validation mode (digest is qualification-only and not allowed at SF100), DBT_THREADS (1-999) or PAIRED_BATCHES (1,2,3 or 1,2) is not valid.' >&2
   exit 2
 fi
 validate_mount_root || exit 2
 validate_output_dir || exit 2
 
 current_stage=build
-result_written=0
+result_state=none
 ivm_bench_run_id="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
 server_project="ivm-$ivm_bench_run_id"
 
@@ -235,7 +236,7 @@ write_result() {
      failure_stage: (if $stage == "" then null else $stage end), comparison_id: $id}
   ' > "$output_dir/paired-result.json.tmp"
   mv "$output_dir/paired-result.json.tmp" "$output_dir/paired-result.json"
-  result_written=1
+  result_state="$status"
 }
 
 fail() {
@@ -249,9 +250,13 @@ finish() {
   local status=$?
   trap - EXIT INT TERM
   set +e
-  if [[ "$status" -ne 0 && "$result_written" -eq 0 ]]; then
-    [[ ! -f "$work_dir/server-result.json" ]] || current_stage="$(server_failure_stage)"
-    write_result failed "$current_stage"
+  if [[ "$status" -ne 0 ]]; then
+    # An interrupted run must not leave a snapshot that looks publishable next to a failed result.
+    rm -f "$output_dir/$PAIRED_PR_SHA.parquet" "$output_dir/paired-manifest.json"
+    if [[ "$result_state" != failed ]]; then
+      [[ "$current_stage" == convert || ! -f "$work_dir/server-result.json" ]] || current_stage="$(server_failure_stage)"
+      write_result failed "$current_stage"
+    fi
   fi
   if ! cleanup_attempt && [[ "$status" -eq 0 ]]; then
     status=1

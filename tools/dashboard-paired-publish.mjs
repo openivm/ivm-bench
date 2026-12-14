@@ -163,7 +163,7 @@ export async function cleanupPaired(blobs, { days = 30, dryRun = false, now = Da
     if (!(+item.properties.lastModified < cutoff)) continue;
     if (!dryRun) {
       const deleted = await blobs.getBlobClient(item.name).deleteIfExists({ conditions: { ifMatch: item.properties.etag } })
-        .then(() => true, error => {
+        .then(result => result.succeeded === true, error => {
           if (error.statusCode !== 412) throw error;
           return false;
         });

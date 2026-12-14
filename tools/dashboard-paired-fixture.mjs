@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { engine, inventory, writePairedSnapshot } from './dashboard-paired-convert.mjs';
 
@@ -90,9 +90,10 @@ export function buildFixture(output, options = {}) {
     const { pr } = writeFixtureTree(root, options);
     const requested = resolve(output);
     const target = requested.endsWith('.parquet') ? requested : join(requested, `${pr}.parquet`);
-    const manifest = writePairedSnapshot(root, { dataset: 'synthetic', generatedAt: '2026-05-01T12:00:00.000Z', output: join(root, `${pr}.parquet`) });
+    const staged = join(root, basename(target));
+    const manifest = writePairedSnapshot(root, { dataset: 'synthetic', generatedAt: '2026-05-01T12:00:00.000Z', output: staged });
     mkdirSync(dirname(target), { recursive: true });
-    cpSync(join(root, `${pr}.parquet`), target);
+    cpSync(staged, target);
     writeFileSync(join(dirname(target), 'paired-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
     return manifest;
   } finally {

@@ -114,8 +114,10 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, typeof value === 'string' ? value : JSON.stringify(value));
   };
-  const names = ['spark', 'spark-openivm', 'duckdb'];
+  const names = ['spark', 'spark-openivm', 'duckdb', 'materialize-emulator', 'databricks-openivm'];
   const durations = [2, 3, 4];
+  const recorded = { 'materialize-emulator': { correctness_validation: { status: 'passed' } },
+    'databricks-openivm': { openivm_validation: { status: 'error' } } };
   write('ci-results/engine-coverage.json', { passed: true, experiments: [{
     batch_count: 3, params: { scale_factor: 10, workload: 'standard' },
     engines: Object.fromEntries(names.map(engine => [engine, {
@@ -125,7 +127,9 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
   write('mount/oat-state/latest/outputs.json', {});
   write('mount/oat-state/latest/exp-000/outputs.json', {
     status: 'completed', scale_factor: 10, engines: Object.fromEntries(names.map(engine => [engine, {
-      status: 'completed', batches: durations.map((duration_s, i) => ({ batch_num: i + 1, status: 'completed', duration_s })),
+      status: 'completed', batches: durations.map((duration_s, i) => ({
+        batch_num: i + 1, status: 'completed', duration_s, ...(recorded[engine] ? { extra: recorded[engine] } : {}),
+      })),
     }])),
     inputs: { workload: 'standard', schedule: 'serial', spark_tunables: { dbt_threads: 4 },
       feature_flags: { openivm_validate: true, storage_metrics: true, openivm_profile_refresh: true, openivm_query_log: false } },
@@ -143,7 +147,7 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
     'spark.hadoop.fs.azure.account.key': 'secret',
   } });
   const identity = {
-    commit_sha: 'c'.repeat(40), committed_at: '2026-12-01T08:00:00Z', workflow: 'GCI',
+    commit_sha: 'c'.repeat(40), executed_sha: 'e'.repeat(40), committed_at: '2026-12-01T08:00:00Z', workflow: 'GCI',
     job_url: 'https://github.com/openivm/ivm-bench/actions/runs/7/job/9', runner_labels: ['self-hosted', 'ivm-bench-azure', 'bad label!'],
   };
   const { run } = convert(root, identity).rows;
@@ -157,6 +161,9 @@ test('ordinary runs carry per-engine runtime, validation and job context, and dr
     validation: { mode: 'digest', status: 'passed' },
   });
   assert.deepEqual(runtime.spark.validation, { mode: 'not_applicable', status: 'not_applicable' });
+  assert.deepEqual(runtime['materialize-emulator'].validation, { mode: 'exact', status: 'passed' });
+  assert.deepEqual(runtime['databricks-openivm'].validation, { mode: 'exact', status: 'failed' });
+  assert.deepEqual([run[0].commit_sha, run[0].benchmark_commit_sha], ['c'.repeat(40), 'e'.repeat(40)]);
   assert.equal(runtime.spark.versions, undefined);
   assert.equal(run[0].input_id ?? null, null);
   const loose = convert(root, { ...identity, job_url: 'https://evil.example/x', runner_labels: 'self-hosted', workflow: 'a\nb' }).rows.run[0];
