@@ -20,9 +20,10 @@ started from a clean checkout of ivm-bench.
 | Engine | Spark OpenIVM on Spark 4.1 only (Spark 4.1.0, Scala 2.13.17, JDK 21, Delta 4.2.0) |
 | Workload | Standard TPC-DI, batch mix 100/1/2, `dbt_threads=4` by default (`DBT_THREADS` sets another positive integer, up to 999, recorded as `engine_config_json.dbt_threads`) |
 | Scale factor | 100 (`PAIRED_SCALE_FACTOR` lowers it for qualification only) |
-| Order | vanilla `spark` B1-B3 as an unmeasured warm-up, then `main` B1-B3, then the PR B1-B3 |
+| Batches | B1-B3 by default; `PAIRED_BATCHES=1,2` skips B3 on the warm-up and both measured legs (see [Skipping batch 3](#skipping-batch-3)) |
+| Order | vanilla `spark` as an unmeasured warm-up, then `main`, then the PR, each over the same batches |
 | Repetitions | none; one measured pass per commit |
-| E2E | the sum of `engine_batch.duration_s` over the three batches, not CI elapsed time |
+| E2E | the sum of `engine_batch.duration_s` over the executed batches (all three by default), not CI elapsed time |
 | Pins | each commit builds with the OpenIVM, LPTS and DuckDB pins of its own `spark-ext/dev/pins.env` |
 | Validation | not run at SF100; the Parquet records `validation_mode=disabled`, `validation_status=not_run` (`PAIRED_VALIDATION=digest` is qualification-only) |
 
@@ -102,7 +103,7 @@ usual choice in CI.
 | File | Written |
 |---|---|
 | `<PAIRED_PR_SHA>.parquet` | after both measured legs completed |
-| `paired-manifest.json` | with the Parquet: comparison, execution ids, E2E and per-batch seconds, input and config ids, Parquet SHA-256 |
+| `paired-manifest.json` | with the Parquet: comparison, execution ids, executed `batches`, E2E and per-batch seconds, input and config ids, Parquet SHA-256 |
 | `paired-result.json` | always: `{schema, status, failure_stage, comparison_id}` |
 
 `failure_stage` is one of `build`, `inputs`, `warmup`, `main`, `pr`, `verify` or `convert`, never free text.
@@ -127,6 +128,26 @@ The snapshot follows the additive 1.1 dashboard contract in [`tools/dashboard-co
 see the [dashboard producer notes](../tools/dashboard-README.md). Every run-owned row carries an `execution_id`
 (`<run>.<attempt>.main` and `<run>.<attempt>.pr`) so two runs of the same Spark commit stay distinct, and the two
 roles are paired per model by exact `model_id`, `batch` and `execution_id`.
+
+### Skipping batch 3
+
+`PAIRED_BATCHES=1,2` runs only B1 and B2 on the warm-up and both measured legs; the default `1,2,3` (also when unset or
+empty) is unchanged, and any other value is rejected with exit 2 before anything is built. Datagen still stages all
+three batches, so the verified source inputs (`manifest_sha256`) are identical either way. What the files record:
+
+| Where | Default | `PAIRED_BATCHES=1,2` |
+|---|---|---|
+| `engine_config_json.batches` (always written; the only list-valued config key) | `[1,2,3]` | `[1,2]` |
+| `batch_insert_pct_json` and `input_manifest_json.batch_insert_pct` (executed batches only) | `{"1":100,"2":1,"3":2}` | `{"1":100,"2":1}` |
+| `engine_batch` rows per execution | 3 | 2 |
+| `model` rows per execution | 3 x 49 | 2 x 49 |
+| `paired-manifest.json` `batches`; `executions[].batch_s` aligned to it | `[1,2,3]` | `[1,2]` |
+| `executions[].e2e_s` | sum of 3 batches | sum of 2 batches |
+
+A skipped batch emits no `engine_batch` or `model` row, so the intent is read from `batches`, never from missing rows.
+The converter requires exactly the requested set (every requested batch present and succeeded, none outside it) and
+the publisher cross-checks the manifest against the Parquet. `input_id` and `config_id` differ between the two
+variants because the batch set is part of both. Parquet written before this field existed means `[1,2,3]`.
 
 ## Publishing
 

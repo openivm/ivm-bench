@@ -3,6 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { openDataset } from './dashboard-data.ts';
+import { batchSets } from './dashboard-metadata.mjs';
 import { pairedRetentionDays } from './dashboard-parquet.mjs';
 
 export const producer = 'openivm_spark_sf100';
@@ -74,8 +75,15 @@ async function validateManifest(manifest, file, canonical, run) {
     throw new Error('Manifest hash or size does not match the Parquet.');
   }
   const { runs, batches } = await readPaired(data, parquet, canonical.sha, run);
+  // The Parquet's own record of the executed batches decides which rows the manifest must cover.
+  const requested = runs.map(row => JSON.parse(row.engine_config_json ?? '{}').batches ?? [1, 2, 3]);
+  if (requested.some(list => list.join() !== requested[0].join()) || !batchSets.some(set => set.join() === requested[0].join())
+      || !Array.isArray(manifest.batches) || manifest.batches.join() !== requested[0].join()
+      || batches.length !== runs.length * requested[0].length || batches.some(item => !requested[0].includes(item.batch))) {
+    throw new Error('Manifest batches do not match the Parquet.');
+  }
   const expected = runs.map(row => {
-    const batch_s = [1, 2, 3].map(batch => batches.find(item => item.execution_id === row.execution_id && item.batch === batch)?.duration_s);
+    const batch_s = requested[0].map(batch => batches.find(item => item.execution_id === row.execution_id && item.batch === batch)?.duration_s);
     return { role: row.comparison_role, execution_id: row.execution_id, commit_sha: row.commit_sha, batch_s };
   });
   const same = (a, b) => a.length === b.length && a.every((value, index) => Number.isFinite(value) && Math.abs(value - b[index]) < 1e-9);

@@ -1823,6 +1823,7 @@ class Orchestrator(PairedRunMixin):
         self._config.workload = inputs.workload
         self._config.refresh_count = inputs.refresh_count
         self._config.refresh_pct = inputs.refresh_pct
+        self._config.legacy_batch_count = inputs.legacy_batch_count
         self._config.scale_factor = inputs.scale_factor
         self._config.batch_2_days = inputs.batch_2_days
         self._config.batch_1_pct = inputs.batch_1_pct

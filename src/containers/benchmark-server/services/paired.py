@@ -19,7 +19,9 @@ BATCH_PCT = {"1": "100", "2": "1", "3": "2"}
 DEFAULT_DBT_THREADS = 4
 MAX_DBT_THREADS = 999
 VALIDATION_MODES = ("disabled", "digest")
-BATCHES = (1, 2, 3)
+# Batch 3 may be skipped. Datagen always stages all three batches, so the inputs stay identical either way.
+DEFAULT_BATCHES = [1, 2, 3]
+ALLOWED_BATCHES = ([1, 2, 3], [1, 2])
 PROFILE_EXPORT = "spark-openivm-profile-export-batch1.json"
 # Delta MERGE settings that decide how the cached MERGE source is handled, as Spark itself reports them.
 MERGE_SETTINGS = {
@@ -204,13 +206,14 @@ def verify_build_info(bin_dir: str, source_sha: str, pins_env: Dict[str, str]) -
             raise PairedError("build", f"The {key} revision compiled into the OpenIVM bundle is not its pin.")
 
 
-def input_manifest(scale_factor: int, generator_revision: str, source: Dict[str, Any]) -> Dict[str, Any]:
+def input_manifest(scale_factor: int, generator_revision: str, source: Dict[str, Any],
+                   batches: List[int] = DEFAULT_BATCHES) -> Dict[str, Any]:
     return {
         "workload": "standard",
         "scale_factor": scale_factor,
         "generator": "digen",
         "generator_revision": generator_revision,
-        "batch_insert_pct": {key: int(value) for key, value in BATCH_PCT.items()},
+        "batch_insert_pct": {str(batch): int(BATCH_PCT[str(batch)]) for batch in batches},
         "delta_table_count": source["delta_table_count"],
         "manifest_sha256": source["manifest_sha256"],
     }
@@ -238,6 +241,7 @@ def validate_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
     need(plan.get("validation_mode", "disabled") in VALIDATION_MODES, "validation_mode")
     threads = plan.get("dbt_threads", DEFAULT_DBT_THREADS)
     need(isinstance(threads, int) and not isinstance(threads, bool) and 1 <= threads <= MAX_DBT_THREADS, "dbt_threads")
+    need(plan.get("batches", DEFAULT_BATCHES) in ALLOWED_BATCHES, "batches")
     need(_REPO.match(text(plan.get("source_repo"))), "source_repo")
     need(_HEX40.match(text(benchmark.get("commit_sha"))), "benchmark commit")
     need(_REPO.match(text(benchmark.get("repo"))), "benchmark repository")
@@ -261,6 +265,10 @@ def read_role_files(source_dir: str) -> Dict[str, Dict[str, str]]:
 
 def dbt_threads(plan: Dict[str, Any]) -> int:
     return plan.get("dbt_threads", DEFAULT_DBT_THREADS)
+
+
+def batches(plan: Dict[str, Any]) -> List[int]:
+    return list(plan.get("batches", DEFAULT_BATCHES))
 
 
 def validating(plan: Dict[str, Any]) -> bool:
@@ -308,7 +316,7 @@ def validation_record(plan: Dict[str, Any], leg_dirs: Dict[str, str]) -> Dict[st
     if not validating(plan):
         return {"mode": "disabled", "status": "not_run"}
     for leg_dir in leg_dirs.values():
-        for batch in BATCHES:
+        for batch in batches(plan):
             read_validation(leg_dir, batch)
     return {"mode": "digest", "status": "passed"}
 

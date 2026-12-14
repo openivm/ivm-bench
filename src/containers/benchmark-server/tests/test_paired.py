@@ -140,11 +140,24 @@ class PlanTest(unittest.TestCase):
             lambda p: p.update(run_attempt=0),
             lambda p: p["roles"]["main"].update(source_dir="relative/main"),
             lambda p: p.update(validation_mode="exact"),
+            lambda p: p.update(batches=[1, 3]),
+            lambda p: p.update(batches=[1]),
         ):
             broken = make_plan("/mnt/paired")
             mutate(broken)
             with self.assertRaises(paired.PairedError):
                 paired.validate_plan(broken)
+
+    def test_batch_3_can_be_skipped_and_the_input_mix_lists_only_executed_batches(self):
+        plan = make_plan("/mnt/paired")
+        source = {"delta_table_count": 20, "manifest_sha256": "sha256:" + "0" * 64}
+        self.assertEqual(paired.batches(plan), [1, 2, 3])
+        self.assertEqual(paired.input_manifest(100, "g" * 40, source, paired.batches(plan))["batch_insert_pct"],
+                         {"1": 100, "2": 1, "3": 2})
+        plan["batches"] = [1, 2]
+        self.assertEqual(paired.batches(paired.validate_plan(plan)), [1, 2])
+        self.assertEqual(paired.input_manifest(100, "g" * 40, source, paired.batches(plan))["batch_insert_pct"],
+                         {"1": 100, "2": 1})
 
     def test_context_records_honest_validation_and_only_known_role_facts(self):
         plan = make_plan("/mnt/paired")
@@ -190,10 +203,10 @@ class LegEvidenceTest(unittest.TestCase):
                   "results": [{"schema": "gold", "name": name, "unique_id": f"model.tpcdi.{name}", "status": "pass",
                                "diff_count": 0} for name in models]}
         with tempfile.TemporaryDirectory() as leg:
-            for batch in paired.BATCHES:
+            for batch in paired.batches(plan):
                 self.write(leg, f"run-spark-openivm-batch{batch}.json",
                            {"nodes": [{"unique_id": f"model.tpcdi.{name}", "resource_type": "model"} for name in models]})
-            for batch in paired.BATCHES[:-1]:
+            for batch in paired.batches(plan)[:-1]:
                 self.write(leg, f"validation-spark-openivm-batch{batch}.json", passed)
             with self.assertRaises(paired.PairedError):
                 paired.validation_record(plan, {"main": leg})

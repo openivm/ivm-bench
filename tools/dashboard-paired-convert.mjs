@@ -34,9 +34,10 @@ function roleRows(dir, role, context, manifest, validated) {
   const experiment = json(dir, `${folder}/experiment.json`);
   const result = experiment.engines?.[engine];
   check(experiment.status === 'completed' && Object.keys(experiment.engines ?? {}).join() === engine, `${role} experiment is incomplete.`);
-  check(result?.status === 'completed' && result.batches?.length === 3, `${role} engine did not complete three batches.`);
+  check(result?.status === 'completed' && result.batches?.length === validated.batches.length,
+    `${role} engine did not complete every requested batch.`);
   check(experiment.scale_factor === manifest.scale_factor && experiment.inputs?.workload === manifest.workload, `${role} workload does not match the inputs.`);
-  for (const n of [1, 2, 3]) {
+  for (const n of validated.batches) {
     check(Number(experiment.inputs?.[`batch_${n}_pct`]) === manifest.batch_insert_pct[n], `${role} batch mix does not match the inputs.`);
   }
 
@@ -57,10 +58,10 @@ function roleRows(dir, role, context, manifest, validated) {
     },
   });
 
-  check(rows.engine_batch.length === 3, `${role} must have exactly three engine batches.`);
-  for (const n of [1, 2, 3]) {
+  check(rows.engine_batch.length === validated.batches.length, `${role} must have exactly the requested engine batches.`);
+  for (const n of validated.batches) {
     const batch = rows.engine_batch.find(row => row.batch === n);
-    check(batch.status === 'succeeded' && number(batch.duration_s) !== null && batch.models_total === expected.size
+    check(batch && batch.status === 'succeeded' && number(batch.duration_s) !== null && batch.models_total === expected.size
       && batch.models_failed === 0 && batch.models_skipped === 0, `${role} batch ${n} did not run every model successfully.`);
     const models = rows.model.filter(row => row.batch === n);
     const ids = new Set(models.map(row => row.model_id));
@@ -111,6 +112,8 @@ export function convertPaired(dir) {
   const config = meta.engineConfig(context.engine_config);
   check(Number.isSafeInteger(config?.dbt_threads) && config.dbt_threads >= 1 && config.dbt_threads <= 999,
     'engine configuration is missing or unsupported.');
+  check(config.batches && Object.keys(manifest.batch_insert_pct).join() === config.batches.join(),
+    'the executed batches do not match the batch mix.');
   const validation_mode = context.validation?.mode;
   const validation_status = context.validation?.status;
   check(['disabled', 'digest', 'exact'].includes(validation_mode)
@@ -118,7 +121,7 @@ export function convertPaired(dir) {
   const input_text = meta.canonical(manifest);
   const config_text = meta.canonical(config);
   const validated = {
-    run_id, run_attempt, workload: `tpc-di/${manifest.workload}/sf${manifest.scale_factor}`,
+    run_id, run_attempt, workload: `tpc-di/${manifest.workload}/sf${manifest.scale_factor}`, batches: config.batches,
     source_repo: meta.repo(context.source_repo), benchmark_repo: meta.repo(context.benchmark?.repo),
     benchmark_commit_sha: meta.sha(context.benchmark?.commit_sha),
     input_text, input_id: meta.digest(input_text), config_text, config_id: meta.digest(config_text),
@@ -139,9 +142,9 @@ export function writePairedSnapshot(dir, { dataset = 'ci', generatedAt = new Dat
   const bytes = readFileSync(file);
   const manifest = {
     schema: 'ivmbench.paired-manifest/1', comparison_id: paired.comparison_id, parquet: basename(file),
-    parquet_sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, parquet_bytes: bytes.length,
+    parquet_sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, parquet_bytes: bytes.length, batches: paired.batches,
     executions: paired.snapshots.map(rows => {
-      const batch_s = [1, 2, 3].map(n => rows.engine_batch.find(row => row.batch === n).duration_s);
+      const batch_s = paired.batches.map(n => rows.engine_batch.find(row => row.batch === n).duration_s);
       const [{ comparison_role: role, execution_id, commit_sha }] = rows.run;
       return { role, execution_id, commit_sha, e2e_s: batch_s.reduce((sum, value) => sum + value, 0), batch_s };
     }),

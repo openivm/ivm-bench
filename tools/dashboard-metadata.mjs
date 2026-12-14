@@ -12,6 +12,10 @@ export const versionKeys = ['spark', 'scala', 'java', 'delta', 'livy', 'dbt', 'd
 export const configKeys = ['dbt_threads', 'schedule', 'spark_driver_memory', 'spark_driver_cores', 'container_cpu_limit',
   'container_memory_limit_gb', 'openivm_validate', 'openivm_profile_refresh', 'openivm_query_log', 'storage_metrics', 'spark_metrics_capture',
   'delta_merge_materialize_source', 'delta_merge_fail_source_cached'];
+// Batch 3 may be skipped, so the executed batches are recorded explicitly rather than inferred from row counts.
+export const batchSets = [[1, 2, 3], [1, 2]];
+export const batchList = value => Array.isArray(value) && batchSets.some(set => set.length === value.length && set.every((n, i) => value[i] === n))
+  ? [...value] : null;
 // Spark's own report of how the Delta MERGE source is treated, mapped to the configuration keys above.
 const mergeSettingKeys = {
   'spark.databricks.delta.merge.materializeSource': 'delta_merge_materialize_source',
@@ -91,8 +95,10 @@ export const pins = value => nonEmpty(pick(value, pinKeys, sha));
 export const pinRepos = value => nonEmpty(pick(value, pinKeys, repo));
 export const artifactHashes = value => nonEmpty(pick(value, artifactKeys, entry => match(entry, sha256)));
 export const engineVersions = value => nonEmpty(pick(value, versionKeys, entry => match(entry, word)));
-export const engineConfig = value => nonEmpty(pick(value, configKeys, entry =>
-  typeof entry === 'boolean' || Number.isSafeInteger(entry) ? entry : match(entry, configString)));
+export const engineConfig = value => nonEmpty({
+  ...pick(value, configKeys, entry => typeof entry === 'boolean' || Number.isSafeInteger(entry) ? entry : match(entry, configString)),
+  ...pick(value, ['batches'], batchList),
+});
 export const mergeConfig = settings => Object.fromEntries(Object.entries(mergeSettingKeys).flatMap(([key, name]) => {
   const value = settings?.[key];
   return typeof value === 'string' && configString.test(value) ? [[name, value === 'true' || value === 'false' ? value === 'true' : value]] : [];
@@ -123,7 +129,9 @@ export function engineRuntime(value) {
 export function inputManifest(value) {
   const source = plain(value);
   const percentages = plain(source.batch_insert_pct);
-  const batches = Object.fromEntries(['1', '2', '3'].map(batch => [batch, integer(percentages[batch], 0, 100)]));
+  const listed = Object.keys(percentages).sort();
+  const executed = batchSets.some(set => set.join(',') === listed.join(',')) ? listed : [];
+  const batches = Object.fromEntries(executed.map(batch => [batch, integer(percentages[batch], 0, 100)]));
   const manifest = {
     workload: source.workload === 'standard' ? 'standard' : null,
     scale_factor: integer(source.scale_factor, 1, 100000),
@@ -133,7 +141,7 @@ export function inputManifest(value) {
     delta_table_count: integer(source.delta_table_count, 1, 10000),
     manifest_sha256: match(source.manifest_sha256, sha256),
   };
-  if (Object.values(batches).includes(null) || Object.entries(manifest).some(([key, entry]) => key !== 'batch_insert_pct' && entry === null)) {
+  if (!executed.length || Object.values(batches).includes(null) || Object.entries(manifest).some(([key, entry]) => key !== 'batch_insert_pct' && entry === null)) {
     throw new Error('Input manifest is incomplete or invalid.');
   }
   return manifest;

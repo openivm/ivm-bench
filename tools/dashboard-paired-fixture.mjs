@@ -9,11 +9,13 @@ const hex = seed => createHash('sha1').update(seed).digest('hex');
 const sha256 = seed => `sha256:${createHash('sha256').update(seed).digest('hex')}`;
 const layers = { bronze: 0, silver: 1, gold: 2 };
 
-function writeLeg(root, role, sha, scale, factor) {
+const mix = { 1: 100, 2: 1, 3: 2 };
+
+function writeLeg(root, role, sha, scale, factor, executed) {
   const dir = join(root, 'legs', role);
   mkdirSync(join(dir, 'dbt-server'), { recursive: true });
   const start = Date.parse(role === 'main' ? '2026-05-01T10:00:00Z' : '2026-05-01T11:00:00Z');
-  const batches = [1, 2, 3].map(n => ({
+  const batches = executed.map(n => ({
     batch_num: n, status: 'completed', duration_s: Number((((n === 1 ? 900 : 60 * n) * factor) + (sha.charCodeAt(0) % 7)).toFixed(3)),
     extra: { wall_window_start_ms: start + n * 1_200_000, wall_window_end_ms: start + n * 1_200_000 + 1_000_000 },
   }));
@@ -26,7 +28,7 @@ function writeLeg(root, role, sha, scale, factor) {
     nodes: inventory.models.map(model => ({ unique_id: model.model_id, name: model.model_name, schema: model.layer, resource_type: 'model', role: 'model' })),
     edges: [],
   }));
-  for (const n of [1, 2, 3]) {
+  for (const n of executed) {
     writeFileSync(join(dir, 'dbt-server', `run-${engine}-batch${n}.json`), JSON.stringify({
       full_refresh: false,
       nodes: inventory.models.map((model, index) => ({
@@ -43,7 +45,7 @@ function writeLeg(root, role, sha, scale, factor) {
 }
 
 // Writes a synthetic but fully valid paired input tree into `root`.
-export function writeFixtureTree(root, { sameSha = false, scale = 100 } = {}) {
+export function writeFixtureTree(root, { sameSha = false, scale = 100, batches = [1, 2, 3] } = {}) {
   mkdirSync(root, { recursive: true });
   const main = hex('main-tip'), pr = sameSha ? main : hex('pr-head');
   const pins = sha => ({ openivm: hex(`openivm-${sha}`), lpts: hex(`lpts-${sha}`), duckdb: hex(`duckdb-${sha}`),
@@ -63,8 +65,8 @@ export function writeFixtureTree(root, { sameSha = false, scale = 100 } = {}) {
     renderer_commit_sha: hex('renderer'),
     validation: { mode: 'disabled', status: 'not_run' },
     input_manifest: { workload: 'standard', scale_factor: scale, generator: 'digen', generator_revision: hex('generator'),
-      batch_insert_pct: { 1: 100, 2: 1, 3: 2 }, delta_table_count: 20, manifest_sha256: sha256(`inputs-${scale}`) },
-    engine_config: { dbt_threads: 4, schedule: 'batch', spark_driver_memory: '24g', spark_driver_cores: 8, openivm_validate: false,
+      batch_insert_pct: Object.fromEntries(batches.map(n => [n, mix[n]])), delta_table_count: 20, manifest_sha256: sha256(`inputs-${scale}`) },
+    engine_config: { dbt_threads: 4, batches, schedule: 'batch', spark_driver_memory: '24g', spark_driver_cores: 8, openivm_validate: false,
       openivm_profile_refresh: false, openivm_query_log: false, storage_metrics: true, spark_metrics_capture: true,
       delta_merge_materialize_source: 'none', delta_merge_fail_source_cached: false },
     protocol: { warmup_duration_s: 1980.5 },
@@ -76,8 +78,8 @@ export function writeFixtureTree(root, { sameSha = false, scale = 100 } = {}) {
     },
   };
   writeFileSync(join(root, 'paired-context.json'), JSON.stringify(context));
-  writeLeg(root, 'main', main, scale, 1);
-  writeLeg(root, 'pr', pr, scale, 0.93);
+  writeLeg(root, 'main', main, scale, 1, batches);
+  writeLeg(root, 'pr', pr, scale, 0.93, batches);
   return { context, main, pr };
 }
 
@@ -99,7 +101,10 @@ export function buildFixture(output, options = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [output, flag] = process.argv.slice(2);
-  if (!output || ![undefined, '--same-sha'].includes(flag)) throw new Error('Usage: dashboard-paired-fixture.mjs <out.parquet|out-dir> [--same-sha]');
-  console.log(JSON.stringify(buildFixture(output, { sameSha: flag === '--same-sha' })));
+  const [output, ...flags] = process.argv.slice(2);
+  const known = ['--same-sha', '--skip-batch-3'];
+  if (!output || flags.some(flag => !known.includes(flag))) {
+    throw new Error('Usage: dashboard-paired-fixture.mjs <out.parquet|out-dir> [--same-sha] [--skip-batch-3]');
+  }
+  console.log(JSON.stringify(buildFixture(output, { sameSha: flags.includes('--same-sha'), batches: flags.includes('--skip-batch-3') ? [1, 2] : [1, 2, 3] })));
 }

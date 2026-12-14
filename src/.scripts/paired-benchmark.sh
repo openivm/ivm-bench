@@ -28,6 +28,9 @@
 #                           at a small scale factor. Real SF100 measurements keep the default.
 #   DBT_THREADS             dbt model concurrency for the Spark and OpenIVM legs, a positive integer up to 999
 #                           (default 4). The value is recorded as engine_config_json.dbt_threads.
+#   PAIRED_BATCHES          1,2,3 (default) or 1,2 to skip batch 3 on the warm-up and both measured legs. Datagen
+#                           still stages all three batches. The executed set is recorded as
+#                           engine_config_json.batches and the manifest's batches; E2E sums only those batches.
 #
 # Output directory:
 #   <PAIRED_PR_SHA>.parquet, paired-manifest.json (only after both measured legs completed)
@@ -195,8 +198,9 @@ if [[ ! "$PAIRED_MAIN_SHA" =~ $sha_pattern || ! "$PAIRED_PR_SHA" =~ $sha_pattern
    || ( -n "${PAIRED_RENDERER_SHA:-}" && ! "${PAIRED_RENDERER_SHA:-}" =~ $sha_pattern ) \
    || ( -n "${PAIRED_PR_NUMBER:-}" && ! "${PAIRED_PR_NUMBER:-}" =~ ^[0-9]{1,9}$ ) \
    || ! "${PAIRED_VALIDATION:-disabled}" =~ ^(disabled|digest)$ \
-   || ! "${DBT_THREADS:-4}" =~ ^[1-9][0-9]{0,2}$ ]]; then
-  echo 'ERROR: A commit, repository, scale factor, PR number, validation mode or DBT_THREADS (1-999) is not valid.' >&2
+   || ! "${DBT_THREADS:-4}" =~ ^[1-9][0-9]{0,2}$ \
+   || ! "${PAIRED_BATCHES:-1,2,3}" =~ ^(1,2,3|1,2)$ ]]; then
+  echo 'ERROR: A commit, repository, scale factor, PR number, validation mode, DBT_THREADS (1-999) or PAIRED_BATCHES (1,2,3 or 1,2) is not valid.' >&2
   exit 2
 fi
 validate_output_dir || exit 2
@@ -312,7 +316,7 @@ write_plan() {
     --arg labels "${PAIRED_RUNNER_LABELS:-}" --arg runner_name "${RUNNER_NAME:-}" \
     --arg runner_os "${RUNNER_OS:-}" --arg runner_arch "${RUNNER_ARCH:-}" \
     --arg renderer "${PAIRED_RENDERER_SHA:-}" --arg validation "${PAIRED_VALIDATION:-disabled}" \
-    --argjson threads "${DBT_THREADS:-4}" \
+    --argjson threads "${DBT_THREADS:-4}" --argjson batches "[${PAIRED_BATCHES:-1,2,3}]" \
     --argjson host "$(tools/scripts/host-metadata.sh)" --argjson main "$main_meta" --argjson pr "$pr_meta" '
     def present: if . == "" then null else . end;
     {schema: "ivmbench.paired-plan/1", run_id: $run_id, run_attempt: $attempt, scale_factor: $scale,
@@ -321,7 +325,7 @@ write_plan() {
      workflow: {name: ($workflow | present), job: ($job | present), job_url: ($job_url | present), run_url: $run_url},
      runner: {name: ($runner_name | present), os: ($runner_os | present), arch: ($runner_arch | present),
               labels: ($labels | split(",") | map(select(length > 0)))},
-     validation_mode: $validation, dbt_threads: $threads,
+     validation_mode: $validation, dbt_threads: $threads, batches: $batches,
      host: $host, renderer_commit_sha: ($renderer | present), roles: {main: $main, pr: $pr}}
   ' > "$work_dir/plan.json"
 }

@@ -66,6 +66,11 @@ test('rejects incomplete, unverified or mismatched comparisons instead of produc
   mutate(dir => edit(dir, 'legs/pr/experiment.json', run => { run.engines.spark = run.engines['spark-openivm']; }), /experiment is incomplete/);
   mutate(dir => edit(dir, 'paired-context.json', context => { context.validation.status = 'passed'; }), /validation record/);
   mutate(dir => edit(dir, 'paired-context.json', context => { context.engine_config.dbt_threads = 0; }), /engine configuration/);
+  mutate(dir => edit(dir, 'paired-context.json', context => { context.engine_config.batches = [1, 2]; }), /executed batches/);
+  mutate(dir => edit(dir, 'paired-context.json', context => {
+    context.engine_config.batches = [1, 2];
+    delete context.input_manifest.batch_insert_pct[3];
+  }), /every requested batch/);
 });
 
 test('public metadata is allowlisted and canonical digests exclude floats', () => {
@@ -170,6 +175,35 @@ test('shared-key publisher only writes owned, newer-or-equal runs under canonica
   assert.equal((await uploadPaired(container, png, `${sha}.1234567890.1.pr.png`, run)).status, 'stale');
   container.blobs.get(image).metadata = {};
   assert.equal((await uploadPaired(container, png, image, run)).status, 'foreign');
+});
+
+test('a skipped batch 3 is recorded as the executed batch set instead of being inferred from missing rows', async t => {
+  const dir = temp(t);
+  const manifest = buildFixture(dir, { batches: [1, 2] });
+  const source = await openDataset(new File([readFileSync(join(dir, manifest.parquet))], manifest.parquet));
+  for (const run of await source.read('run')) {
+    assert.deepEqual(JSON.parse(run.engine_config_json).batches, [1, 2]);
+    assert.deepEqual(JSON.parse(run.batch_insert_pct_json), { 1: 100, 2: 1 });
+  }
+  const batches = await source.read('engine_batch');
+  assert.deepEqual(batches.map(row => row.batch).sort(), [1, 1, 2, 2]);
+  const models = await source.read('model');
+  assert.equal(models.length, 2 * 2 * 49);
+  assert.ok(models.every(row => row.batch <= 2));
+  assert.deepEqual(manifest.batches, [1, 2]);
+  assert.deepEqual(manifest.executions.map(execution => execution.batch_s.length), [2, 2]);
+  assert.deepEqual(manifest.executions.map(execution => execution.e2e_s),
+    manifest.executions.map(execution => execution.batch_s[0] + execution.batch_s[1]));
+
+  const tree = join(dir, 'tree');
+  writeFixtureTree(tree, { batches: [1, 2] });
+  const real = writePairedSnapshot(tree, { dataset: 'ci' });
+  const file = join(tree, 'paired-manifest.json');
+  const name = `${real.parquet.slice(0, 40)}.manifest.json`;
+  const run = { run_id: '1234567890', run_attempt: '1' };
+  assert.equal((await uploadPaired(fakeContainer(), file, name, run)).status, 'uploaded');
+  writeFileSync(file, JSON.stringify({ ...real, batches: [1, 2, 3] }));
+  await assert.rejects(() => uploadPaired(fakeContainer(), file, name, run), /batches/);
 });
 
 test('cleanup removes only expired blobs this producer owns under canonical names', async () => {

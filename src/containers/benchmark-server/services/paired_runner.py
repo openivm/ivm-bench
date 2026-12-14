@@ -108,7 +108,7 @@ class PairedRunMixin:
         self._paired_prepare_leg(plan, [paired.WARMUP_ENGINE], datagen=True)
         source = paired.source_manifest(os.path.join(repo, "mount", "raw", str(scale_factor), "delta"))
         generator = self._paired_generator_revision(scale_factor)
-        inputs = paired.input_manifest(scale_factor, generator, source)
+        inputs = paired.input_manifest(scale_factor, generator, source, paired.batches(plan))
         self.emit(f"[paired] inputs {source['manifest_sha256'][:23]} ({source['delta_table_count']} Delta tables)")
 
         self._paired_set_stage("warmup")
@@ -135,7 +135,7 @@ class PairedRunMixin:
         validation = paired.validation_record(plan, leg_dirs)
         if validation["mode"] != "disabled":
             for role, leg_dir in leg_dirs.items():
-                summary = [paired.read_validation(leg_dir, batch) for batch in paired.BATCHES]
+                summary = [paired.read_validation(leg_dir, batch) for batch in paired.batches(plan)]
                 self.emit(f"[paired] {role} digest validation passed: "
                           + ", ".join(f"batch {item['batch']} {item['models_checked']} models" for item in summary))
         context = paired.build_context(
@@ -192,6 +192,7 @@ class PairedRunMixin:
             scale_factor=plan["scale_factor"],
             workload="standard",
             batch_1_pct=paired.BATCH_PCT["1"], batch_2_pct=paired.BATCH_PCT["2"], batch_3_pct=paired.BATCH_PCT["3"],
+            legacy_batch_count=len(paired.batches(plan)),
             engines=[engine],
             schedule="serial",
             spark_tunables=SparkTunables(dbt_threads=paired.dbt_threads(plan)),
@@ -282,7 +283,7 @@ class PairedRunMixin:
     def _paired_engine_config(self, plan: Dict[str, Any], engine: str) -> Dict[str, Any]:
         config = compute_engine_configs(self._config)[engine]
         return {
-            "dbt_threads": paired.dbt_threads(plan), "schedule": "serial",
+            "dbt_threads": paired.dbt_threads(plan), "schedule": "serial", "batches": paired.batches(plan),
             "container_cpu_limit": int(config.main_resources.cpus),
             "container_memory_limit_gb": int(config.main_resources.memory_gb),
             "openivm_validate": paired.validating(plan) and engine == paired.ENGINE,
