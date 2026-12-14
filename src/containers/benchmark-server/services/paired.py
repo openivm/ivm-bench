@@ -16,7 +16,8 @@ ROLES = ("main", "pr")
 ENGINE = "spark-openivm"
 WARMUP_ENGINE = "spark"
 BATCH_PCT = {"1": "100", "2": "1", "3": "2"}
-DBT_THREADS = 4
+DEFAULT_DBT_THREADS = 4
+MAX_DBT_THREADS = 999
 VALIDATION_MODES = ("disabled", "digest")
 BATCHES = (1, 2, 3)
 PROFILE_EXPORT = "spark-openivm-profile-export-batch1.json"
@@ -235,6 +236,8 @@ def validate_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
     need(isinstance(plan.get("run_attempt"), int) and 1 <= plan["run_attempt"] <= 1000, "run_attempt")
     need(isinstance(plan.get("scale_factor"), int) and plan["scale_factor"] >= 1, "scale_factor")
     need(plan.get("validation_mode", "disabled") in VALIDATION_MODES, "validation_mode")
+    threads = plan.get("dbt_threads", DEFAULT_DBT_THREADS)
+    need(isinstance(threads, int) and not isinstance(threads, bool) and 1 <= threads <= MAX_DBT_THREADS, "dbt_threads")
     need(_REPO.match(text(plan.get("source_repo"))), "source_repo")
     need(_HEX40.match(text(benchmark.get("commit_sha"))), "benchmark commit")
     need(_REPO.match(text(benchmark.get("repo"))), "benchmark repository")
@@ -254,6 +257,10 @@ def read_role_files(source_dir: str) -> Dict[str, Dict[str, str]]:
     with open(os.path.join(base, "targets", "spark-4.1.env"), encoding="utf-8") as handle:
         target_env = parse_env_text(handle.read())
     return {"pins": pins_env, "target": target_env}
+
+
+def dbt_threads(plan: Dict[str, Any]) -> int:
+    return plan.get("dbt_threads", DEFAULT_DBT_THREADS)
 
 
 def validating(plan: Dict[str, Any]) -> bool:

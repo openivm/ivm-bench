@@ -18,7 +18,7 @@ started from a clean checkout of ivm-bench.
 | | |
 |---|---|
 | Engine | Spark OpenIVM on Spark 4.1 only (Spark 4.1.0, Scala 2.13.17, JDK 21, Delta 4.2.0) |
-| Workload | Standard TPC-DI, batch mix 100/1/2, `dbt_threads=4` |
+| Workload | Standard TPC-DI, batch mix 100/1/2, `dbt_threads=4` by default (`DBT_THREADS` sets another positive integer, up to 999, recorded as `engine_config_json.dbt_threads`) |
 | Scale factor | 100 (`PAIRED_SCALE_FACTOR` lowers it for qualification only) |
 | Order | vanilla `spark` B1-B3 as an unmeasured warm-up, then `main` B1-B3, then the PR B1-B3 |
 | Repetitions | none; one measured pass per commit |

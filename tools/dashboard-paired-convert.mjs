@@ -109,7 +109,8 @@ export function convertPaired(dir) {
   check(run_id && run_attempt && context.comparison_id === `${run_id}.${run_attempt}`, 'run identity is invalid.');
   const manifest = meta.inputManifest(context.input_manifest);
   const config = meta.engineConfig(context.engine_config);
-  check(config?.dbt_threads === 4, 'engine configuration is missing or unsupported.');
+  check(Number.isSafeInteger(config?.dbt_threads) && config.dbt_threads >= 1 && config.dbt_threads <= 999,
+    'engine configuration is missing or unsupported.');
   const validation_mode = context.validation?.mode;
   const validation_status = context.validation?.status;
   check(['disabled', 'digest', 'exact'].includes(validation_mode)

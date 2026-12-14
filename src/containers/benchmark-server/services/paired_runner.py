@@ -194,7 +194,7 @@ class PairedRunMixin:
             batch_1_pct=paired.BATCH_PCT["1"], batch_2_pct=paired.BATCH_PCT["2"], batch_3_pct=paired.BATCH_PCT["3"],
             engines=[engine],
             schedule="serial",
-            spark_tunables=SparkTunables(dbt_threads=paired.DBT_THREADS),
+            spark_tunables=SparkTunables(dbt_threads=paired.dbt_threads(plan)),
             feature_flags=FeatureFlags(
                 allow_engine_failures=False, openivm_validate=paired.validating(plan) and engine == paired.ENGINE,
                 openivm_profile_refresh=True,
@@ -282,7 +282,7 @@ class PairedRunMixin:
     def _paired_engine_config(self, plan: Dict[str, Any], engine: str) -> Dict[str, Any]:
         config = compute_engine_configs(self._config)[engine]
         return {
-            "dbt_threads": paired.DBT_THREADS, "schedule": "serial",
+            "dbt_threads": paired.dbt_threads(plan), "schedule": "serial",
             "container_cpu_limit": int(config.main_resources.cpus),
             "container_memory_limit_gb": int(config.main_resources.memory_gb),
             "openivm_validate": paired.validating(plan) and engine == paired.ENGINE,

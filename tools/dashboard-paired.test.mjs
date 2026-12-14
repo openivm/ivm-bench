@@ -65,7 +65,7 @@ test('rejects incomplete, unverified or mismatched comparisons instead of produc
   mutate(dir => edit(dir, 'legs/pr/experiment.json', run => { run.inputs.batch_2_pct = '5'; }), /batch mix/);
   mutate(dir => edit(dir, 'legs/pr/experiment.json', run => { run.engines.spark = run.engines['spark-openivm']; }), /experiment is incomplete/);
   mutate(dir => edit(dir, 'paired-context.json', context => { context.validation.status = 'passed'; }), /validation record/);
-  mutate(dir => edit(dir, 'paired-context.json', context => { context.engine_config.dbt_threads = 8; }), /engine configuration/);
+  mutate(dir => edit(dir, 'paired-context.json', context => { context.engine_config.dbt_threads = 0; }), /engine configuration/);
 });
 
 test('public metadata is allowlisted and canonical digests exclude floats', () => {
