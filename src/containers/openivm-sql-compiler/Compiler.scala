@@ -87,19 +87,27 @@ object BenchSqlCompiler {
       createSources(in)
       val query = in.get("query").asText()
       val result = MvDryCompile.dryCompile(spark, ident, query)
-      if (result.compiled.sql.isEmpty && result.compiled.initialLoadSql.isEmpty) {
-        // The introspection API suppresses native compiler errors. Recover the
-        // exception here so the warehouse harness retains the actual cause.
-        val (_, _, schemas, qualified) = MvCommandHelper.collectSourceSchemas(spark, query)
-        OpenIvmCompilers.forSession(spark).compile(CompileRequest(name, query, schemas, qualified))
-        throw new IllegalStateException("OpenIVM compilation failed: " + name)
-      }
       val refreshType = result.classification.refreshType
+      // A constant query (no sources) is STATIC: no program, loaded once.
+      if (refreshType != RefreshTypeCode.Static &&
+          result.compiled.sql.isEmpty && result.compiled.initialLoadSql.isEmpty) {
+        val classified = s"$name (${result.classification.refreshTypeName}, reason=${result.classification.reason})"
+        // dryCompile reports compile failures only as a classification.
+        // Compile again so the harness keeps the native compiler's own error.
+        val native = try {
+          val (_, _, schemas, qualified) = MvCommandHelper.collectSourceSchemas(spark, query)
+          OpenIvmCompilers.forSession(spark).compile(CompileRequest(name, query, schemas, qualified))
+          None
+        } catch { case scala.util.control.NonFatal(e) => Some(e) }
+        throw native.fold(new IllegalStateException(s"OpenIVM compilation produced no SQL: $classified"))(e =>
+          new IllegalStateException(s"OpenIVM compilation failed: $classified: ${e.getMessage}", e))
+      }
       val bridgeToken = token(query)
       val rebound = rebind(Seq(result.compiled.sql, result.compiled.initialLoadSql), bridgeToken)
       val Seq(compiledSql, initialLoadSql) = rebound.getOrElse(Seq(result.compiled.sql, result.compiled.initialLoadSql))
       val initialSql =
-        if (refreshType == RefreshTypeCode.FullRefresh || initialLoadSql.isEmpty) query
+        if (refreshType == RefreshTypeCode.FullRefresh || refreshType == RefreshTypeCode.Static ||
+            initialLoadSql.isEmpty) query
         else {
           val translated = LptsSparkDialect.translate(initialLoadSql)
           rebound.fold(translated) { _ =>

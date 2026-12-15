@@ -237,6 +237,31 @@ class DatabricksOpenivmTest(unittest.TestCase):
     @patch.object(backend, "_record_node")
     @patch.object(backend, "_save")
     @patch.object(backend, "compiler")
+    def test_static_constant_model_loads_once_and_never_refreshes(self, compile_sql, _save, _record):
+        # Like IVM-DS meta_ingestion: no sources, so the compiler classifies it STATIC.
+        manifest = {"nodes": {"model.meta": {**self.model("meta"), "compiled_code":
+                    "SELECT CAST('2026-01-01 00:00:00' AS TIMESTAMP) AS ingestion_utc_time"}}, "sources": {}}
+        executor = self.executor()
+        compile_sql.return_value = {
+            "refresh_type": 100, "refresh_type_name": "STATIC", "compiled_sql": "",
+            "initial_sql": manifest["nodes"]["model.meta"]["compiled_code"],
+            "output_schema": {"fields": [{"name": "ingestion_utc_time"}]}}
+        state = {"run_id": "static"}
+        backend.build_models(manifest, state, full_refresh=True, batch_num=1,
+                             threads=1, executor_factory=lambda: executor)
+        self.assertTrue(any("CREATE TABLE" in c.args[0] and "ingestion_utc_time" in c.args[0]
+                            for c in executor.execute.call_args_list))
+
+        executor.reset_mock()
+        compile_sql.reset_mock()
+        backend.build_models(manifest, state, full_refresh=False, batch_num=2,
+                             threads=1, executor_factory=lambda: executor)
+        compile_sql.assert_not_called()
+        executor.execute.assert_not_called()
+
+    @patch.object(backend, "_record_node")
+    @patch.object(backend, "_save")
+    @patch.object(backend, "compiler")
     def test_failed_maintenance_does_not_advance_checkpoint(self, compile_sql, _save, _record):
         executor = self.executor()
         executor.version.return_value = 5
