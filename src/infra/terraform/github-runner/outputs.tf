@@ -42,3 +42,14 @@ output "tunnel_via_bastion_hint" {
   description = "Sample command to open a local tunnel to the first VMSS instance via Bastion."
   value       = module.github_runner.tunnel_via_bastion_hint
 }
+
+output "os_servicing_installer" {
+  description = "Secret-free installer for existing Linux instances; retrieve with terraform output -raw."
+  value       = module.github_runner.os_servicing_installer
+  sensitive   = true
+}
+
+output "os_servicing_script_sha256" {
+  description = "Expected installed_script_sha256 reported by the guest servicing status command."
+  value       = module.github_runner.os_servicing_script_sha256
+}

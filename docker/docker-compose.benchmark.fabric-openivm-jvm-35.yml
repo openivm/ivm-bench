@@ -58,4 +58,4 @@ services:
       - ../mount/raw/${SCALE_FACTOR:-3}/delta:/data/raw/delta:ro
       - ../mount/results/${SCALE_FACTOR:-3}/fabric-openivm-jvm-35:/data/processed/fabric-openivm-jvm-35
       - ../mount/stats/${SCALE_FACTOR:-3}/fabric-openivm-jvm-35:/data/stats
-      - ../mount/bin/spark-openivm:/data/bin:ro
+      - ${SPARK_OPENIVM_BIN_DIR:-../mount/bin/spark-openivm}:/data/bin:ro

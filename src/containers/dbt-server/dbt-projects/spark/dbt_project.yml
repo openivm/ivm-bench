@@ -22,23 +22,26 @@ dispatch:
 on-run-start:
   - "{{ register_tpcdi_sources() }}"
 
+# Absolute roots under spark.sql.warehouse.dir. Delta 4.x resolves a relative
+# LOCATION against the working directory while the Spark 4 catalog resolves it
+# against the database directory, so a relative root leaves tables unreadable.
 models:
   tpcdi:
     bronze:
       +schema: bronze
       +materialized: table
       +file_format: delta
-      +location_root: "none"
+      +location_root: "/data/processed/spark/bronze.db/none"
     silver:
       +schema: silver
       +materialized: table
       +file_format: delta
-      +location_root: "none"
+      +location_root: "/data/processed/spark/silver.db/none"
     gold:
       +schema: gold
       +materialized: table
       +file_format: delta
-      +location_root: "none"
+      +location_root: "/data/processed/spark/gold.db/none"
     work:
       +schema: work
       +materialized: ephemeral

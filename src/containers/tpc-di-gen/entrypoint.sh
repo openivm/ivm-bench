@@ -23,6 +23,8 @@ fi
 BATCHES=$((HORIZON + 1))
 FORMAT="tpc-di-gen/v1"
 SENTINEL="$DIGEN_PATH/.generation-complete"
+REVISION_FILE="${TPCDI_GENERATOR_REVISION_FILE:-/opt/tpcdi-generator-revision}"
+REVISION_MARKER="$DIGEN_PATH/.ivmbench-generator-revision"
 LOG="$DIGEN_PATH/generator.log"
 FAILURE_PATTERN='Exception in thread|pdgf\.common\.util\.xml\.XmlException'
 
@@ -212,6 +214,11 @@ cp -a "$LOCAL_GEN"/. "$DIGEN_PATH"/
 rm -rf "$LOCAL_GEN"
 
 write_verified_manifest
+# Written only for freshly generated output; a revalidated cache keeps whatever
+# marker (or none) it already has.
+GENERATOR_REVISION=$(tr -d '[:space:]' < "$REVISION_FILE")
+[[ "$GENERATOR_REVISION" =~ ^[0-9a-f]{40}$ ]] || fail "invalid generator revision in $REVISION_FILE"
+echo "$GENERATOR_REVISION" > "$REVISION_MARKER"
 mv "$SENTINEL.tmp" "$SENTINEL"
 echo "=== DIGen: Verified ${BATCHES} batches against PDGF audit counts ==="
 echo "=== DIGen: Data generation complete ==="

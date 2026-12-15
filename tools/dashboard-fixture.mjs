@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import contract from './dashboard-contract.json' with { type: 'json' };
+import { engineRuntime } from './dashboard-metadata.mjs';
 import { writeDashboard } from "./dashboard-parquet.mjs";
 
 const folder = new URL('./public/data/', import.meta.url);
@@ -39,6 +40,27 @@ function random() {
 const jitter = (n, amplitude = .08) => Number((n * (1 + amplitude * (2 * random() - 1))).toPrecision(5));
 const bytes = n => BigInt(Math.round(n * 1e9));
 const days = Array.from({ length: 366 }, (_, i) => 365 - i).filter(age => age % 7 !== 3 && age % 7 !== 5);
+const digest = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;
+// Recent snapshots record what each engine ran; older ones stay legacy-shaped (no engine_runtime_json).
+const observedRuntime = age => ({
+  spark: {
+    versions: { spark: '4.1.0', scala: '2.13.17', java: '21', delta: '4.2.0', livy: 'd59ebeccac1ef19942532b139b5f85d0d25a7518' },
+    artifact_hashes: { runtime_image: digest(`spark:${age}`) },
+    config: { dbt_threads: 4, schedule: 'serial', storage_metrics: true, spark_metrics_capture: true },
+    validation: { mode: 'not_applicable', status: 'not_applicable' },
+  },
+  'spark-openivm': {
+    versions: { spark: '4.1.0', scala: '2.13.17', java: '21', delta: '4.2.0', livy: 'd59ebeccac1ef19942532b139b5f85d0d25a7518' },
+    artifact_hashes: { runtime_image: digest(`spark-openivm:${age}`), spark_openivm_jar: digest(`jar:${age}`), native_bundle: digest(`native:${age}`) },
+    config: { dbt_threads: 4, schedule: 'serial', storage_metrics: true, spark_metrics_capture: true, openivm_validate: false, openivm_profile_refresh: true, openivm_query_log: true,
+      delta_merge_materialize_source: 'none', delta_merge_fail_source_cached: false },
+    validation: { mode: 'digest', status: 'not_run' },
+  },
+  'duckdb-openivm': {
+    config: { schedule: 'serial', storage_metrics: true, openivm_validate: true, openivm_profile_refresh: true },
+    validation: { mode: 'exact', status: 'passed' },
+  },
+});
 const runs = [];
 
 for (const [index, age] of days.entries()) {
@@ -59,6 +81,11 @@ for (const [index, age] of days.entries()) {
     scale_factor: 10, workload: 'tpc-di/standard/sf10', batch_insert_pct_json: JSON.stringify({ 1: 100, 2: 1, 3: 2 }),
     engine_versions_json: JSON.stringify(Object.fromEntries(Object.entries(engines).map(([id, profile]) =>
       [id, id === 'duckdb-openivm' && age <= 6 ? '0.16.0' : profile[7]]))),
+    ...(age <= 6 ? {
+      engine_runtime_json: engineRuntime(observedRuntime(age)),
+      job_url: `https://github.com/openivm/ivm-bench/actions/runs/${index + 1}/job/${index + 101}`,
+      runner_labels_json: JSON.stringify(['self-hosted', 'Linux', 'X64', 'ivm-bench-azure']),
+    } : {}),
   });
   const baseSpark = [];
   for (const [engine, [duration, cpu, visible, amplification, covered, total, memory]] of Object.entries(engines)) {
@@ -173,6 +200,7 @@ for (const [index, age] of days.entries()) {
 
 const metadata = { dataset: "synthetic", generatedAt: generated, workload: "tpc-di/standard/sf10" };
 writeDashboard(fileURLToPath(new URL("_server.parquet", folder)), runs, metadata);
+writeDashboard(fileURLToPath(new URL("ordinary-runtime.parquet", folder)), runs.slice(-1), metadata);
 writeDashboard(fileURLToPath(new URL("one-commit.parquet", folder)), runs.slice(-1), { ...metadata, legacy: true });
 writeDashboard(fileURLToPath(new URL("incompatible.parquet", folder)), runs.slice(-1), { ...metadata, schemaVersion: "2.0" });
 console.log(`Wrote ${runs.length} synthetic commits plus alternate fixtures.`);

@@ -13,14 +13,63 @@ release for the target repository. That version is embedded in cloud-init for ne
 and reimaged instances; apply also mints a fresh registration token.
 Use the canonical `GH_REPO=https://github.com/openivm/ivm-bench` in `.env`. The GitHub API redirects the old repository name, but runner registration does not.
 
-Every `apply` reimages all VMSS instances so they re-run cloud-init and
-re-register with the freshly minted token. The instances reboot simultaneously,
-so expect a brief runner outage mid-apply.
+The scale set uses **Manual** upgrades, and its AzureRM provider explicitly sets
+`roll_instances_when_required = false` and `reimage_on_manual_upgrade = false`.
+Manual mode alone is insufficient: AzureRM otherwise rolls model changes such
+as `custom_data` to existing guests and can reimage them. With both provider
+switches disabled, `apply` updates the model without reimaging existing runners
+or interrupting their jobs. The former
+`terraform_data.reimage_runners` trigger is removed; its state-only deletion
+does not delete an Azure resource. Roll out guest changes only after draining
+each instance, then verify its servicing configuration and runner health before
+moving to the next one. Updating the model alone is not a completed guest rollout.
+
+Before planning against an existing pool, reconcile `.env` with its state and
+live configuration, including region, SKU, capacity and SSH public key. Do not
+apply stale bootstrap defaults that resize the pool or replace its access key.
+
+For an existing `Automatic` or `Rolling` pool, AzureRM treats switching to
+`Manual` and removing `rolling_upgrade_policy` as replacement. First change
+only the scale set's upgrade mode in place through Azure, then refresh and
+review the Terraform plan. Azure retains the inactive rolling policy after this
+change; the module override preserves it rather than recreating the pool to
+remove it. Never apply a replacement plan to migrate this setting. The wrapper
+saves its apply plan and refuses Azure resource deletions or replacements before
+applying it; removing the obsolete `terraform_data` trigger is safe and is not
+an Azure resource deletion.
 
 The wrapper installs a Terraform override into the pinned module after downloading
 it. This keeps the Bastion public IP's `FirstPartyUsage=/NonProd` tag and leaves
 existing subnet NSG attachment and NSG rules under Azure network management.
+It also preserves the inline extension set (including Azure monitoring/security
+agents), Azure security identity and policy-owned VMSS tags. Cloud-init remains
+Terraform-managed; Linux servicing does not use a VMSS extension.
 Run plans through the wrapper so they use the same network configuration as apply.
+
+## In-place OS servicing
+
+The pinned shared module enables daily security servicing at **03:00 UTC**,
+waiting up to **240 minutes** for an idle runner before deferring. It installs
+security updates, reboots only when required, and checks runner recovery at
+boot and hourly. Runner registration and custom labels remain unchanged.
+The module's unrelated job-cleanup hooks stay disabled so the benchmark
+workspace/cache lifecycle does not change.
+
+New instances receive servicing through cloud-init. Existing instances need
+the secret-free `os_servicing_installer` output, run as root through Azure
+`RunShellScript` one instance at a time; a model apply alone does not install it.
+The installer is hidden from normal Terraform output to keep it concise;
+retrieve it with `terraform output -raw os_servicing_installer` from this
+directory. Follow the shared module's
+[existing-instance installation and recovery guide](https://github.com/KangarooKube/terraform-infrastructure-modules/tree/eefd0017623b1126694a573b9ee3cc41654e64c7/modules/github-runner/os-servicing).
+
+Before moving to the next instance, run
+`/opt/gh-runner/gh-runner-servicing.sh status` and compare
+`installed_script_sha256` with `os_servicing_script_sha256`. Verify both
+`gh-runner-servicing.timer` and `gh-runner-servicing-verify.timer`, a successful
+servicing/recovery result with no pending reboot, the original GitHub labels,
+and a successful representative Actions build/test job. Do not treat an online
+registration or a `deferred` servicing run as completed patching.
 
 ## Reimage runners without Terraform
 

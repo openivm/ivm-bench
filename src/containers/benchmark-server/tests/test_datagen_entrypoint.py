@@ -11,6 +11,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[4]
 COMMANDS = Path(__file__).parent / "fixtures/datagen/bin"
+GENERATOR_REVISION = "fdabb3da316cd7b9cbb35291f92d0b99d07ccee2"
 
 
 class DatagenEntrypointTest(unittest.TestCase):
@@ -20,6 +21,7 @@ class DatagenEntrypointTest(unittest.TestCase):
         if not (tools / "python3").exists():
             (tools / "python3").symlink_to(sys.executable)
         (root / "digen/pdgf").mkdir(parents=True, exist_ok=True)
+        (root / "generator-revision").write_text(f"{GENERATOR_REVISION}\n")
         env = {
             **{key: value for key, value in os.environ.items() if not key.startswith("FAKE_")},
             "PATH": os.pathsep.join((str(tools), os.environ["PATH"])),
@@ -27,6 +29,7 @@ class DatagenEntrypointTest(unittest.TestCase):
             "DIGEN_PATH": str(root / "output"),
             "DIGEN_DIR": str(root / "digen"),
             "DIGEN_SETTLE_LIMIT": "1",
+            "TPCDI_GENERATOR_REVISION_FILE": str(root / "generator-revision"),
             "TMPDIR": str(root),
             "REPEATED_REFRESH": "1" if repeated else "0",
             "DIGEN_INCREMENTAL_BATCHES": "53",
@@ -56,6 +59,8 @@ class DatagenEntrypointTest(unittest.TestCase):
             result = self.run_generator(root)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             manifest = json.loads((partial.parent / ".generation-complete").read_text())
+            self.assertEqual((partial.parent / ".ivmbench-generator-revision").read_text().strip(),
+                             GENERATOR_REVISION)
             self.assertEqual(manifest["incremental_batches"], 53)
             self.assertEqual(len(manifest["batches"]), 54)
             self.assertEqual(manifest["batches"]["1"]["total_records"], 29)

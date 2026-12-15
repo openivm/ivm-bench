@@ -156,16 +156,31 @@ TF_VARS=(
 
 case "$ACTION" in
   apply)
+    plan_file=$(mktemp "$TF_DIR/.terraform/runner-plan.XXXXXX")
+    trap 'rm -f -- "$plan_file"' EXIT
+    terraform -chdir="$TF_DIR" plan -input=false -out="$plan_file" "${TF_VARS[@]}"
+    azure_deletions=$(terraform -chdir="$TF_DIR" show -json "$plan_file" | jq -r '
+      .resource_changes[]? |
+      select(.type | startswith("azurerm_")) |
+      select(.change.actions | index("delete")) |
+      .address')
+    if [[ -n "$azure_deletions" ]]; then
+      echo "ERROR: refusing to delete or replace Azure resources during runner apply:" >&2
+      echo "$azure_deletions" >&2
+      echo "Migrate existing upgrade policies in place, then refresh and review the plan." >&2
+      exit 1
+    fi
     echo "=== terraform apply ==="
-    terraform -chdir="$TF_DIR" apply -auto-approve "${TF_VARS[@]}"
+    terraform -chdir="$TF_DIR" apply -auto-approve "$plan_file"
     echo ""
     echo "=== terraform outputs ==="
     terraform -chdir="$TF_DIR" output
     echo ""
     echo "=== Next steps ==="
-    echo "  1. Wait ~3-5 min for cloud-init to finish, then check the runner here:"
-    echo "       ${GH_REPO}/settings/actions/runners"
-    echo "  2. SSH (copy/paste from the ssh_via_bastion_hint output above)."
+    echo "  Existing runners were not reimaged (Manual upgrade mode)."
+    echo "  Drain and service existing instances one at a time; model apply alone is not guest rollout."
+    echo "  For a deliberate reimage, follow tools/runner-reimage.ts in the runner README."
+    echo "  Check runner health: ${GH_REPO}/settings/actions/runners"
     ;;
   destroy)
     echo "=== terraform destroy ==="
