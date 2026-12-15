@@ -13,7 +13,7 @@
     "batch_2_pct": "1",
     "batch_3_pct": "0.01",
     "feature_flags": {
-      "openivm_validate": true,
+      "openivm_validate": false,
       "openivm_profile_refresh": true,
       "openivm_query_log": true,
       "openivm_running_windows": true,
