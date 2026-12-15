@@ -183,3 +183,25 @@ spark.eventLog.rolling.enabled=true
 spark.eventLog.rolling.maxFileSize=128m
 spark.eventLog.logStageExecutorMetrics=true
 
+
+# Bench-only: old Fabric-DS windowdiff refresh flags that still exist in openivm-spark #175
+spark.openivm.refresh.maxByKeyedRecompute.enabled=true
+spark.openivm.refresh.maxByStoredWinners.enabled=true
+spark.openivm.refresh.appendOnlyProjection.enabled=true
+spark.openivm.refresh.atomicGroupRecompute.enabled=true
+spark.openivm.refresh.leftJoinAffectedKeys.enabled=true
+spark.openivm.refresh.countedDistinctWrites.enabled=true
+spark.openivm.refresh.distinctPresence.enabled=true
+spark.openivm.refresh.signedGroupApply.enabled=true
+spark.openivm.refresh.appendDistinctUnion.enabled=true
+spark.openivm.refresh.unionProjectedNetZero.enabled=true
+spark.openivm.refresh.terminalCurrentDiffMerge.enabled=true
+spark.openivm.refresh.appendPublicAggregate.enabled=true
+spark.openivm.refresh.countedDistinctProjection.enabled=true
+spark.openivm.refresh.reuseSignedGroupCascade.enabled=true
+spark.openivm.refresh.appendSignedDistinctUnion.enabled=true
+spark.openivm.refresh.terminalUnionApply.enabled=true
+spark.openivm.refresh.stagedRowPresence.enabled=true
+spark.openivm.refresh.windowActiveKeys.enabled=true
+spark.openivm.refresh.windowDuplicateInserts.enabled=true
+spark.openivm.refresh.windowResultDiffWholeTarget.enabled=true
