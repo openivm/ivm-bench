@@ -205,7 +205,8 @@ class DatabricksOpenivmTest(unittest.TestCase):
         compile_sql.return_value = {
             "refresh_type": 2, "refresh_type_name": "SIMPLE_PROJECTION",
             "initial_sql": "SELECT id FROM openivm_compile.events",
-            "compiled_sql": "compiled-maintenance", "output_schema": {"fields": [{"name": "id"}]}}
+            "compiled_sql": "compiled-maintenance", "output_schema": {"fields": [{"name": "id"}]},
+            "bridge_token": "a" * 64}
         state = {"run_id": "initial"}
         backend.build_models(self.manifest(), state, full_refresh=True, batch_num=1,
                              threads=1, executor_factory=lambda: executor)
@@ -228,6 +229,10 @@ class DatabricksOpenivmTest(unittest.TestCase):
         self.assertFalse(any("CREATE TABLE" in sql or "CREATE VIEW" in sql for sql in calls))
         self.assertEqual(state["models"]["model.a"]["source_versions"], {"cat.exp_data.events": 5})
         self.assertEqual(compile_sql.call_args.args[0]["source_versions"], {"events": 4})
+        # The compiler rebuilds Spark expression markers for the refresh program.
+        rewrite = compile_sql.call_args.args[0]
+        self.assertEqual(rewrite["bridge_token"], "a" * 64)
+        self.assertEqual(rewrite["query"], compile_sql.call_args_list[0].args[0]["query"])
 
     @patch.object(backend, "_record_node")
     @patch.object(backend, "_save")

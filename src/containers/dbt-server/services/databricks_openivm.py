@@ -415,6 +415,9 @@ def _build_model(executor, metadata, uid, node, known, state, by_relation, run_i
                                           saved["source_versions"][dep], ends[dep], parent.get("having_predicate")))
             rewritten = compiler({"operation": "rewrite", "name": name,
                                   "compiled_sql": saved["compiled_sql"], "schemas": saved["schemas"],
+                                  # The compiler rebuilds Spark expression markers from the query.
+                                  "query": remap_sql(query, mapping, for_compiler=True),
+                                  "bridge_token": saved.get("bridge_token"),
                                   "source_versions": {d.split(".")[-1]: v for d, v in saved["source_versions"].items()},
                                   "mv_version": metadata.read(executor, "version", target)}, timings=timings)
             scratch = ".".join(target.split(".")[:-1] + ["_openivm_delta_" + name])
