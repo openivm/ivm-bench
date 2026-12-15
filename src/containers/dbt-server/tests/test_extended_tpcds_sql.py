@@ -307,6 +307,40 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                 self.assertEqual(result['differences'], {'m':int(difference)})
                 self.assertEqual(result['status'], 'passed' if int(difference)==0 else 'failed')
 
+    def test_cross_engine_check_reads_the_public_rows_of_view_backed_mvs(self):
+        # OpenIVM exposes an MV with hidden maintenance columns as a view over
+        # `<mv>__ivm_data`; a view has no Delta location of its own.
+        described = {
+            '`lake`.`xt`.`table_mv`': [['v', 'int', ''], ['Type', 'MANAGED', ''], ['Location', 'file:/w/table_mv', '']],
+            '`lake`.`xt`.`view_mv`': [['v', 'int', ''], ['Type', 'VIEW', ''], ['View Text', 'SELECT v FROM view_mv__ivm_data', '']],
+            '`lake`.`xt_reference`.`xt_public_view_mv`': [['Type', 'MANAGED', ''],
+                                                         ['Location', 'file:/w/xt_reference.db/xt_public_view_mv', '']],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = root/'manifest.json'
+            manifest.write_text(json.dumps({'plan_id':'p'}))
+            (root/'sql-checkpoint.json').write_text(json.dumps({
+                'dirty':False, 'batch_num':1, 'plan_id':'p', 'namespace':'lake.xt'}))
+            c = Mock(namespace='lake.xt')
+            c.execute.side_effect = lambda sql: (described[sql.removeprefix('DESCRIBE TABLE EXTENDED ')]
+                                                 if sql.startswith('DESCRIBE TABLE EXTENDED ') else
+                                                 [['v', 'int']] if sql.startswith('DESCRIBE ') else
+                                                 [[0]] if sql.startswith('SELECT ') else [])
+            from services import extended_tpcds_crosscheck
+            with patch.object(module, 'Connection', return_value=c), patch.object(module, 'replay'), \
+                 patch.object(module, 'queries', return_value={'table_mv':'SELECT 1 AS v', 'view_mv':'SELECT 1 AS v'}), \
+                 patch.object(module, 'build'), \
+                 patch.object(extended_tpcds_crosscheck, 'compare_delta_outputs',
+                              return_value={'status':'passed'}) as compare:
+                result = module.validate_batch('spark-openivm', 1, manifest, root, {})
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(compare.call_args.args[-1], {
+            'table_mv': '/w/table_mv', 'view_mv': '/w/xt_reference.db/xt_public_view_mv'})
+        snapshots = [call.args[0] for call in c.execute.call_args_list if call.args[0].startswith('CREATE TABLE')]
+        self.assertEqual(snapshots, ['CREATE TABLE `lake`.`xt_reference`.`xt_public_view_mv` USING DELTA '
+                                     'AS SELECT * FROM `lake`.`xt`.`view_mv`'])
+
     def test_baseline_refresh_preserves_table_identity_and_enables_cdf(self):
         c = Mock(engine='spark')
         state = {}

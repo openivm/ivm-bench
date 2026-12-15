@@ -439,12 +439,33 @@ LOCAL_DELTA_ENGINES = ('spark', 'spark-openivm')
 
 
 def _delta_location(connection, relation):
+    """Local directory of ``relation``'s Delta table; ``'view'`` for a view."""
     from urllib.parse import urlparse
+    location = None
     for row in connection.execute('DESCRIBE TABLE EXTENDED ' + relation):
-        if row and str(row[0]).strip().lower() == 'location' and row[1]:
-            location = urlparse(str(row[1]))
-            return location.path if location.scheme in ('', 'file') else None
-    return None
+        key = str(row[0]).strip().lower() if row else ''
+        if key == 'type' and str(row[1]).strip().upper() == 'VIEW':
+            return 'view'
+        if key == 'location' and row[1]:
+            parsed = urlparse(str(row[1]))
+            location = parsed.path if parsed.scheme in ('', 'file') else None
+    return location
+
+
+def _public_output(connection, relation, scratch_schema, name):
+    """Local Delta directory holding the rows readers see in ``relation``.
+
+    OpenIVM registers an MV that keeps hidden maintenance columns (or a HAVING
+    or top-K filter) as a view over ``<mv>__ivm_data``. That backing table is
+    not the public result, so snapshot the view into the scratch schema.
+    """
+    location = _delta_location(connection, relation)
+    if location != 'view':
+        return location
+    snapshot = identifier(scratch_schema + '.xt_public_' + name)
+    connection.execute(f'CREATE TABLE {snapshot} USING DELTA AS SELECT * FROM {relation}')
+    location = _delta_location(connection, snapshot)
+    return None if location == 'view' else location
 
 
 def validate_batch(engine, batch_num, manifest_path, work_dir, options):
@@ -475,7 +496,8 @@ def validate_batch(engine, batch_num, manifest_path, work_dir, options):
                   'differences':checks, 'comparison':'independent source replay and full DAG recomputation on the same engine; EXCEPT ALL; floats rounded to 10 decimals'}
         if engine in LOCAL_DELTA_ENGINES:
             from services.extended_tpcds_crosscheck import compare_delta_outputs
-            outputs = {name: _delta_location(connection, identifier(state['namespace']+'.'+name)) for name in model_queries}
+            outputs = {name: _public_output(connection, identifier(state['namespace']+'.'+name), reference, name)
+                       for name in model_queries}
             result['cross_engine'] = compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir, outputs)
             if result['cross_engine']['status'] != 'passed':
                 result['status'] = 'failed'
