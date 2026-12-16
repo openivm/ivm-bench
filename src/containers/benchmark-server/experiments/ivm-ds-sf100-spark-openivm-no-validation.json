@@ -33,7 +33,7 @@
       "openivm_compile_cache": true
     },
     "spark_tunables": {
-      "shuffle_partitions": 256,
+      "shuffle_partitions": 64,
       "refresh_adaptive_broadcast": false
     }
   },
