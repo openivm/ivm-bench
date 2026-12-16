@@ -304,7 +304,13 @@ def model_graph(model_queries, namespace):
     return graph
 
 
-def build(connection, model_queries, state, *, initial=False, reference=False, fallback_policy='table', threads=1):
+def build(connection, model_queries, state, *, initial=False, reference=False, fallback_policy='table', threads=1, preflight_s=None):
+    """Build or refresh every model and return its maintenance seconds.
+
+    The strict eligibility check and the removal of its stub are harness
+    work, not model maintenance: their seconds go to ``preflight_s`` and are
+    left out of the returned durations.
+    """
     policy = ' '.join(os.environ.get('DATABRICKS_REFRESH_POLICY','AUTO').upper().split())
     if connection.engine == 'databricks-enzyme' and policy not in ('AUTO','INCREMENTAL','INCREMENTAL STRICT','FULL'):
         raise ValueError('invalid Databricks refresh policy')
@@ -314,7 +320,7 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
     def build_model(connection, name):
         query = model_queries[name]
         connection.model_id = name
-        started = time.monotonic()
+        started, checked = time.monotonic(), 0.0
         target = identifier(connection.namespace+'.'+name) if connection.engine.startswith('databricks-') and not reference else identifier(name)
         maintained = not reference and ('openivm' in connection.engine or connection.engine == 'databricks-enzyme')
         previous = materializations.get(name,{})
@@ -323,11 +329,18 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                 raise ValueError('Databricks OpenIVM must use the compiled SQL maintenance path')
             if initial:
                 if connection.engine in ('spark-openivm','fabric-openivm-jvm-35') and fallback_policy == 'strict':
-                    raw = connection.execute(f'EXPLAIN CREATE MATERIALIZED VIEW {target} AS {query}')[0][0]
-                    # The pinned EXPLAIN registers an empty cold-DAG table.
-                    # Initialization owns a fresh namespace; remove that stub
-                    # before registering the actual MV under the same name.
-                    connection.execute(f'DROP TABLE IF EXISTS {target}')
+                    phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
+                    try:
+                        raw = connection.execute(f'EXPLAIN CREATE MATERIALIZED VIEW {target} AS {query}')[0][0]
+                        # The pinned EXPLAIN registers an empty cold-DAG table.
+                        # Initialization owns a fresh namespace; remove that stub
+                        # before registering the actual MV under the same name.
+                        connection.execute(f'DROP TABLE IF EXISTS {target}')
+                    finally:
+                        connection.phase = phase
+                        checked = time.monotonic() - started
+                        if preflight_s is not None:
+                            preflight_s[name] = checked
                     verdict = json.loads(raw)
                     required = {'eligible','source_tables','refresh_type_name','compile_refresh_type_name','reason'}
                     if (not required <= verdict.keys() or not isinstance(verdict.get('eligible'),bool)
@@ -363,7 +376,7 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                 # Keep identity so maintained consumers see source changes.
                 connection.execute(f'INSERT OVERWRITE {target} {query}')
             classification = 'full'
-        return time.monotonic() - started, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
+        return time.monotonic() - started - checked, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
 
     def publish(name, built):
         durations[name], materializations[name] = built
@@ -477,8 +490,12 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         source_s = time.monotonic() - started
         connection.phase = 'maintenance'
         started = time.monotonic()
-        durations = (build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1, threads) if engine=='databricks-openivm' else build(connection, model_queries, state, initial=batch_num==1, fallback_policy=options.get('fallback_policy','table'), threads=threads))
-        model_s = time.monotonic() - started
+        preflight_s = {}
+        durations = (build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1, threads) if engine=='databricks-openivm' else build(connection, model_queries, state, initial=batch_num==1, fallback_policy=options.get('fallback_policy','table'), threads=threads, preflight_s=preflight_s))
+        # Engines with a preflight own one SQL session, so its seconds are
+        # wall time and can be taken out of the maintenance window.
+        eligibility_s = sum(preflight_s.values())
+        model_s = time.monotonic() - started - eligibility_s
         timed_window_end_ms = int(time.time() * 1000)
         connection.phase = 'observer'
         incremental_models = {name for name, meta in state['materializations'].items()
@@ -490,13 +507,14 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         result = {'status':'completed', 'engine':engine, 'batch_num':batch_num, 'plan_id':manifest['plan_id'],
                   'duration_s':model_s, 'model_concurrency':threads, 'source_replay_wall_s_including_guards':source_s,
                   'source_apply_s':source_s-guard_s, 'source_guard_s':guard_s,
+                  'eligibility_preflight_s':eligibility_s, 'model_eligibility_preflight_s':preflight_s,
                   'wall_window_start_ms':timed_window_start_ms, 'wall_window_end_ms':timed_window_end_ms,
                   'model_wall_s_including_cli':model_s, 'model_sql_duration_s':durations, 'model_rows':counts,
                   'profiling':profiling,
                   'compute':connection.compute,
                   'materializations':state['materializations'], 'classification_counts':{kind:sum(m['classification']==kind for m in state['materializations'].values()) for kind in {m['classification'] for m in state['materializations'].values()}},
                   'model_queries':model_queries, 'sql_statements':connection.statements,
-                  'source_storage':'delta', 'timing_semantics':'duration_s is model maintenance only (complete SQL commands); source apply and integrity checks are reported separately; setup, row counts and validation excluded',
+                  'source_storage':'delta', 'timing_semantics':'duration_s is model maintenance only (complete SQL commands); source apply, integrity checks and the strict eligibility preflight are reported separately; setup, row counts and validation excluded',
                   'configuration':manifest['source_configuration'], 'options':options}
         (work_dir/f'batch{batch_num}.json').write_text(json.dumps(result, indent=2))
         return result

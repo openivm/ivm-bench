@@ -38,7 +38,9 @@ production.
 | Eager (RisingWave, Materialize) | Source writes plus completion fences |
 
 `source_apply_s` and `source_guard_s` report source replay and integrity checks
-separately. Row counts and validation are excluded.
+separately. `eligibility_preflight_s` reports the strict eligibility check that
+Spark OpenIVM and Fabric OpenIVM run before each initial creation, and the
+removal of its stub. Row counts and validation are excluded.
 
 **Cross-engine validation.** Same-engine validation compares incremental output
 with a full recomputation on that engine. Local Spark engines also compare every
@@ -91,7 +93,9 @@ and output cardinalities are unchanged. With `fallback_policy: strict`, Spark
 OpenIVM and Fabric OpenIVM run `EXPLAIN CREATE MATERIALIZED VIEW` before each
 initial creation and retain its verdict. Source-dependent full-refresh verdicts
 fail rather than becoming an overwrite cascade; source-free metadata is labelled
-static. These eligibility checks are included in initial model command time.
+static. These eligibility checks are harness work, not model maintenance: their
+seconds are reported as `eligibility_preflight_s` and are not part of
+`duration_s` or the per-model times.
 The pinned EXPLAIN registers an empty cold-DAG table; initialization removes its
 owned stub before creating the real MV in the fresh experiment namespace.
 

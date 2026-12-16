@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import time
 import os
 from pathlib import Path
 import tempfile
@@ -145,6 +146,38 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                         module.build(c,{'m':'SELECT 1'},state,fallback_policy='strict')
                         self.assertEqual(state['materializations']['m']['preflight'],verdict)
                         self.assertEqual(state['materializations']['m']['classification'],expected)
+
+    def test_strict_eligibility_check_is_timed_apart_from_model_maintenance(self):
+        verdict={'eligible':True,'source_tables':['source'],'refresh_type_name':'GROUP_RECOMPUTE',
+                 'compile_refresh_type_name':'GROUP_RECOMPUTE','reason':'kept'}
+        for engine in ('spark-openivm','fabric-openivm-jvm-35'):
+            with self.subTest(engine=engine):
+                c=Mock(engine=engine,namespace='cat.xt',phase='maintenance')
+                phases=[]
+                def execute(sql):
+                    phases.append((sql.split()[0],c.phase))
+                    time.sleep(0.05 if sql.startswith(('EXPLAIN','DROP')) else 0.01)
+                    return [[json.dumps(verdict)]]
+                c.execute.side_effect=execute
+                state,preflight={},{}
+                durations=module.build(c,{'m':'SELECT 1'},state,initial=True,fallback_policy='strict',preflight_s=preflight)
+                self.assertEqual(phases,[('EXPLAIN','eligibility_preflight'),('DROP','eligibility_preflight'),('CREATE','maintenance')])
+                self.assertEqual(c.phase,'maintenance')
+                self.assertGreaterEqual(preflight['m'],0.1)
+                self.assertLess(durations['m'],0.05)
+                self.assertEqual(state['materializations']['m']['preflight'],verdict)
+                # A refresh has no eligibility check to take out.
+                preflight={}
+                module.build(c,{'m':'SELECT 1'},state,fallback_policy='strict',preflight_s=preflight)
+                self.assertEqual(preflight,{})
+        # A rejected model still reports the seconds its check took.
+        c=Mock(engine='spark-openivm',namespace='cat.xt',phase='maintenance')
+        c.execute.return_value=[[json.dumps({**verdict,'eligible':False,'refresh_type_name':'FULL_REFRESH','reason':'no_real_delta'})]]
+        preflight={}
+        with self.assertRaisesRegex(ValueError,'not incrementalizable'):
+            module.build(c,{'m':'SELECT 1'},{},initial=True,fallback_policy='strict',preflight_s=preflight)
+        self.assertIn('m',preflight)
+        self.assertEqual(c.phase,'maintenance')
 
     def test_validation_query_failure_is_not_masked_by_cleanup_sql(self):
         with tempfile.TemporaryDirectory() as folder:
