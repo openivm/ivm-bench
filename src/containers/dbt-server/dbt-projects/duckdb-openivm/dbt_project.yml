@@ -21,6 +21,8 @@ dispatch:
 
 on-run-start:
   - "{{ openivm_setup() }}"
+  # Same DuckLake file size as the plain duckdb project, so both engines write the same layout.
+  - "CALL ducklake.set_option('target_file_size', '128MB')"
 
 models:
   tpcdi:
