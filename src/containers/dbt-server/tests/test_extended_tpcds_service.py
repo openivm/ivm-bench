@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -104,6 +105,23 @@ class ExtendedServiceTests(unittest.TestCase):
         self.assertEqual(result['materializations']['m']['classification'],'unsupported_mv_table_fallback')
         self.assertEqual(result['materializations']['m']['create_message'],'unsupported window')
         self.assertTrue(any(call.args[0].startswith('CREATE TABLE m') for call in c.execute.call_args_list))
+
+    def test_classification_probe_is_timed_apart_from_maintenance(self):
+        c=Mock();c.session.last_sql_time_s=.01;c.rows=[{'refresh_strategy':'simple_projection'}]
+        def execute(sql,*args):
+            if sql.startswith('PRAGMA refresh_status'):time.sleep(.05)
+            return c
+        c.execute.side_effect=execute
+        with patch('services.extended_tpcds.pipeline.selected_models',return_value=['a','b']),patch('services.extended_tpcds.pipeline.render_model',return_value='SELECT 1 AS x'):
+            state={'_engine':'duckdb-openivm'}
+            created=build(c,{},'all',state,'table')
+            refreshed=build(c,{},'all',state,'table')
+            plain=build(c,{},'all',{'_engine':'duckdb'},'table')
+        self.assertGreaterEqual(created['classification_probe_s'],.1)
+        self.assertEqual(created['materializations']['a']['classification'],'incremental')
+        # Only the initial OpenIVM creation asks for a classification.
+        self.assertEqual(refreshed['classification_probe_s'],0)
+        self.assertEqual(plain['classification_probe_s'],0)
 
     def test_refresh_failure_is_not_hidden_by_table_fallback(self):
         c=Mock();c.execute.side_effect=QueryFailed('Binder Error: broken refresh')

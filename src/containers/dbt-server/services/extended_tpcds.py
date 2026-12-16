@@ -109,6 +109,8 @@ class CliConnection:
 
 def build(connection, configuration, cohort, materializations, fallback_policy):
     times, classifications = {}, {}
+    # Asking OpenIVM how it classified a new view is a harness observation.
+    probe_s = 0.0
     for name in pipeline.selected_models():
         sql = pipeline.render_model(name, configuration, cohort)
         if not materializations.get(name):
@@ -119,11 +121,14 @@ def build(connection, configuration, cohort, materializations, fallback_policy):
                 except QueryFailed as error:
                     warning = str(error)
                 duration = connection.session.last_sql_time_s
+                probed = time.monotonic()
                 try:
                     connection.execute(f"PRAGMA refresh_status({quote(name)})")
                     record = connection.rows[0] if connection.rows else None
                 except QueryFailed:
                     record = None
+                finally:
+                    probe_s += time.monotonic() - probed
                 if record:
                     if warning and not ("Warning: materialized view" in warning and "Full refresh will be used." in warning):
                         raise QueryFailed(warning)
@@ -161,7 +166,7 @@ def build(connection, configuration, cohort, materializations, fallback_policy):
             duration = connection.session.last_sql_time_s
         times[name] = duration
         classifications[name] = materializations[name]
-    return {"model_sql_duration_s":times, "materializations":classifications,
+    return {"model_sql_duration_s":times, "materializations":classifications, "classification_probe_s":probe_s,
             "classification_counts":{kind:sum(entry["classification"] == kind for entry in classifications.values()) for kind in {entry["classification"] for entry in classifications.values()}}}
 
 
@@ -292,7 +297,7 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
         source_wall = time.monotonic() - start
         start = time.monotonic()
         result = build(connection, manifest["source_configuration"], options["query_cohort"], materializations, options["fallback_policy"])
-        model_wall = time.monotonic() - start
+        model_wall = time.monotonic() - start - result["classification_probe_s"]
         # Row counts are observations, not maintenance; keep them outside the timer.
         result["model_rows"] = {name: connection.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                                 for name in result["model_sql_duration_s"]}
@@ -302,7 +307,7 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
                        "batch_num":batch_num, "source_storage":"duckdb_native", "configuration":manifest["source_configuration"], "options":options,
                        "source_replay_wall_s_including_guards":source_wall, "model_wall_s_including_cli":model_wall,
                        "duration_s":model_wall,
-                       "timing_semantics":"duration_s is ordered model maintenance including CLI round trips; source replay (with integrity checks) reported separately; row counts and validation excluded; per-model SQL timer separate"})
+                       "timing_semantics":"duration_s is ordered model maintenance including CLI round trips; source replay (with integrity checks) reported separately; row counts, validation and the OpenIVM classification probe (classification_probe_s) excluded; per-model SQL timer separate"})
         if validate_results:
             result["validation"] = validate(connection, manifest, manifest_path.parent, batch_num, options["query_cohort"])
         result["status"] = "failed" if result.get("validation",{}).get("status") == "failed" else "completed"

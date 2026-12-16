@@ -40,7 +40,8 @@ production.
 `source_apply_s` and `source_guard_s` report source replay and integrity checks
 separately. `eligibility_preflight_s` reports the strict eligibility check that
 Spark OpenIVM and Fabric OpenIVM run before each initial creation, and the
-removal of its stub. Row counts and validation are excluded.
+removal of its stub. `classification_probe_s` reports DuckDB OpenIVM asking how
+each new view was classified. Row counts and validation are excluded.
 
 **Cross-engine validation.** Same-engine validation compares incremental output
 with a full recomputation on that engine. Local Spark engines also compare every
