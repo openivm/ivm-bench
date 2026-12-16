@@ -27,6 +27,16 @@ ARG OPENIVM_COMMIT=d84b5146b6bf7ffd386f6e4eb9452b460e4ab06f
 RUN git clone "${OPENIVM_REPO}" . && \
     git checkout "${OPENIVM_COMMIT}" && \
     git submodule update --init --recursive
+# Bench-only: build OpenIVM against another LPTS commit than the one OPENIVM_COMMIT pins.
+# The commit may sit on a pull-request branch only, so it is fetched by SHA.
+ARG LPTS_COMMIT=c4f42bf9872822f97597082351f9c04c33fda8d7
+RUN if [ -n "${LPTS_COMMIT}" ]; then \
+      cd third_party/lpts && \
+      git fetch origin "${LPTS_COMMIT}" && \
+      git checkout -q FETCH_HEAD && \
+      test "$(git rev-parse HEAD)" = "${LPTS_COMMIT}" && \
+      grep -q "BETWEEN (" src/lpts_expression_renderer.cpp; \
+    fi
 
 # Statically link libstdc++/libgcc so the binary carries GCC 13's GLIBCXX_3.4.32
 # rather than requiring it at runtime (debian bookworm ships GLIBCXX_3.4.30).
@@ -45,6 +55,8 @@ FROM debian:bookworm-slim
 
 ARG OPENIVM_COMMIT=d84b5146b6bf7ffd386f6e4eb9452b460e4ab06f
 LABEL org.openivm.commit="${OPENIVM_COMMIT}"
+ARG LPTS_COMMIT=c4f42bf9872822f97597082351f9c04c33fda8d7
+LABEL org.openivm.lpts_commit="${LPTS_COMMIT}"
 
 ARG DUCKDB_OPENIVM_DOCKERFILE_HASH=""
 LABEL org.openivm.duckdb.dockerfile_hash="${DUCKDB_OPENIVM_DOCKERFILE_HASH}"
