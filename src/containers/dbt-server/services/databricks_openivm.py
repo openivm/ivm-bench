@@ -239,10 +239,44 @@ def _cdf_sql(short, table, fields, start, end, predicate=None):
     )
 
 
-def build_models(manifest, checkpoint, *, full_refresh, batch_num, threads=None, executor_factory=None):
+def model_threads(threads=None):
+    """Model workers shared by every Databricks engine and workload."""
     threads = int(threads if threads is not None else os.environ.get("DATABRICKS_DBT_THREADS") or "8")
     if threads < 1:
         raise ValueError("DATABRICKS_DBT_THREADS must be positive")
+    return threads
+
+
+def run_graph(graph, threads, run_model, publish):
+    """Run a prepared model graph on ``threads`` workers in dependency order.
+
+    ``publish(uid, result)`` runs on this coordinator after a model commits and
+    before its children are released. Active writes drain before an error leaves.
+    """
+    pending = {}
+    ready = deque()
+    pool = ThreadPoolExecutor(max_workers=threads)
+    try:
+        while graph.is_active():
+            ready.extend(sorted(graph.get_ready()))
+            while ready and len(pending) < threads:
+                uid = ready.popleft()
+                pending[pool.submit(run_model, uid)] = uid
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in sorted(completed, key=lambda f: pending[f]):
+                uid = pending.pop(future)
+                publish(uid, future.result())
+                graph.done(uid)
+    except Exception:
+        for future in pending:
+            future.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def build_models(manifest, checkpoint, *, full_refresh, batch_num, threads=None, executor_factory=None):
+    threads = model_threads(threads)
     executor_factory = executor_factory or SqlExecutor
     dependencies = model_dependencies(manifest)
     graph = TopologicalSorter(dependencies)
@@ -294,33 +328,21 @@ def build_models(manifest, checkpoint, *, full_refresh, batch_num, threads=None,
 
     started = time.monotonic()
     checkpoint_s = 0.0
-    pending = {}
-    ready = deque()
-    pool = ThreadPoolExecutor(max_workers=threads)
+
+    def publish(uid, saved):
+        # Only this coordinator publishes state and writes checkpoints.
+        # Workers read immutable state of already-completed parents.
+        nonlocal checkpoint_s
+        state[uid] = saved
+        metadata.invalidate_version(known[relation(manifest["nodes"][uid])])
+        save_started = time.monotonic()
+        _save(WORK_DIR / "checkpoint.json", checkpoint)
+        checkpoint_s += time.monotonic() - save_started
+
     try:
-        while graph.is_active():
-            ready.extend(sorted(graph.get_ready()))
-            while ready and len(pending) < threads:
-                uid = ready.popleft()
-                pending[pool.submit(run_model, uid)] = uid
-            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in sorted(completed, key=lambda f: pending[f]):
-                uid = pending.pop(future)
-                # Only this coordinator publishes state and writes checkpoints.
-                # Workers read immutable state of already-completed parents.
-                state[uid] = future.result()
-                metadata.invalidate_version(known[relation(manifest["nodes"][uid])])
-                save_started = time.monotonic()
-                _save(WORK_DIR / "checkpoint.json", checkpoint)
-                checkpoint_s += time.monotonic() - save_started
-                graph.done(uid)
-    except Exception:
-        for future in pending:
-            future.cancel()
-        raise
+        run_graph(graph, threads, run_model, publish)
     finally:
-        # Drain active writes before reporting failure or closing SQL sessions.
-        pool.shutdown(wait=True, cancel_futures=True)
+        # Active writes have drained; report failure and close SQL sessions.
         statements = sorted((s for e in executors for s in e.statements),
                             key=lambda s: s["started_at_ms"])
         model_timings = [m for e in executors for m in e.model_timings]

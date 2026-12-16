@@ -1441,9 +1441,13 @@ open.
 `src/containers/benchmark-server/experiments/ivm-ds-sf1-databricks-enzyme.json`
 and `ivm-ds-sf1-databricks-openivm.json` are independent single-engine
 benchmarks, each with its own CI run and one initialization plus two refreshes.
-Both execute the same complete workload one model at a time, with independent
-state, the same immutable sources, validation and profiling enabled, and the
-same configured SQL endpoint. Each preset requires API verification that this
+Both execute the same complete workload in dependency order on
+`databricks_dbt_threads` model workers (8 unless the experiment overrides it,
+as on TPC-DI), with independent state, the same immutable sources, validation
+and profiling enabled, and the same configured SQL endpoint. The
+`ivm-ds-sf100-databricks-openivm.json`, `-enzyme-auto.json` and
+`-enzyme-full.json` presets run the same three configurations at SF100 with
+validation off. Each preset requires API verification that this
 endpoint is a serverless SQL warehouse. It does not resize a shared warehouse.
 
 Batch artifacts record warehouse size, Photon/serverless flags, scaling bounds
@@ -1566,9 +1570,13 @@ versions, source hashes and per-model rows/SQL hashes are retained in
 `validation/spark-sql-mixed-fixture-20261030.json`. It is a local SQL translation
 check; it does not establish OpenIVM or remote engine acceptance.
 
-The shared SQL path currently executes one model command at a time and reports
-`model_concurrency: 1`; warehouse/Spark task parallelism is separate. Sessions
-explicitly use UTC, matching the source timestamps and frozen report clock.
+The shared SQL path executes one model command at a time on local Spark and
+Fabric and reports `model_concurrency: 1`; warehouse/Spark task parallelism is
+separate. The two Databricks engines release a model once the models it reads
+have committed and run ready models on `databricks_dbt_threads` workers, each
+with its own SQL session; the batch records that count as `model_concurrency`
+and rejects a change between batches. Sessions explicitly use UTC, matching the
+source timestamps and frozen report clock.
 
 
 ### Compatibility fixes and local DBSP.NET acceptance (2026-11-02)

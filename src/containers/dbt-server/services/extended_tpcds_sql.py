@@ -3,11 +3,15 @@
 The workload owns ordering, checkpoints and validation. Connections own dialect,
 remote file placement and engine materialization commands.
 """
+import copy
 import json
 import logging
 import hashlib
 import os
+import threading
 import time
+from contextlib import ExitStack
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 import sqlglot
@@ -127,6 +131,17 @@ class Connection:
 
     def use(self, schema):
         self.execute('USE ' + identifier(schema))
+
+    def worker(self):
+        """Another SQL session on this namespace; statements are recorded together."""
+        from services import databricks_enzyme_sources as src
+        session = copy.copy(self)
+        session.handle = src.open_connection(self.timeout)
+        session.phase, session.model_id = 'setup', None
+        session.execute("SET TIME ZONE 'UTC'")
+        session.use(self.namespace)
+        session.phase = getattr(self, 'phase', 'setup')
+        return session
 
     def execute(self, sql):
         start = time.monotonic()
@@ -277,13 +292,27 @@ def full_recompute_query(query):
     return tree.sql(dialect=CompilerSpark)
 
 
-def build(connection, model_queries, state, *, initial=False, reference=False, fallback_policy='table'):
+def model_graph(model_queries, namespace):
+    """Prepared dependency graph of the rendered models, keyed by model name."""
+    relations = {namespace+'.'+name:name for name in model_queries}
+    graph = TopologicalSorter({
+        name:{relations[table] for table in
+              {'.'.join(part.name for part in t.parts) for t in sqlglot.parse_one(query, read='databricks').find_all(exp.Table)}
+              if table in relations} - {name}
+        for name, query in model_queries.items()})
+    graph.prepare()
+    return graph
+
+
+def build(connection, model_queries, state, *, initial=False, reference=False, fallback_policy='table', threads=1):
     policy = ' '.join(os.environ.get('DATABRICKS_REFRESH_POLICY','AUTO').upper().split())
     if connection.engine == 'databricks-enzyme' and policy not in ('AUTO','INCREMENTAL','INCREMENTAL STRICT','FULL'):
         raise ValueError('invalid Databricks refresh policy')
     materializations = state.setdefault('materializations', {})
     durations = {}
-    for name, query in model_queries.items():
+
+    def build_model(connection, name):
+        query = model_queries[name]
         connection.model_id = name
         started = time.monotonic()
         target = identifier(connection.namespace+'.'+name) if connection.engine.startswith('databricks-') and not reference else identifier(name)
@@ -334,13 +363,36 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                 # Keep identity so maintained consumers see source changes.
                 connection.execute(f'INSERT OVERWRITE {target} {query}')
             classification = 'full'
-        durations[name] = time.monotonic() - started
-        materializations[name] = {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
+        return time.monotonic() - started, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
+
+    def publish(name, built):
+        durations[name], materializations[name] = built
+
+    if threads == 1:
+        for name in model_queries:
+            publish(name, build_model(connection, name))
+    else:
+        # One SQL session per worker. The coordinator publishes a model before
+        # its dependants start, as the Databricks dbt path does.
+        from services.databricks_openivm import run_graph
+        workers, sessions = threading.local(), []
+
+        def run_model(name):
+            if not hasattr(workers, 'session'):
+                workers.session = connection.worker()
+                sessions.append(workers.session)
+            return build_model(workers.session, name)
+        try:
+            run_graph(model_graph(model_queries, connection.namespace), threads, run_model, publish)
+        finally:
+            with ExitStack() as closing:
+                for session in sessions:
+                    closing.callback(session.close)
     connection.model_id = None
-    return durations
+    return {name:durations[name] for name in model_queries}
 
 
-def build_databricks_openivm(connection, model_queries, manifest, state, initial):
+def build_databricks_openivm(connection, model_queries, manifest, state, initial, threads=1):
     from services import databricks_openivm as ivm
     from services.db import DB_LOCK, get_db
     run_id = 'extended-tpcds-' + manifest['plan_id']
@@ -355,23 +407,37 @@ def build_databricks_openivm(connection, model_queries, manifest, state, initial
     models = state.setdefault('models', {})
     materializations = state.setdefault('materializations', {})
     metadata = ivm.BatchMetadata()
-    executor = ivm.SqlExecutor()
+    database, schema = connection.namespace.split('.')
+    # TEMP views belong to a SQL session, so every worker owns one.
+    workers, executors = threading.local(), []
     durations = {}
+
+    def run_model(name):
+        if not hasattr(workers, 'executor'):
+            workers.executor = ivm.SqlExecutor()
+            executors.append(workers.executor)
+        uid = by_relation[connection.namespace+'.'+name]
+        node = {'name':name, 'database':database, 'schema':schema, 'compiled_code':model_queries[name]}
+        started = time.monotonic()
+        workers.executor.model_id = uid
+        saved = ivm._build_model(workers.executor, metadata, uid, node, known, models, by_relation, run_id, initial, {'compiler_client_s':0})
+        return saved, time.monotonic()-started
+
+    def publish(name, built):
+        # Dependants read this model's state and Delta version only after here.
+        uid = by_relation[connection.namespace+'.'+name]
+        models[uid], durations[name] = built
+        metadata.invalidate_version(known[connection.namespace+'.'+name])
+        materializations[name] = {'kind':'compiled_sql', 'classification':'full' if models[uid]['refresh_type']==3 else 'incremental', 'refresh_type_name':models[uid].get('refresh_type_name')}
+
     try:
-        for name, query in model_queries.items():
-            uid = by_relation[connection.namespace+'.'+name]
-            parts = connection.namespace.split('.')
-            node = {'name':name, 'database':parts[0], 'schema':parts[1], 'compiled_code':query}
-            started = time.monotonic()
-            executor.model_id = uid
-            models[uid] = ivm._build_model(executor, metadata, uid, node, known, models, by_relation, run_id, initial, {'compiler_client_s':0})
-            metadata.invalidate_version(known[connection.namespace+'.'+name])
-            durations[name] = time.monotonic()-started
-            materializations[name] = {'kind':'compiled_sql', 'classification':'full' if models[uid]['refresh_type']==3 else 'incremental', 'refresh_type_name':models[uid].get('refresh_type_name')}
-        return durations
+        ivm.run_graph(model_graph(model_queries, connection.namespace), threads, run_model, publish)
+        return {name:durations[name] for name in model_queries}
     finally:
-        connection.statements.extend(executor.statements)
-        executor.close()
+        connection.statements.extend(sorted((s for executor in executors for s in executor.statements), key=lambda s: s['started_at_ms']))
+        with ExitStack() as closing:
+            for executor in executors:
+                closing.callback(executor.close)
 
 
 def run_batch(engine, batch_num, manifest_path, work_dir, options):
@@ -386,6 +452,15 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         if batch_num > 1 and state.get('compute') != connection.compute:
             raise ValueError('compute configuration changed during the run')
         state['compute'] = connection.compute
+        # Databricks engines share the dbt path's worker setting. A local or
+        # Fabric run owns one SQL session.
+        threads = 1
+        if engine.startswith('databricks-'):
+            from services.databricks_openivm import model_threads
+            threads = model_threads()
+        if batch_num > 1 and state.get('model_concurrency', threads) != threads:
+            raise ValueError('model concurrency changed during the run')
+        state['model_concurrency'] = threads
         model_queries = queries(manifest, options, connection.namespace)
         from services.extended_tpcds_profile import BatchProfile
         profile = BatchProfile(engine, batch_num, model_queries, connection)
@@ -402,7 +477,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         source_s = time.monotonic() - started
         connection.phase = 'maintenance'
         started = time.monotonic()
-        durations = (build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1) if engine=='databricks-openivm' else build(connection, model_queries, state, initial=batch_num==1, fallback_policy=options.get('fallback_policy','table')))
+        durations = (build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1, threads) if engine=='databricks-openivm' else build(connection, model_queries, state, initial=batch_num==1, fallback_policy=options.get('fallback_policy','table'), threads=threads))
         model_s = time.monotonic() - started
         timed_window_end_ms = int(time.time() * 1000)
         connection.phase = 'observer'
@@ -413,7 +488,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         state.update(batch_num=batch_num, dirty=False, namespace=connection.namespace)
         checkpoint.write_text(json.dumps(state, indent=2))
         result = {'status':'completed', 'engine':engine, 'batch_num':batch_num, 'plan_id':manifest['plan_id'],
-                  'duration_s':model_s, 'model_concurrency':1, 'source_replay_wall_s_including_guards':source_s,
+                  'duration_s':model_s, 'model_concurrency':threads, 'source_replay_wall_s_including_guards':source_s,
                   'source_apply_s':source_s-guard_s, 'source_guard_s':guard_s,
                   'wall_window_start_ms':timed_window_start_ms, 'wall_window_end_ms':timed_window_end_ms,
                   'model_wall_s_including_cli':model_s, 'model_sql_duration_s':durations, 'model_rows':counts,

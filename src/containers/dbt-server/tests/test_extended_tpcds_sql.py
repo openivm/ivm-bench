@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import sys
 sys.path.insert(0, str(Path(__file__).parents[1]))
 os.environ['EXTENDED_TPCDS_WORKLOAD_DIR'] = str(Path(__file__).parents[3]/'workloads/extended-tpcds')
@@ -442,6 +443,147 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,'checkpoint'):
                         module.run_batch('spark',1,manifest,root,{})
                     connection.assert_not_called()
+
+    def test_model_graph_releases_a_model_only_after_the_models_it_reads(self):
+        graph = module.model_graph({
+            'child':'SELECT a.id FROM `cat`.`xt`.`root` AS a JOIN cat.xt.src AS s ON a.id=s.id',
+            'root':'WITH child AS (SELECT id FROM cat.xt.src) SELECT id FROM child',
+            'other':'SELECT id FROM cat.other.root'}, 'cat.xt')
+        self.assertEqual(set(graph.get_ready()), {'root','other'})
+        graph.done('other')
+        self.assertEqual(graph.get_ready(), ())
+        graph.done('root')
+        self.assertEqual(graph.get_ready(), ('child',))
+
+    def test_databricks_openivm_models_overlap_and_children_wait_for_their_parent(self):
+        from services import databricks_openivm as ivm
+        queries = {'a':'SELECT id FROM cat.xt.src', 'b':'SELECT id FROM cat.xt.src', 'c':'SELECT id FROM cat.xt.a'}
+        manifest = {'plan_id':'p', 'source_configuration':{}, 'schemas':{'src':{}}}
+        roots_started = threading.Barrier(2, timeout=5)
+        release_b = threading.Event()
+        executors = []
+
+        def executor():
+            executors.append(Mock(statements=[{'sql':'x', 'started_at_ms':-len(executors)}]))
+            return executors[-1]
+
+        def build(executor, metadata, uid, node, known, state, by_relation, run_id, initial, timings):
+            name = node['name']
+            self.assertEqual(executor.model_id, uid)
+            if name in ('a','b'):
+                roots_started.wait()
+            if name == 'b':
+                self.assertTrue(release_b.wait(5))
+            if name == 'c':
+                # The parent is published; the unrelated root is still running.
+                self.assertEqual(state['model.extended_tpcds.a']['refresh_type_name'], 'a')
+                self.assertNotIn('model.extended_tpcds.b', state)
+                release_b.set()
+            return {'refresh_type':3 if name == 'b' else 1, 'refresh_type_name':name}
+
+        connection = Mock(engine='databricks-openivm', namespace='cat.xt', statements=[])
+        state = {}
+        try:
+            with patch.object(ivm,'SqlExecutor',side_effect=executor), patch.object(ivm,'_build_model',side_effect=build), \
+                 patch('services.db.get_db'):
+                durations = module.build_databricks_openivm(connection, queries, manifest, state, True, 2)
+        finally:
+            release_b.set()
+        self.assertEqual(list(durations), ['a','b','c'])
+        self.assertEqual({name:m['classification'] for name, m in state['materializations'].items()},
+                         {'a':'incremental', 'b':'full', 'c':'incremental'})
+        self.assertEqual(len(executors), 2)
+        self.assertEqual([s['started_at_ms'] for s in connection.statements], [-1, 0])
+        for executor in executors:
+            executor.close.assert_called_once()
+
+    def test_failed_databricks_openivm_model_keeps_statements_and_closes_every_session(self):
+        from services import databricks_openivm as ivm
+        executor = Mock(statements=[{'sql':'x', 'started_at_ms':1}])
+        connection = Mock(engine='databricks-openivm', namespace='cat.xt', statements=[])
+        failure = RuntimeError('warehouse rejected the statement')
+        with patch.object(ivm,'SqlExecutor',return_value=executor), patch.object(ivm,'_build_model',side_effect=failure), \
+             patch('services.db.get_db'), self.assertRaises(RuntimeError) as caught:
+            module.build_databricks_openivm(connection, {'a':'SELECT 1', 'b':'SELECT id FROM cat.xt.a'},
+                                            {'plan_id':'p', 'source_configuration':{}, 'schemas':{}}, {}, True, 4)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(connection.statements, executor.statements)
+        executor.close.assert_called_once()
+
+    def test_enzyme_workers_use_their_own_sessions_in_dependency_order(self):
+        queries = {'a':'SELECT 1 AS x', 'b':'SELECT x FROM cat.xt.a', 'c':'SELECT 2 AS x'}
+        sessions, statements = [], []
+
+        def worker():
+            session = Mock(engine='databricks-enzyme', namespace='cat.xt')
+            session.execute.side_effect = statements.append
+            sessions.append(session)
+            return session
+
+        connection = Mock(engine='databricks-enzyme', namespace='cat.xt')
+        connection.worker.side_effect = worker
+        state = {}
+        durations = module.build(connection, queries, state, initial=True, threads=2)
+        self.assertEqual(list(durations), ['a','b','c'])
+        connection.execute.assert_not_called()
+        create = {name:f'CREATE MATERIALIZED VIEW `cat`.`xt`.`{name}` REFRESH POLICY AUTO AS {query}' for name, query in queries.items()}
+        self.assertEqual(sorted(statements), sorted(create.values()))
+        self.assertLess(statements.index(create['a']), statements.index(create['b']))
+        self.assertIn(len(sessions), (1, 2))
+        for session in sessions:
+            session.close.assert_called_once()
+        self.assertEqual({m['refresh_policy'] for m in state['materializations'].values()}, {'AUTO'})
+        del statements[:]
+        module.build(connection, queries, state, threads=2)
+        self.assertEqual(sorted(statements), [f'REFRESH MATERIALIZED VIEW `cat`.`xt`.`{name}`' for name in 'abc'])
+
+    def test_worker_session_shares_the_statement_record_and_namespace(self):
+        from services import databricks_enzyme_sources as src
+        connection = object.__new__(module.Connection)
+        connection.engine, connection.catalog, connection.schema = 'databricks-enzyme', 'cat', 'xt'
+        connection.timeout, connection.statements, connection.phase = 123, [], 'maintenance'
+        connection.handle = Mock()
+        handle = Mock()
+        handle.cursor.return_value.description = None
+        with patch.object(src,'open_connection',return_value=handle) as opened:
+            session = connection.worker()
+        opened.assert_called_once_with(123)
+        self.assertIs(session.statements, connection.statements)
+        self.assertEqual([(s['sql'], s['phase']) for s in connection.statements],
+                         [("SET TIME ZONE 'UTC'", 'setup'), ('USE `cat`.`xt`', 'setup')])
+        self.assertEqual(session.phase, 'maintenance')
+        connection.handle.cursor.assert_not_called()
+        session.close()
+        handle.close.assert_called_once()
+        connection.handle.close.assert_not_called()
+
+    def test_databricks_batches_record_and_pin_model_concurrency(self):
+        def built(connection, queries, state, **options):
+            state.setdefault('materializations', {})['m'] = {'classification':'incremental'}
+            return {'m':0.1}
+
+        for engine, expected in (('databricks-enzyme', 3), ('spark', 1)):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder); manifest = root/'manifest.json'
+                manifest.write_text(json.dumps({'plan_id':'p', 'source_configuration':{}}))
+                connection = Mock(engine=engine, namespace='cat.xt', compute={'id':'w'}, statements=[])
+                connection.execute.return_value = [[0]]
+                with patch.object(module,'Connection',return_value=connection), patch.object(module,'queries',return_value={'m':'SELECT 1'}), \
+                     patch.object(module,'replay',return_value=0.0) as replay, patch.object(module,'build',side_effect=built) as build, \
+                     patch('services.extended_tpcds_profile.BatchProfile') as profile:
+                    profile.return_value.finish.return_value = {}
+                    with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'3'}):
+                        result = module.run_batch(engine, 1, manifest, root, {})
+                    self.assertEqual(result['model_concurrency'], expected)
+                    self.assertEqual(build.call_args.kwargs['threads'], expected)
+                    replay.reset_mock()
+                    with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'4'}):
+                        if engine == 'spark':
+                            self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], 1)
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'model concurrency changed'):
+                                module.run_batch(engine, 2, manifest, root, {})
+                            replay.assert_not_called()
 
     def test_all_model_queries_translate_to_spark(self):
         import sqlglot
