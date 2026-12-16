@@ -193,3 +193,21 @@ spark.eventLog.dir=file:/data/metrics/spark-events
 spark.eventLog.rolling.enabled=true
 spark.eventLog.rolling.maxFileSize=128m
 spark.eventLog.logStageExecutorMetrics=true
+
+# Bench-only: dbt-insights refresh settings plus reusePositiveProjection
+spark.openivm.refresh.noopFastExit.enabled=true
+spark.openivm.refresh.guardResolutionReuse.enabled=true
+spark.openivm.refresh.groupProjectionAffectedKeys.enabled=true
+spark.openivm.refresh.leftJoinAffectedKeys.enabled=true
+spark.openivm.refresh.appendOnlyProjection.enabled=true
+spark.openivm.refresh.countedDistinctProjection.enabled=true
+spark.openivm.refresh.terminalCurrentDiffMerge.enabled=true
+spark.openivm.refresh.windowUpstreamDisjoint.enabled=true
+spark.openivm.refresh.windowSnapshotCache.enabled=true
+spark.openivm.refresh.appendOnlyUnionProjection.enabled=true
+spark.openivm.refresh.leftJoinPhysicalKeys.enabled=true
+spark.openivm.refresh.leftJoinBoundedLookupKeys.enabled=true
+spark.openivm.refresh.windowTopOneAppend.enabled=true
+spark.openivm.refresh.maxByKeyedRecompute.enabled=true
+spark.openivm.refresh.maxByStoredWinners.enabled=true
+spark.openivm.refresh.reusePositiveProjection.enabled=true
