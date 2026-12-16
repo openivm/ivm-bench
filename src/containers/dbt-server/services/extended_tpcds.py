@@ -39,6 +39,9 @@ class CliConnection:
             settings.append("SET memory_limit=" + quote(memory_limit))
         if threads:
             settings.append(f"SET threads={int(threads)}")
+        # Bench-only: no automatic checkpoint inside a batch, for both DuckDB engines. The deferred
+        # checkpoint is run and timed after the batch timer (checkpoint_after_batch_s).
+        settings.append("SET checkpoint_threshold='1TB'")
         temp_directory = os.environ.get("DUCKDB_OPENIVM_TEMP_DIR" if openivm else "DUCKDB_TEMP_DIR")
         if temp_directory:
             settings.append("SET temp_directory=" + quote(temp_directory))
@@ -297,6 +300,9 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
         result["model_rows"] = {name: connection.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                                 for name in result["model_sql_duration_s"]}
         result['profiling'] = profile.finish(result['model_sql_duration_s'])
+        start = time.monotonic()
+        connection.execute("CHECKPOINT")
+        result["checkpoint_after_batch_s"] = time.monotonic() - start
         state_path.write_text(json.dumps(materializations, indent=2) + "\n")
         result.update({"engine":engine, "engine_version":connection.engine_version, "workload":"extended-tpcds", "plan_id":manifest["plan_id"],
                        "batch_num":batch_num, "source_storage":"duckdb_native", "configuration":manifest["source_configuration"], "options":options,
