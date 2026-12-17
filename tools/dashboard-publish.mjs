@@ -4,37 +4,31 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import { openDataset } from './dashboard-data.ts';
-import { BlobServiceClient, StorageSharedKeyCredential } from '@azure/storage-blob';
+import { dashboardStorage, failureMessage, PublishError } from './dashboard-storage.mjs';
 import { convert } from './dashboard-convert.mjs';
 import { retentionDays, sections, writeDashboard } from './dashboard-parquet.mjs';
 
-const account = process.env.BENCHMARK_STORAGE_ACCOUNT_NAME;
-const key = process.env.BENCHMARK_STORAGE_ACCOUNT_KEY;
-const container = process.env.BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC;
 const exactName = /^[a-f0-9]{40}\.parquet$/;
 const days = 86_400_000;
 
 async function publish(root, identityPath) {
-  if (!account || !/^[a-z0-9]{3,24}$/.test(account) || !key || container !== 'parquet') {
-    throw new Error('Missing or invalid benchmark storage settings.');
-  }
+  const storage = dashboardStorage();
   const identity = JSON.parse(await readFile(identityPath, 'utf8'));
   const { rows, workload, scale } = convert(root, identity);
-  const service = new BlobServiceClient(`https://${account}.blob.core.windows.net`, new StorageSharedKeyCredential(account, key));
-  await publishSnapshots(service.getContainerClient(container), rows, workload, scale, identity);
+  await publishSnapshots(storage.client(), rows, workload, scale, identity);
 }
 
 export function scalePrefix(scale) {
   if (scale === 10) return '';
   if (scale === 100) return 'sf100/';
-  throw new Error('Dashboard publication supports only SF10 and SF100.');
+  throw new PublishError('Dashboard publication supports only SF10 and SF100.');
 }
 
 export async function publishSnapshots(blobs, rows, workload, scale, identity) {
   const prefix = scalePrefix(scale);
   const generatedAt = new Date().toISOString();
   const cutoff = Date.parse(generatedAt) - retentionDays * days;
-  if (+rows.run[0].committed_at < cutoff) throw new Error('Commit is outside the retention window.');
+  if (+rows.run[0].committed_at < cutoff) throw new PublishError('Commit is outside the retention window.');
   const server = blobs.getBlockBlobClient(`${prefix}_server.parquet`);
   const blobOptions = { blobHTTPHeaders: { blobContentType: 'application/vnd.apache.parquet', blobCacheControl: 'no-cache' } };
   const temp = await mkdtemp(join(tmpdir(), 'ivm-dashboard-'));
@@ -55,7 +49,7 @@ export async function publishSnapshots(blobs, rows, workload, scale, identity) {
           const [prior] = await source.read('run');
           if (BigInt(prior.run_id ?? 0) > BigInt(identity.run_id)
               || (prior.run_id === identity.run_id && Number(prior.run_attempt) > identity.run_attempt)) {
-            throw new Error('A newer run or retry already published this commit.');
+            throw new PublishError('A newer run or retry already published this commit.');
           }
         }
         await commit.uploadFile(snapshot, { ...blobOptions,
@@ -82,13 +76,13 @@ export async function publishSnapshots(blobs, rows, workload, scale, identity) {
           const runs = await source.read('run');
           if (source.report.dataset !== 'ci' || runs.length !== 1 || runs[0].commit_sha !== name.slice(0, 40)
               || runs[0].scale_factor !== scale) {
-            throw new Error(`Invalid snapshot ${item.name}.`);
+            throw new PublishError(`Invalid snapshot ${item.name}.`);
           }
           if (runs[0].committed_at < cutoff) expired.push({ blob, etag: item.properties.etag });
           else kept.push(Object.fromEntries(await Promise.all(sections.map(async section =>
             [section, section === 'run' ? runs : await source.read(section)]))));
         }
-        if (!kept.some(snapshot => snapshot.run[0].commit_sha === identity.commit_sha)) throw new Error('New snapshot was not listed.');
+        if (!kept.some(snapshot => snapshot.run[0].commit_sha === identity.commit_sha)) throw new PublishError('New snapshot was not listed.');
         writeDashboard(merged, kept, { dataset: 'ci', workload, generatedAt });
         await server.uploadFile(merged, {
           ...blobOptions,
@@ -118,11 +112,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else {
     try {
       const [root, identityPath] = args;
-      if (!root || !identityPath) throw new Error('Usage: dashboard-publish.mjs <artifact root> <identity JSON>');
+      if (!root || !identityPath) throw new PublishError('Usage: dashboard-publish.mjs <artifact root> <identity JSON>');
       await publish(root, identityPath);
     } catch (error) {
-      console.error(error.statusCode ? `Dashboard publish failed: Azure HTTP ${error.statusCode}.`
-        : `Dashboard publish failed: ${error.message}`);
+      console.error(`Dashboard publish failed: ${failureMessage(error)}`);
       process.exitCode = 1;
     }
   }
