@@ -2305,7 +2305,9 @@ class EngineRunner:
         if resp.status_code != 200 or data.get("status") != "passed":
             failures = data.get("failures") or []
             detail = ", ".join(
-                f"{f.get('schema')}.{f.get('name')} diff={f.get('diff_count')}"
+                f"{f.get('schema')}.{f.get('name')} "
+                + (f"not compared: {' '.join(str(f['error']).split())[:300]}" if f.get("error")
+                   else f"diff={f.get('diff_count')}")
                 for f in failures[:5]
             )
             raise OpenIvmValidationError(
