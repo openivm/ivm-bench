@@ -57,12 +57,13 @@ class LivyStatementResultsTest(unittest.TestCase):
 
     def test_missing_output_still_obeys_timeout_and_cancels(self):
         self.responses(self.completed(None))
-        with patch.object(sources.time, "monotonic", side_effect=[0, 2]), \
-                patch.object(sources.requests, "delete") as cancel:
+        with patch.object(sources.time, "monotonic", side_effect=[0, 2]):
             with self.assertRaisesRegex(TimeoutError, "statement 42 did not finish"):
                 self.client.execute("DESCRIBE v", timeout_s=1)
-        self.post.assert_called_once()
-        cancel.assert_called_once()
+        submission, cancel = self.post.call_args_list
+        self.assertTrue(submission.args[0].endswith("/sessions/1/statements"))
+        self.assertTrue(cancel.args[0].endswith("/sessions/1/statements/42/cancel"))
+        self.assertNotIn("json", cancel.kwargs)
 
     def test_incomplete_result_is_logged_once_and_keeps_polling(self):
         result = self.completed({"status": "ok", "data": {}})

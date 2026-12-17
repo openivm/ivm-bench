@@ -45,7 +45,10 @@
     },
     {
       "engines": ["spark", "spark-openivm"],
-      "paths": ["src/containers/benchmark-server/services/spark_metrics.py"]
+      "paths": [
+        "src/containers/benchmark-server/services/spark_metrics.py",
+        "src/containers/livy-patches/**"
+      ]
     },
     {
       "engines": ["spark-openivm", "fabric-openivm-jvm-35", "databricks-openivm"],
