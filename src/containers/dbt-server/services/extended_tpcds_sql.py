@@ -67,6 +67,8 @@ def translate(sql, relations=None):
 
 
 class Connection:
+    validation_livy = None
+
     def __init__(self, engine, directory, manifest, options, *, initialize=False, validation=False):
         self.engine = engine
         self.schemas = manifest.get('schemas', {})
@@ -117,6 +119,8 @@ class Connection:
             self.handle = FabricSparkConnectionManager.open(dbt_connection).handle
             if engine in LOCAL_DELTA_ENGINES:
                 self.livy_url = credentials.livy_url
+                if validation:
+                    self.validation_livy = self._borrow_livy()
             self.catalog = values['lakehouse'] if engine.startswith('fabric-') else None
         self.execute("SET TIME ZONE 'UTC'")
         if initialize:
@@ -136,14 +140,21 @@ class Connection:
     def use(self, schema):
         self.execute('USE ' + identifier(schema))
 
+    def _borrow_livy(self):
+        # Keep the adapter as session owner. Do not reconnect or open a second JVM.
+        client = LivyClient(self.livy_url)
+        client.session_id = self.handle.handle.get_session_id()
+        if not client.session_id:
+            raise RuntimeError('The local Spark connection has no live Livy session ID')
+        return client
+
     def worker(self):
         """Isolate model/phase and cursor state; share the statement log."""
         session = copy.copy(self)
         if self.engine in LOCAL_DELTA_ENGINES:
             # Borrow the exact driver, never attach by file or open another
             # JVM against the same RocksDB catalog.
-            session.handle = LivyClient(self.livy_url)
-            session.handle.session_id = self.handle.handle.get_session_id()
+            session.handle = self._borrow_livy()
             return session
         from services import databricks_enzyme_sources as src
         session.handle = src.open_connection(self.timeout)
@@ -158,8 +169,10 @@ class Connection:
         record = {'sql':sql, 'status':'failed', 'phase':getattr(self,'phase','setup'),
                   'model_id':getattr(self,'model_id',None), 'started_at_ms':time.time()*1000}
         try:
-            if isinstance(self.handle, LivyClient):
-                result = self.handle.execute('IVM_DS_PARALLEL\n' + sql, timeout_s=self.timeout)
+            if self.validation_livy is not None or isinstance(self.handle, LivyClient):
+                client = self.validation_livy if self.validation_livy is not None else self.handle
+                code = sql if self.validation_livy is not None else 'IVM_DS_PARALLEL\n' + sql
+                result = client.execute(code, timeout_s=self.timeout)
                 rows = result['output']['data']['application/json']['data']
                 record['status'] = 'completed'
                 return rows

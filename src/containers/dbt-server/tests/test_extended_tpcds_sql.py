@@ -97,12 +97,25 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
         project_root=Path(__file__).parents[1]/'dbt-projects'
         for validation,expected in ((False,123),(True,14400)):
             with patch.object(dbt_runner,'PROJECTS_DIR',str(project_root)), \
-                 patch('dbt.adapters.fabricspark.connections.FabricSparkConnectionManager.open') as opened:
+                 patch('dbt.adapters.fabricspark.connections.FabricSparkConnectionManager.open') as opened, \
+                 patch.object(module.LivyClient, 'execute', return_value={
+                     'output': {'data': {'application/json': {'data': []}}}}) as execute:
                 opened.return_value.handle.cursor.return_value.description=None
+                opened.return_value.handle.handle.get_session_id.return_value = '42'
                 connection=module.Connection('spark',Path('/plan'),{'plan_id':'p'},
                                              {'statement_timeout_s':123,'validation_timeout_s':14400},validation=validation)
                 self.assertEqual(opened.call_args.args[0].credentials.statement_timeout,expected)
+                if validation:
+                    ctas = 'CREATE TABLE ref USING DELTA AS SELECT 1'
+                    self.assertEqual(connection.execute(ctas), [])
+                    execute.assert_called_with(ctas, timeout_s=expected)
+                    self.assertEqual(connection.validation_livy.session_id, '42')
+                    self.assertFalse(connection.validation_livy._owned)
+                    opened.return_value.handle.cursor.assert_not_called()
+                else:
+                    execute.assert_not_called()
                 connection.close()
+                opened.return_value.handle.close.assert_called_once()
 
     def test_compiler_compatible_window_and_position_spellings_round_trip(self):
         sql="SELECT first_value(v IGNORE NULLS) OVER (PARTITION BY k ORDER BY t) AS latest, strpos(path,'/order-lines/') AS pos FROM s"
