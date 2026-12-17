@@ -65,6 +65,12 @@ For the one-time move from `parquet`, seed the destination with the same blob na
 Drain old writers and reconcile the final delta (including retention deletes) **before** switching local
 and CI settings. Verify hashes at the root and under `sf100/`; never merge the histories or dual-write.
 
+Keep the old `parquet` container intact through reader verification. After the
+[openivm/openivm-site#11](https://github.com/openivm/openivm-site/pull/11) reader change is merged and
+deployed, open the [live dashboard](https://openivm.org/benchmark/) without data-source overrides.
+Select SF10 and SF100. For each scale, confirm in the browser's Network panel that it reads the new
+aggregate linked above and that the dashboard shows the first commit published there after cutover.
+
 ## CORS
 
 Only a maintainer configures Blob service CORS. Supply `AZURE_STORAGE_KEY` for `ivmbench` through a

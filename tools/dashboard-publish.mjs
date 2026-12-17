@@ -13,9 +13,14 @@ const days = 86_400_000;
 
 async function publish(root, identityPath) {
   const storage = dashboardStorage();
-  const identity = JSON.parse(await readFile(identityPath, 'utf8'));
-  const { rows, workload, scale } = convert(root, identity);
-  await publishSnapshots(storage.client(), rows, workload, scale, identity);
+  let identity, snapshot;
+  try {
+    identity = JSON.parse(await readFile(identityPath, 'utf8'));
+    snapshot = convert(root, identity);
+  } catch {
+    throw new PublishError('Local conversion failed. Check the identity JSON, engine coverage and experiment outputs.');
+  }
+  await publishSnapshots(storage.client(), snapshot.rows, snapshot.workload, snapshot.scale, identity);
 }
 
 export function scalePrefix(scale) {
