@@ -103,6 +103,13 @@ class AugmentedTpcdiTest(unittest.TestCase):
         self.assertEqual(env["OPENIVM_GROUPED_WINDOWS"], "false")
         self.assertEqual(env["OPENIVM_COMPILE_CACHE"], "false")
         self.assertEqual(env["FABRIC_SPARK_EXECUTOR_RANGE"], "")
+        self.assertEqual(env["FABRIC_SPARK_SHUFFLE_PARTITIONS"], "")
+        (pinned,) = parse_experiments_json(json.dumps({"baseline": {"spark_tunables": {
+            "shuffle_partitions": 64, "fabric_shuffle_partitions": 256}}, "experiments": [{}]}))
+        env = pinned.to_compose_env()
+        self.assertEqual((env["SPARK_SUBMIT_SHUFFLE_PARTITIONS"], env["FABRIC_SPARK_SHUFFLE_PARTITIONS"]), ("64", "256"))
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            parse_experiments_json('{"experiments":[{"spark_tunables":{"fabric_shuffle_partitions":"256"}}]}')
 
     def test_databricks_refresh_policy_works_for_standard_tpcdi(self):
         experiment = parse_experiments_json(json.dumps({

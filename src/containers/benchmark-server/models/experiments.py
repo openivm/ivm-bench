@@ -149,10 +149,16 @@ class SparkTunables:
     # Min/max dynamic executors for the experiment's Fabric Environment.
     fabric_executor_range: Optional[List[int]] = None
     refresh_adaptive_broadcast: Optional[bool] = None
+    # spark.sql.shuffle.partitions staged into both Fabric Environments; separate
+    # from the local Spark shuffle_partitions so the two are never conflated.
+    fabric_shuffle_partitions: Optional[int] = None
 
     def __post_init__(self):
         if self.refresh_adaptive_broadcast is not None and not isinstance(self.refresh_adaptive_broadcast, bool):
             raise ValueError("refresh_adaptive_broadcast must be a boolean")
+        if self.fabric_shuffle_partitions is not None and (
+                type(self.fabric_shuffle_partitions) is not int or self.fabric_shuffle_partitions < 1):
+            raise ValueError("fabric_shuffle_partitions must be a positive integer")
 
     def to_compose_env(self) -> Dict[str, str]:
         env: Dict[str, str] = {}
@@ -166,6 +172,9 @@ class SparkTunables:
             env["SPARK_SUBMIT_DEFAULT_PARALLELISM"] = str(self.default_parallelism)
         env["FABRIC_SPARK_EXECUTOR_RANGE"] = (
             json.dumps(self.fabric_executor_range) if self.fabric_executor_range is not None else ""
+        )
+        env["FABRIC_SPARK_SHUFFLE_PARTITIONS"] = (
+            str(self.fabric_shuffle_partitions) if self.fabric_shuffle_partitions is not None else ""
         )
         if self.dbt_threads is not None:
             env["SPARK_DBT_THREADS"] = str(self.dbt_threads)
@@ -559,6 +568,7 @@ class ExperimentInputs:
             dbt_threads=st_d.get("dbt_threads", base.spark_tunables.dbt_threads),
             fabric_executor_range=st_d.get("fabric_executor_range", base.spark_tunables.fabric_executor_range),
             refresh_adaptive_broadcast=st_d.get("refresh_adaptive_broadcast", base.spark_tunables.refresh_adaptive_broadcast),
+            fabric_shuffle_partitions=st_d.get("fabric_shuffle_partitions", base.spark_tunables.fabric_shuffle_partitions),
         )
 
         # batch_N_pct accepts either the new explicit name or the legacy

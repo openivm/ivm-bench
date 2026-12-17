@@ -109,6 +109,52 @@ class FabricProfileExportTest(unittest.TestCase):
         extra = runner._result.batches[1].extra["spark_history"]
         self.assertEqual(extra["status"], "unavailable")
         self.assertEqual(extra["error"], "history timed out")
+        self.assertTrue(extra["incomplete"])
+        post.side_effect = None
+        post.return_value = Mock(**{"json.return_value": {"status": "partial", "counts": {"sql": 0}}})
+        runner._export_fabric_spark_history(2)
+        self.assertTrue(runner._result.batches[1].extra["spark_history"]["incomplete"])
+        self.assertIn("WARN", runner._emit.call_args.args[0])
+
+    @patch.dict(os.environ, {"OPENIVM_VALIDATE": "1", "OPENIVM_PROFILE_REFRESH": "0", "EXTENDED_SPARK_PROFILE": "1"})
+    @patch("services.engine_runner.requests.post")
+    def test_ivm_ds_history_is_exported_after_saved_timer_and_before_validation(self, post):
+        for engine, exported in (("fabric-jvm-35", True), ("fabric-openivm-jvm-35", True), ("spark-openivm", False)):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as root:
+                runner = self.runner(root, engine)
+                runner._config.workload = "extended-tpcds"
+                events = []
+                runner._persist_batch_result = Mock(side_effect=lambda _n, batch: events.append(("persist", batch.duration_s)))
+                for method in ("_start_cpu_measurement", "_finish_cpu_measurement", "_ensure_cpu_measurement_status"):
+                    setattr(runner, method, Mock())
+
+                def respond(url, **_kwargs):
+                    kind = "batch" if "/batch/" in url else "history" if "spark-history" in url else "validate"
+                    events.append(("post", kind))
+                    if kind == "batch":
+                        body = {"duration_s": 12.5, "plan_id": "plan", "classification_counts": {},
+                                "model_sql_duration_s": {"m": 12.5}, "profiling": {"status": "disabled"}}
+                    elif kind == "history":
+                        self.assertTrue(url.endswith("/metrics/fabric/spark-history/2"))
+                        body = {"status": "ok", "counts": {"sql": 3}}
+                    else:
+                        body = {"status": "passed"}
+                    return Mock(status_code=200, **{"json.return_value": body})
+
+                post.side_effect = respond
+                runner._run_extended_tpcds_batch(2)
+                batch = runner._result.batches[1]
+                self.assertEqual(batch.status, "completed")
+                self.assertEqual(batch.duration_s, 12.5)
+                posts = [e[1] for e in events if e[0] == "post"]
+                if exported:
+                    self.assertEqual(posts, ["batch", "history", "validate"])
+                    history = events.index(("post", "history"))
+                    self.assertEqual(events[history - 1], ("persist", 12.5))
+                    self.assertEqual(batch.extra["spark_history"]["status"], "ok")
+                else:
+                    self.assertEqual(posts, ["batch", "validate"])
+                    self.assertNotIn("spark_history", batch.extra)
 
     def test_validation_is_opt_in_at_every_scale(self):
         for engine in ("fabric-openivm-jvm-35", "spark-openivm"):
