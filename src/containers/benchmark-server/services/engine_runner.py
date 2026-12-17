@@ -755,6 +755,10 @@ class EngineRunner:
         except (requests.RequestException, ValueError) as exc:
             summary = {"status": "unavailable", "error": str(exc)}
         extra["spark_history"] = {**summary, "export_wall_s": time.monotonic() - start}
+        if summary.get("status") != "ok":
+            extra["spark_history"]["incomplete"] = True
+            self._emit(f"[{self._engine.name}] WARN: Spark history incomplete: {summary}")
+            return
         self._emit(f"[{self._engine.name}] Spark history export: {summary}")
 
     def _fabric_cleanup(self) -> None:
@@ -1174,6 +1178,10 @@ class EngineRunner:
             if profile['status'] == 'failed' or (os.environ.get('OPENIVM_PROFILE_REFRESH','0') == '1'
                                                and profile['status'] in ('not_collected','disabled')):
                 raise RuntimeError(f"{name} profiling failed: {profile.get('error','no profiling result returned')}")
+            # Persist the maintenance timer before the untimed history export;
+            # validation SQL would otherwise displace the timed refreshes.
+            self._persist_batch_result(batch_num, batch)
+            self._export_fabric_spark_history(batch_num)
             if os.environ.get("OPENIVM_VALIDATE", "1") != "0":
                 validation = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{name}/validate/{batch_num}", timeout=86400)
                 details = validation.json()

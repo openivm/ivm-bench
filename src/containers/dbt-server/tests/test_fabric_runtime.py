@@ -64,6 +64,33 @@ class FabricRuntimePinTest(unittest.TestCase):
             fabric._stage_spark_compute(self.properties)
         self.request.assert_not_called()
 
+    def test_shuffle_override_is_staged_and_verified_for_both_environments(self):
+        self.enterContext(patch.dict(os.environ, {"FABRIC_SPARK_SHUFFLE_PARTITIONS": "256"}))
+        shuffle = {"key": "spark.sql.shuffle.partitions", "value": "256"}
+        for properties in ({}, self.properties):
+            with self.subTest(properties=properties):
+                self.request.reset_mock()
+                self.updated.json.return_value["sparkProperties"] = [
+                    {"key": k, "value": v} for k, v in properties.items()] + [shuffle]
+                self.request.side_effect = [self.initial, Mock(status_code=200), self.updated]
+                fabric._stage_spark_compute(properties)
+                staged = self.request.call_args_list[1].kwargs["json"]["sparkProperties"]
+                self.assertIn(shuffle, staged)
+                self.assertNotIn("spark.sql.shuffle.partitions", properties)
+
+    def test_shuffle_override_drift_is_rejected(self):
+        self.enterContext(patch.dict(os.environ, {"FABRIC_SPARK_SHUFFLE_PARTITIONS": "256"}))
+        self.updated.json.return_value["sparkProperties"].append(
+            {"key": "spark.sql.shuffle.partitions", "value": "200"})
+        with self.assertRaisesRegex(RuntimeError, "spark.sql.shuffle.partitions"):
+            fabric._stage_spark_compute(self.properties)
+
+    def test_invalid_shuffle_override_is_rejected_before_api_call(self):
+        self.enterContext(patch.dict(os.environ, {"FABRIC_SPARK_SHUFFLE_PARTITIONS": "0"}))
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            fabric._stage_spark_compute(self.properties)
+        self.request.assert_not_called()
+
     def test_runtime_drift_is_rejected(self):
         self.updated.json.return_value["runtimeVersion"] = "2.0"
         with self.assertRaisesRegex(RuntimeError, "runtime pin not applied"):

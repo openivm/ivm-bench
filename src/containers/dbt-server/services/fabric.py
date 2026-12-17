@@ -992,6 +992,14 @@ def _stage_spark_compute(properties: Dict[str, str]) -> None:
                 or any(type(n) is not int for n in limits) or not 1 <= limits[0] <= limits[1]):
             raise ValueError("FABRIC_SPARK_EXECUTOR_RANGE requires positive [min, max] executor counts")
         allocation = {"enabled": True, "minExecutors": limits[0], "maxExecutors": limits[1]}
+    shuffle = os.environ.get("FABRIC_SPARK_SHUFFLE_PARTITIONS")
+    if shuffle:
+        if not shuffle.isdigit() or int(shuffle) < 1:
+            raise ValueError("FABRIC_SPARK_SHUFFLE_PARTITIONS requires a positive integer")
+        key = "spark.sql.shuffle.partitions"
+        if properties.get(key, str(int(shuffle))) != str(int(shuffle)):
+            raise ValueError(f"{key} conflicts with FABRIC_SPARK_SHUFFLE_PARTITIONS")
+        properties = {**properties, key: str(int(shuffle))}
     url = f"{_env_base()}/staging/sparkcompute"
     hdr = {**_fabric_headers(), "Content-Type": "application/json"}
     params = {"beta": "false"}
