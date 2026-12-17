@@ -62,13 +62,14 @@ process_template "$CONFIG_DIR/hive-site.xml.tmpl" "/opt/spark/conf/hive-site.xml
 
 mkdir -p /opt/livy/conf
 process_template "$CONFIG_DIR/livy.conf.tmpl" "/opt/livy/conf/livy.conf"
-process_template "$CONFIG_DIR/livy-server-log4j.properties.tmpl" "/opt/livy/conf/livy-server-log4j.properties"
-process_template "$CONFIG_DIR/livy-spark-log4j.properties.tmpl" "/opt/livy/conf/livy-spark-log4j.properties"
+process_template "$CONFIG_DIR/livy-server-log4j2.properties.tmpl" "/opt/livy/conf/livy-server-log4j2.properties"
+# The Spark session JVM that Livy launches reads $SPARK_CONF_DIR/log4j2.properties.
+process_template "$CONFIG_DIR/livy-spark-log4j.properties.tmpl" "/opt/spark/conf/log4j2.properties"
 
 cat > /opt/livy/conf/livy-env.sh << EOF
 export SPARK_HOME=/opt/spark
 export SPARK_CONF_DIR=/opt/spark/conf
-export LIVY_SERVER_JAVA_OPTS="-Dlog4j.configuration=file:/opt/livy/conf/livy-server-log4j.properties"
+export LIVY_SERVER_JAVA_OPTS="-Dlog4j2.configurationFile=file:/opt/livy/conf/livy-server-log4j2.properties"
 EOF
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

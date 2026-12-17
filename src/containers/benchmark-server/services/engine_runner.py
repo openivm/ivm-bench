@@ -22,6 +22,7 @@ from models.config import (
 )
 from models.result import BatchResult, EngineResult
 from services.db import DB_LOCK, get_db
+from services import paired, runtime_info
 from services.docker_manager import DockerManager, compute_cpu_usage_delta
 from services.storage_sync import (
     StorageMetricsError,
@@ -333,6 +334,29 @@ class EngineRunner:
         logger.info("Created batch staging override: %s", path)
         return path
 
+    def build_images(self) -> List[str]:
+        """Build the engine stack images ahead of the timed run and return their image IDs."""
+        self._engine_mgr.build()
+        self._engine_mgr.pull_prebuilt()
+        return self._engine_mgr.runtime_images()
+
+    def image_ids(self) -> List[str]:
+        return self._engine_mgr.runtime_images()
+
+    def _record_runtime(self) -> None:
+        """Best effort: publication metadata must never fail a benchmark."""
+        name = self._engine.name
+        try:
+            bin_dir = os.environ.get("SPARK_OPENIVM_BIN_DIR") or os.path.join(
+                self._config.repo_dir, "mount", "bin", paired.LOCAL_BUNDLE_DIR,
+            )
+            record = runtime_info.collect(name, self._engine_mgr.runtime_images(), bin_dir)
+            runtime_info.write(os.path.join(
+                self._config.repo_dir, "mount", "results", str(self._config.scale_factor), "dbt-server",
+            ), record)
+        except Exception as e:
+            logger.warning("Engine %s runtime metadata unavailable: %s", name, e)
+
     @property
     def result(self) -> EngineResult:
         """Expose the in-progress EngineResult so callers that catch a
@@ -375,7 +399,10 @@ class EngineRunner:
             # Start engine stack
             self._emit(f"[{name}] Building and starting compose stack")
             self._stage = "build"
-            self._engine_mgr.build()
+            if self._config.prebuilt_images:
+                self._emit(f"[{name}] Using the images built and verified before the timed run")
+            else:
+                self._engine_mgr.build()
             self._stage = "startup"
             self._up_with_retry()
             self._resolve_dbt_server_port()
@@ -384,6 +411,7 @@ class EngineRunner:
             self._emit(f"[{name}] Waiting for dbt-server health")
             self._stage = "health"
             self._wait_for_dbt_health()
+            self._record_runtime()
 
             if name == "materialize-emulator":
                 self._stage = "configuration"

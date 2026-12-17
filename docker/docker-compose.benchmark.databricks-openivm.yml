@@ -6,7 +6,7 @@ services:
     cpus: 2
     mem_limit: 4g
     volumes:
-      - ../mount/bin/spark-openivm:/opt/spark-openivm:ro
+      - ${SPARK_OPENIVM_BIN_DIR:-../mount/bin/spark-openivm}:/opt/spark-openivm:ro
     healthcheck:
       test: python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8998/health')"
       interval: 5s

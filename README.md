@@ -51,6 +51,7 @@ See [Quickstart](docs/QUICKSTART.md) for setup and benchmark options.
 - [Spark metrics A/B](docs/SPARK_METRICS.md)
 - [Results](docs/RESULTS.md)
 - [OAT sweeps](docs/OAT_SWEEPS.md)
+- [Paired Spark OpenIVM benchmark](docs/PAIRED_BENCHMARK.md)
 - [SQL catalog](docs/SQL_CATALOG.md)
 - [DBSP.NET engine](docs/DBSPNET.md)
 - [Fabric validation](docs/FABRIC_VALIDATION.md)

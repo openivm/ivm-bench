@@ -1,0 +1,258 @@
+{
+  "schema": "ivmbench.model-inventory/1",
+  "engine": "spark-openivm",
+  "workload": "tpc-di/standard",
+  "models_per_batch": 49,
+  "layer_counts": {
+    "bronze": 17,
+    "silver": 14,
+    "gold": 18
+  },
+  "models": [
+    {
+      "model_id": "model.tpcdi.brokerage_cash_transaction",
+      "model_name": "brokerage_cash_transaction",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.brokerage_daily_market",
+      "model_name": "brokerage_daily_market",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.brokerage_holding_history",
+      "model_name": "brokerage_holding_history",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.brokerage_trade",
+      "model_name": "brokerage_trade",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.brokerage_trade_history",
+      "model_name": "brokerage_trade_history",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.brokerage_watch_history",
+      "model_name": "brokerage_watch_history",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.crm_customer_mgmt",
+      "model_name": "crm_customer_mgmt",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.finwire_company",
+      "model_name": "finwire_company",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.finwire_financial",
+      "model_name": "finwire_financial",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.finwire_security",
+      "model_name": "finwire_security",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.hr_employee",
+      "model_name": "hr_employee",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.reference_date",
+      "model_name": "reference_date",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.reference_industry",
+      "model_name": "reference_industry",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.reference_status_type",
+      "model_name": "reference_status_type",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.reference_tax_rate",
+      "model_name": "reference_tax_rate",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.reference_trade_type",
+      "model_name": "reference_trade_type",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.syndicated_prospect",
+      "model_name": "syndicated_prospect",
+      "layer": "bronze"
+    },
+    {
+      "model_id": "model.tpcdi.accounts",
+      "model_name": "accounts",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.cash_transactions",
+      "model_name": "cash_transactions",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.companies",
+      "model_name": "companies",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.customers",
+      "model_name": "customers",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.daily_market",
+      "model_name": "daily_market",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.date",
+      "model_name": "date",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.employees",
+      "model_name": "employees",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.financials",
+      "model_name": "financials",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.holdings_history",
+      "model_name": "holdings_history",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.securities",
+      "model_name": "securities",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.trades",
+      "model_name": "trades",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.trades_history",
+      "model_name": "trades_history",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.watches",
+      "model_name": "watches",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.watches_history",
+      "model_name": "watches_history",
+      "layer": "silver"
+    },
+    {
+      "model_id": "model.tpcdi.broker_performance",
+      "model_name": "broker_performance",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.customer_concentration",
+      "model_name": "customer_concentration",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.daily_market_pulse",
+      "model_name": "daily_market_pulse",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_account",
+      "model_name": "dim_account",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_broker",
+      "model_name": "dim_broker",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_company",
+      "model_name": "dim_company",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_customer",
+      "model_name": "dim_customer",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_date",
+      "model_name": "dim_date",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_security",
+      "model_name": "dim_security",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.dim_trade",
+      "model_name": "dim_trade",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.fact_cash_balances",
+      "model_name": "fact_cash_balances",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.fact_cash_transactions",
+      "model_name": "fact_cash_transactions",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.fact_holdings",
+      "model_name": "fact_holdings",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.fact_market_history",
+      "model_name": "fact_market_history",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.fact_trade",
+      "model_name": "fact_trade",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.fact_watches",
+      "model_name": "fact_watches",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.market_volatility",
+      "model_name": "market_volatility",
+      "layer": "gold"
+    },
+    {
+      "model_id": "model.tpcdi.trade_volume_stats",
+      "model_name": "trade_volume_stats",
+      "layer": "gold"
+    }
+  ]
+}

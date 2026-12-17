@@ -9,7 +9,7 @@ from datetime import date
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
-from models.refresh import refresh_batch_count, refresh_env, validate_refresh
+from models.refresh import refresh_batch_count, refresh_env, validate_legacy_batch_count, validate_refresh
 
 
 def _detect_host_memory_gb() -> int:
@@ -284,6 +284,8 @@ class BenchmarkConfig:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    legacy_batch_count: int = 3
+    prebuilt_images: bool = False
     batch_2_days: int = 0
     batch_1_pct: str = "1"
     batch_2_pct: str = "0.001"
@@ -315,6 +317,7 @@ class BenchmarkConfig:
     def __post_init__(self):
         if self.workload != "extended-tpcds":
             validate_refresh(self)
+        validate_legacy_batch_count(self.legacy_batch_count)
         self.benchmark_runs = max(1, int(self.benchmark_runs))
         self.batch_2_days = int(self.batch_2_days)
         if self.batch_2_days < 0 or self.batch_2_days > 364:
@@ -347,8 +350,10 @@ class BenchmarkConfig:
                 raise ValueError("mutation percentages must be numbers") from error
 
     @property
-    def batch_count(self):
-        return self.extended_tpcds.batch_count if self.workload == "extended-tpcds" else refresh_batch_count(self.repeated_refresh, self.refresh_count)
+    def batch_count(self) -> int:
+        if self.workload == "extended-tpcds":
+            return self.extended_tpcds.batch_count
+        return refresh_batch_count(self.repeated_refresh, self.refresh_count, self.legacy_batch_count)
 
     def base_env(self) -> Dict[str, str]:
         """Environment variables shared across all compose invocations."""

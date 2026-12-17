@@ -54,8 +54,10 @@ services:
       - ../mount/results/${SCALE_FACTOR:-3}/spark-openivm:/data/processed/spark-openivm
       - ../mount/metrics/${SCALE_FACTOR:-3}/spark-openivm/spark-events:/data/metrics/spark-events
       # All 3 openivm runtime artifacts: assembly jar + duckdb extension + duckdb CLI.
-      # Produced by docker/docker-compose.spark-openivm-build.yml.
-      - ../mount/bin/spark-openivm:/opt/spark-openivm:ro
+      # Produced by docker/docker-compose.spark-openivm-build.yml (SPARK_OPENIVM_OUT_DIR) for the Spark 4.1
+      # target, in a bundle of its own: the default mount/bin/spark-openivm stays Spark 3.5 for Fabric and
+      # Databricks. SPARK_OPENIVM_BIN_DIR selects the revision-keyed bundle to run.
+      - ${SPARK_OPENIVM_BIN_DIR:-../mount/bin/spark-openivm-4.1}:/opt/spark-openivm:ro
       # compiler-bench TPC-C Parquet. The Spark EXECUTOR reads this path, not the
       # dbt-server, so mounting it on dbt-server alone gives PATH_NOT_FOUND.
       - ../mount/compiler-bench:/data/compiler-bench:ro

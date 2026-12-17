@@ -37,7 +37,7 @@ import os
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
-from models.refresh import refresh_batch_count, refresh_env, validate_refresh
+from models.refresh import refresh_batch_count, refresh_env, validate_legacy_batch_count, validate_refresh
 from models.config import BenchmarkConfig, ExtendedTPCDSOptions, RETIRED_IVM_DS_OPTIONS, canonical_workload
 
 
@@ -284,6 +284,8 @@ class ExperimentInputs:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    # Legacy mode runs this many batches (1-3); only the paired harness lowers it, to skip batch 3.
+    legacy_batch_count: int = 3
     # Legacy three-batch mode: positive values accumulate extended daily data.
     batch_2_days: int = 0
     extended_tpcds: ExtendedTPCDSOptions = field(default_factory=ExtendedTPCDSOptions)
@@ -310,6 +312,7 @@ class ExperimentInputs:
     def __post_init__(self):
         if self.workload != "extended-tpcds":
             validate_refresh(self)
+        validate_legacy_batch_count(self.legacy_batch_count)
         if self.databricks_dbt_threads is not None:
             threads = self.databricks_dbt_threads
             if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
@@ -339,7 +342,9 @@ class ExperimentInputs:
 
     @property
     def batch_count(self) -> int:
-        return self.extended_tpcds.batch_count if self.workload == "extended-tpcds" else refresh_batch_count(self.repeated_refresh, self.refresh_count)
+        if self.workload == "extended-tpcds":
+            return self.extended_tpcds.batch_count
+        return refresh_batch_count(self.repeated_refresh, self.refresh_count, self.legacy_batch_count)
 
     def to_compose_env(self) -> Dict[str, str]:
         """Project this experiment to the env-var map that compose / orchestrator consume."""

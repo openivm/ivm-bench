@@ -4,6 +4,10 @@ spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
 spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions
 spark.sql.sources.default=delta
 
+# Spark 4 turns ANSI mode on by default; the TPC-DI models were written for the
+# non-ANSI cast/overflow semantics of Spark 3.5.
+spark.sql.ansi.enabled=false
+
 # Activate the openivm-spark extension (defaults to false, must be enabled)
 spark.openivm.enabled=true
 
@@ -120,7 +124,7 @@ spark.executor.cores=${SPARK_EXECUTOR_CORES}
 spark.sql.shuffle.partitions=${SPARK_SUBMIT_SHUFFLE_PARTITIONS}
 spark.default.parallelism=${SPARK_SUBMIT_DEFAULT_PARALLELISM}
 
-# JVM module-opens block required by Spark/Delta on JDK 17 plus the
+# JVM module-opens block required by Spark/Delta on JDK 17+ plus the
 # openivm-spark extension. Must apply to driver and executors. Sourced
 # from spark-ext/README.md §90-114.
 spark.driver.extraJavaOptions=-Dopenivm.log.sql.limit=131072 -Dopenivm.refresh.diagnostics=1 --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED --add-exports=java.base/sun.nio.ch=ALL-UNNAMED
@@ -168,6 +172,17 @@ spark.openivm.refresh.adaptiveBroadcast.enabled=${OPENIVM_REFRESH_ADAPTIVE_BROAD
 # re-evaluated per join pass instead of materialized into a scratch
 # table — slightly higher CPU, but no plan ever feeds the 8 GiB cap.
 spark.databricks.delta.merge.materializeSource=none
+# Delta 4.x fails any MERGE whose source plan is cached when it was told not
+# to materialize (MergeIntoCommandBase.checkSourcePlanIsNotCached).  The check
+# is static: it looks for a cached relation in the plan, not for stale data,
+# because a user cache does not pin Delta table versions.  OpenIVM's cached
+# MERGE sources are its own per-refresh scratch views over `view_deltas`; they
+# are created and uncached within one refresh, and nothing writes their inputs
+# in between, so the pinning concern does not apply.  Delta 3.x had no check, so
+# keep that behaviour.  `failIfSourceChanged` is deliberately left off: both
+# scans of a cached source read the same cache, so it could not see this hazard.
+# Digest validation (PAIRED_VALIDATION=digest) is the check that results match.
+spark.databricks.delta.merge.failSourceCachedAfterMaterialization=false
 spark.driver.maxResultSize=4g
 spark.sql.inMemoryColumnarStorage.compressed=true
 spark.locality.wait=0s
