@@ -29,6 +29,8 @@ services:
     build:
       network: host
       context: ../src/containers/spark
+      additional_contexts:
+        livy-patches: ../src/containers/livy-patches
     depends_on:
       mssql-metastore:
         condition: service_healthy

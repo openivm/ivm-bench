@@ -17,9 +17,11 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 from services.spark_compiler_dialect import CompilerSpark
+from services.spark_openivm_sources import LivyClient
 
 from services.compiler_bench.engines import _verify_probe
 
+LOCAL_DELTA_ENGINES = ('spark', 'spark-openivm')
 SQL_ENGINES = ("spark", "spark-openivm", "fabric-jvm-35", "fabric-openivm-jvm-35",
                "databricks-enzyme", "databricks-openivm")
 
@@ -113,6 +115,8 @@ class Connection:
             credentials = FabricSparkCredentials.from_dict(values)
             dbt_connection = DbtConnection(type='fabricspark', name='extended-tpcds', credentials=credentials)
             self.handle = FabricSparkConnectionManager.open(dbt_connection).handle
+            if engine in LOCAL_DELTA_ENGINES:
+                self.livy_url = credentials.livy_url
             self.catalog = values['lakehouse'] if engine.startswith('fabric-') else None
         self.execute("SET TIME ZONE 'UTC'")
         if initialize:
@@ -133,9 +137,15 @@ class Connection:
         self.execute('USE ' + identifier(schema))
 
     def worker(self):
-        """Another SQL session on this namespace; statements are recorded together."""
-        from services import databricks_enzyme_sources as src
+        """Isolate model/phase and cursor state; share the statement log."""
         session = copy.copy(self)
+        if self.engine in LOCAL_DELTA_ENGINES:
+            # Borrow the exact driver, never attach by file or open another
+            # JVM against the same RocksDB catalog.
+            session.handle = LivyClient(self.livy_url)
+            session.handle.session_id = self.handle.handle.get_session_id()
+            return session
+        from services import databricks_enzyme_sources as src
         session.handle = src.open_connection(self.timeout)
         session.phase, session.model_id = 'setup', None
         session.execute("SET TIME ZONE 'UTC'")
@@ -148,6 +158,11 @@ class Connection:
         record = {'sql':sql, 'status':'failed', 'phase':getattr(self,'phase','setup'),
                   'model_id':getattr(self,'model_id',None), 'started_at_ms':time.time()*1000}
         try:
+            if isinstance(self.handle, LivyClient):
+                result = self.handle.execute('IVM_DS_PARALLEL\n' + sql, timeout_s=self.timeout)
+                rows = result['output']['data']['application/json']['data']
+                record['status'] = 'completed'
+                return rows
             cursor = self.handle.cursor()
             try:
                 cursor.execute(sql)
@@ -292,19 +307,41 @@ def full_recompute_query(query):
     return tree.sql(dialect=CompilerSpark)
 
 
-def model_graph(model_queries, namespace):
-    """Prepared dependency graph of the rendered models, keyed by model name."""
+def model_graph(model_queries, namespace, mapping=None):
+    """Include declared ordering edges (e.g. constant meta_ingestion) as well as SQL reads."""
     relations = {namespace+'.'+name:name for name in model_queries}
-    graph = TopologicalSorter({
-        name:{relations[table] for table in
-              {'.'.join(part.name for part in t.parts) for t in sqlglot.parse_one(query, read='databricks').find_all(exp.Table)}
-              if table in relations} - {name}
-        for name, query in model_queries.items()})
+    graph = TopologicalSorter()
+    for name, query in model_queries.items():
+        tables = {'.'.join(part.name for part in t.parts)
+                  for t in sqlglot.parse_one(query, read='databricks').find_all(exp.Table)}
+        parents = {relations[table] for table in tables if table in relations} - {name}
+        if mapping is not None:
+            parents.update(filter(None, mapping[name]['parent_models'].split(';')))
+            if not parents <= model_queries.keys():
+                raise ValueError(f'Missing parents of {name}: {sorted(parents - model_queries.keys())}')
+        graph.add(name, *parents)
     graph.prepare()
     return graph
 
 
-def build(connection, model_queries, state, *, initial=False, reference=False, fallback_policy='table', threads=1, preflight_s=None):
+def preflight_only_seconds(windows):
+    """Subtract wall time with a check in flight but no concurrent maintenance."""
+    events = []
+    for start, checked, end in windows:
+        events.extend(((start, 1, 0), (checked, -1, 1), (end, 0, -1)))
+    checks = writes = 0
+    previous = total = 0.0
+    for now, check_delta, write_delta in sorted(events):
+        if checks and not writes:
+            total += now - previous
+        checks += check_delta
+        writes += write_delta
+        previous = now
+    return total
+
+
+def build(connection, model_queries, state, *, initial=False, reference=False, fallback_policy='table',
+          threads=1, preflight_s=None, preflight_windows=None, graph=None):
     """Build or refresh every model and return its maintenance seconds.
 
     The strict eligibility check and the removal of its stub are harness
@@ -376,7 +413,10 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                 # Keep identity so maintained consumers see source changes.
                 connection.execute(f'INSERT OVERWRITE {target} {query}')
             classification = 'full'
-        return time.monotonic() - started - checked, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
+        ended = time.monotonic()
+        if checked and preflight_windows is not None:
+            preflight_windows.append((started, started + checked, ended))
+        return ended - started - checked, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
 
     def publish(name, built):
         durations[name], materializations[name] = built
@@ -385,8 +425,7 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
         for name in model_queries:
             publish(name, build_model(connection, name))
     else:
-        # One SQL session per worker. The coordinator publishes a model before
-        # its dependants start, as the Databricks dbt path does.
+        # The coordinator publishes a model before its dependants start.
         from services.databricks_openivm import run_graph
         workers, sessions = threading.local(), []
 
@@ -396,7 +435,9 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                 sessions.append(workers.session)
             return build_model(workers.session, name)
         try:
-            run_graph(model_graph(model_queries, connection.namespace), threads, run_model, publish)
+            if graph is None:
+                graph = model_graph(model_queries, connection.namespace)
+            run_graph(graph, threads, run_model, publish)
         finally:
             with ExitStack() as closing:
                 for session in sessions:
@@ -465,16 +506,19 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         if batch_num > 1 and state.get('compute') != connection.compute:
             raise ValueError('compute configuration changed during the run')
         state['compute'] = connection.compute
-        # Databricks engines share the dbt path's worker setting. A local or
-        # Fabric run owns one SQL session.
-        threads = 1
+        threads = 8 if engine in LOCAL_DELTA_ENGINES else 1
         if engine.startswith('databricks-'):
             from services.databricks_openivm import model_threads
             threads = model_threads()
-        if batch_num > 1 and state.get('model_concurrency', threads) != threads:
+        previous_threads = state.get('model_concurrency', 1 if engine in LOCAL_DELTA_ENGINES else threads)
+        if batch_num > 1 and previous_threads != threads:
             raise ValueError('model concurrency changed during the run')
         state['model_concurrency'] = threads
         model_queries = queries(manifest, options, connection.namespace)
+        graph = None
+        if engine in LOCAL_DELTA_ENGINES:
+            from services.extended_tpcds import pipeline
+            graph = model_graph(model_queries, connection.namespace, pipeline.mapping())
         from services.extended_tpcds_profile import BatchProfile
         profile = BatchProfile(engine, batch_num, model_queries, connection)
         sql_identity = hashlib.sha256(json.dumps(model_queries,sort_keys=True).encode()).hexdigest()
@@ -490,12 +534,16 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         source_s = time.monotonic() - started
         connection.phase = 'maintenance'
         started = time.monotonic()
-        preflight_s = {}
-        durations = (build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1, threads) if engine=='databricks-openivm' else build(connection, model_queries, state, initial=batch_num==1, fallback_policy=options.get('fallback_policy','table'), threads=threads, preflight_s=preflight_s))
-        # Engines with a preflight own one SQL session, so its seconds are
-        # wall time and can be taken out of the maintenance window.
-        eligibility_s = sum(preflight_s.values())
-        model_s = time.monotonic() - started - eligibility_s
+        preflight_s, windows = {}, []
+        if engine == 'databricks-openivm':
+            durations = build_databricks_openivm(connection, model_queries, manifest, state, batch_num==1, threads)
+        else:
+            durations = build(connection, model_queries, state, initial=batch_num==1,
+                              fallback_policy=options.get('fallback_policy','table'), threads=threads,
+                              preflight_s=preflight_s, preflight_windows=windows, graph=graph)
+        elapsed = time.monotonic() - started
+        eligibility_s = preflight_only_seconds(windows) if threads > 1 else sum(preflight_s.values())
+        model_s = elapsed - eligibility_s
         timed_window_end_ms = int(time.time() * 1000)
         connection.phase = 'observer'
         incremental_models = {name for name, meta in state['materializations'].items()
@@ -525,10 +573,6 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
     finally:
         (work_dir/f'sql-batch{batch_num}.json').write_text(json.dumps(connection.statements, indent=2))
         connection.close()
-
-
-# Engines whose Delta outputs the dbt-server can read at the catalog's location.
-LOCAL_DELTA_ENGINES = ('spark', 'spark-openivm')
 
 
 def _delta_location(connection, relation):

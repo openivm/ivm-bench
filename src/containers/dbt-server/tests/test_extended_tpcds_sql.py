@@ -590,18 +590,75 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
         handle.close.assert_called_once()
         connection.handle.close.assert_not_called()
 
-    def test_databricks_batches_record_and_pin_model_concurrency(self):
+    def test_local_models_share_one_driver_and_release_children_after_commit(self):
+        for engine in ('spark', 'spark-openivm'):
+            for fail in (False, True):
+                with self.subTest(engine=engine, fail=fail):
+                    connection = module.Connection.__new__(module.Connection)
+                    connection.engine, connection.schema, connection.catalog = engine, 'xt', None
+                    connection.livy_url, connection.timeout = 'http://local:8998', 123
+                    connection.handle = Mock()
+                    connection.handle.handle.get_session_id.return_value = '42'
+                    connection.statements, connection.phase = [], 'maintenance'
+                    queries = {'child':'SELECT * FROM xt.a', 'a':'SELECT 1 AS id', 'b':'SELECT 2 AS id'}
+                    roots = threading.Barrier(2, timeout=5)
+                    child = threading.Event()
+                    state = {}
+
+                    def execute(client, sql, timeout_s):
+                        self.assertEqual((client.base_url, client.session_id, timeout_s), (connection.livy_url, '42', 123))
+                        self.assertTrue(sql.startswith('IVM_DS_PARALLEL\n'))
+                        name = sql.split('`')[1]
+                        if name == 'child':
+                            self.assertIn('a', state['materializations'])
+                            child.set()
+                        else:
+                            roots.wait()
+                            if name == 'a' and fail:
+                                raise RuntimeError('parent failed')
+                            if name == 'b' and not fail:
+                                self.assertTrue(child.wait(5))
+                        return {'output':{'data':{'application/json':{'data':[]}}}}
+
+                    with patch.object(module.LivyClient, 'execute', execute):
+                        if fail:
+                            with self.assertLogs(level='ERROR'), self.assertRaisesRegex(RuntimeError, 'parent failed'):
+                                module.build(connection, queries, state, threads=8)
+                            self.assertFalse(child.is_set())
+                        else:
+                            self.assertEqual(list(module.build(connection, queries, state, threads=8)), list(queries))
+                    self.assertCountEqual([s['model_id'] for s in connection.statements], ['a','b'] if fail else queries.keys())
+                    connection.handle.close.assert_not_called()
+
+    def test_parallel_preflight_excludes_only_check_only_wall_time(self):
+        # Checks [0,4], [1,6], [8,10]; maintenance [4,7], [6,9], [10,11].
+        self.assertEqual(module.preflight_only_seconds([(0,4,7), (1,6,9), (8,10,11)]), 5)
+
+    def test_constant_metadata_waits_for_declared_snapshot_parents(self):
+        from services.extended_tpcds import pipeline
+        mapping = pipeline.mapping()
+        graph = module.model_graph({n:'SELECT 1' for n in mapping}, 'xt', mapping)
+        completed = set()
+        while graph.is_active():
+            ready = graph.get_ready()
+            if 'meta_ingestion' in ready:
+                self.assertTrue(set(mapping['meta_ingestion']['parent_models'].split(';')) <= completed)
+            completed.update(ready)
+            graph.done(*ready)
+
+    def test_batches_record_and_pin_model_concurrency(self):
         def built(connection, queries, state, **options):
             state.setdefault('materializations', {})['m'] = {'classification':'incremental'}
             return {'m':0.1}
 
-        for engine, expected in (('databricks-enzyme', 3), ('spark', 1)):
+        for engine, expected in (('databricks-enzyme', 3), ('spark', 8), ('spark-openivm', 8), ('fabric-jvm-35', 1)):
             with self.subTest(engine=engine), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder); manifest = root/'manifest.json'
                 manifest.write_text(json.dumps({'plan_id':'p', 'source_configuration':{}}))
                 connection = Mock(engine=engine, namespace='cat.xt', compute={'id':'w'}, statements=[])
                 connection.execute.return_value = [[0]]
                 with patch.object(module,'Connection',return_value=connection), patch.object(module,'queries',return_value={'m':'SELECT 1'}), \
+                     patch('services.extended_tpcds.pipeline.mapping',return_value={'m':{'parent_models':''}}), \
                      patch.object(module,'replay',return_value=0.0) as replay, patch.object(module,'build',side_effect=built) as build, \
                      patch('services.extended_tpcds_profile.BatchProfile') as profile:
                     profile.return_value.finish.return_value = {}
@@ -611,8 +668,8 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                     self.assertEqual(build.call_args.kwargs['threads'], expected)
                     replay.reset_mock()
                     with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'4'}):
-                        if engine == 'spark':
-                            self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], 1)
+                        if engine != 'databricks-enzyme':
+                            self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], expected)
                         else:
                             with self.assertRaisesRegex(ValueError, 'model concurrency changed'):
                                 module.run_batch(engine, 2, manifest, root, {})

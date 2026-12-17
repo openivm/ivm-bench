@@ -29,6 +29,8 @@ services:
   spark-openivm:
     build:
       context: ../src/containers/spark-openivm
+      additional_contexts:
+        livy-patches: ../src/containers/livy-patches
     depends_on:
       mssql-metastore:
         condition: service_healthy

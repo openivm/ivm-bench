@@ -1575,9 +1575,16 @@ versions, source hashes and per-model rows/SQL hashes are retained in
 `validation/spark-sql-mixed-fixture-20261030.json`. It is a local SQL translation
 check; it does not establish OpenIVM or remote engine acceptance.
 
-The shared SQL path executes one model command at a time on local Spark and
-Fabric and reports `model_concurrency: 1`; warehouse/Spark task parallelism is
-separate. The two Databricks engines release a model once the models it reads
+Local `spark` and `spark-openivm` run up to eight ready models per batch.
+Both images build the same Livy patch: only `IVM_DS_PARALLEL` SQL uses its
+eight-thread pool, with separate Spark SQL sessions on one driver and one
+catalog. Rebuild both images before running. Source replay, observers and
+validation stay serial. A model is released only after its parents commit;
+on failure, active workers drain and the checkpoint stays dirty. Strict
+eligibility checks can overlap: `eligibility_preflight_s` excludes only wall
+time spent checking without any model maintenance in flight, not the sum
+of the individual checks. Fabric stays serial (`model_concurrency: 1`).
+The two Databricks engines release a model once the models it reads
 have committed and run ready models on `databricks_dbt_threads` workers, each
 with its own SQL session; the batch records that count as `model_concurrency`
 and rejects a change between batches. Sessions explicitly use UTC, matching the

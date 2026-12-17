@@ -1,0 +1,99 @@
+--- a/repl/src/main/scala/org/apache/livy/repl/Session.scala
++++ b/repl/src/main/scala/org/apache/livy/repl/Session.scala
+@@ -60,4 +60,9 @@
+   private val interpreterExecutor = ExecutionContext.fromExecutorService(
+     Executors.newSingleThreadExecutor())
++  // Never run the Scala REPL concurrently. Only independent IVM-DS SQL opts in.
++  private val modelExecutor = ExecutionContext.fromExecutorService(
++    Executors.newFixedThreadPool(8))
++  private val activeModels = new AtomicInteger(0)
++  private val modelPrefix = "IVM_DS_PARALLEL\n"
+-
++
+   private val cancelExecutor = ExecutionContext.fromExecutorService(
+@@ -161,10 +166,15 @@
+     _statements.synchronized { _statements(statementId) = statement }
+-
++
++    val model = tpe == SQL && code.startsWith(modelPrefix)
++    if (model) activeModels.incrementAndGet()
+     Future {
+-      setJobGroup(tpe, statementId)
++      if (model) {
++        sc.setJobGroup(statementId.toString, s"IVM-DS statement $statementId")
++      } else setJobGroup(tpe, statementId)
+       statement.compareAndTransit(StatementState.Waiting, StatementState.Running)
+-
++
+       if (statement.state.get() == StatementState.Running) {
+         statement.started = System.currentTimeMillis()
+-        statement.output = executeCode(interpreter(tpe), statementId, code)
++        statement.output = executeCode(interpreter(tpe), statementId,
++          if (model) code.stripPrefix(modelPrefix) else code, model)
+       }
+@@ -174,5 +184,7 @@
+       statement.updateProgress(1.0)
+       statement.completed = System.currentTimeMillis()
+-    }(interpreterExecutor)
++    }(if (model) modelExecutor else interpreterExecutor).andThen {
++      case _ if model && activeModels.decrementAndGet() == 0 => changeState(SessionState.Idle)
++    }(ExecutionContext.parasitic)
+-
++
+     statementId
+@@ -229,3 +241,4 @@
+   def close(): Unit = {
++    modelExecutor.shutdown()
+     interpreterExecutor.shutdown()
+     cancelExecutor.shutdown()
+@@ -263,10 +276,11 @@
+   private def executeCode(interp: Option[Interpreter],
+      executionCount: Int,
+-     code: String): String = {
++     code: String,
++     model: Boolean = false): String = {
+     changeState(SessionState.Busy)
+-
++
+     def transitToIdle() = {
+       val executingLastStatement = executionCount == newStatementId.intValue() - 1
+-      if (_statements.isEmpty || executingLastStatement) {
++      if (!model && (_statements.isEmpty || executingLastStatement)) {
+         changeState(SessionState.Idle)
+       }
+@@ -275,5 +289,9 @@
+     val resultInJson = interp.map { i =>
+       try {
+-        i.execute(code) match {
++        val response = i match {
++          case sql: SQLInterpreter if model => sql.executeModel(code)
++          case _ => i.execute(code)
++        }
++        response match {
+           case Interpreter.ExecuteSuccess(data) =>
+             transitToIdle()
+--- a/repl/src/main/scala/org/apache/livy/repl/SQLInterpreter.scala
++++ b/repl/src/main/scala/org/apache/livy/repl/SQLInterpreter.scala
+@@ -89,5 +89,20 @@
+   }
+-
++
+-  override protected[repl] def execute(code: String): Interpreter.ExecuteResponse = {
++  // Isolate SQLConf and temporary views, but keep one driver and RocksDB catalog.
++  private val workers = new ThreadLocal[SparkSession] {
++    override def initialValue(): SparkSession = spark.newSession()
++  }
++
++  private[repl] def executeModel(code: String): Interpreter.ExecuteResponse = {
++    val worker = workers.get()
++    worker.conf.set("spark.sql.session.timeZone", "UTC")
++    worker.catalog.setCurrentDatabase(spark.catalog.currentDatabase)
++    run(worker, code)
++  }
++
++  override protected[repl] def execute(code: String): Interpreter.ExecuteResponse =
++    run(spark, code)
++
++  private def run(spark: SparkSession, code: String): Interpreter.ExecuteResponse = {
+     try {
+       val result = spark.sql(code)
