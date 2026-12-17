@@ -6,11 +6,27 @@ both paths share. This check replays the same source plan into DuckDB, builds
 the reference DAG from the original (untranslated) model SQL and compares every
 output as a full bag.
 """
+import hashlib
 import json
 import tempfile
 from pathlib import Path
 
 import duckdb
+
+
+
+
+def _bag_sha256(reference, columns):
+    from services.compiler_bench.engines import _is_float_type
+    aliases = ', '.join(f'c{i}' for i in range(len(columns)))
+    fields = ', '.join(f'round(CAST(c{i} AS DOUBLE), 10) AS c{i}' if _is_float_type(kind) else f'c{i}'
+                       for i, (_, kind) in enumerate(columns))
+    rows = reference.execute(
+        f'SELECT sha256(to_json(r)) FROM (SELECT {fields} FROM xt_actual AS a({aliases})) r ORDER BY 1')
+    digest = hashlib.sha256()
+    while chunk := rows.fetchmany(8192):
+        digest.update(''.join(row[0] for row in chunk).encode('ascii'))
+    return digest.hexdigest()
 
 
 def compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir, outputs):
@@ -19,6 +35,7 @@ def compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir,
     from services.extended_tpcds import mutations, pipeline
     from services.extended_tpcds_streaming import _source
 
+    bags = {}
     checks, samples, missing = {}, {}, []
     with tempfile.TemporaryDirectory(prefix='crosscheck-', dir=work_dir) as scratch, \
             duckdb.connect(str(Path(scratch) / 'reference.duckdb')) as reference:
@@ -41,6 +58,7 @@ def compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir,
                 continue
             checks[name] = reference.execute(
                 _verify_probe('xt_actual', 'SELECT * FROM ' + name, columns, engine='duckdb')).fetchall()[0][0]
+            bags[name] = _bag_sha256(reference, columns)
             if checks[name]:
                 samples[name] = {
                     'actual_rows': reference.execute('SELECT count(*) FROM xt_actual').fetchone()[0],
@@ -51,6 +69,6 @@ def compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir,
                     samples[name][label] = json.loads(json.dumps(rows, default=str))
     failed = missing or any(checks.values())
     return {'status': 'failed' if failed else 'passed', 'models_checked': len(checks),
-            'differences': checks, 'unlocated_outputs': missing, 'failure_samples': samples,
+            'differences': checks, 'model_bag_sha256': bags, 'unlocated_outputs': missing, 'failure_samples': samples,
             'comparison': 'fresh DuckDB source replay and full recomputation of the untranslated model SQL; '
                           'EXCEPT ALL; float values rounded to 10 decimals'}
