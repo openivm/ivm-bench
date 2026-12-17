@@ -1,67 +1,119 @@
 --- a/repl/src/main/scala/org/apache/livy/repl/Session.scala
 +++ b/repl/src/main/scala/org/apache/livy/repl/Session.scala
-@@ -60,4 +60,9 @@
-   private val interpreterExecutor = ExecutionContext.fromExecutorService(
+@@ -61,4 +61,13 @@
      Executors.newSingleThreadExecutor())
+-
++
 +  // Never run the Scala REPL concurrently. Only independent IVM-DS SQL opts in.
 +  private val modelExecutor = ExecutionContext.fromExecutorService(
 +    Executors.newFixedThreadPool(8))
-+  private val activeModels = new AtomicInteger(0)
 +  private val modelPrefix = "IVM_DS_PARALLEL\n"
--
++
++  // Track both executors under the same lock, including queued/cancelled work.
++  private var pendingStatements = 0
++  private var closing = false
 +
    private val cancelExecutor = ExecutionContext.fromExecutorService(
-@@ -161,10 +166,15 @@
+     Executors.newSingleThreadExecutor())
+@@ -66,5 +75,5 @@
+   private implicit val formats = DefaultFormats
+-
++
+-  private var _state: SessionState = SessionState.NotStarted
++  @volatile private var _state: SessionState = SessionState.NotStarted
+-
++
+   // Number of statements kept in driver's memory
+@@ -148,5 +157,7 @@
+   }
+-
++
+-  def execute(code: String, codeType: String = null): Int = {
++  def execute(code: String, codeType: String = null): Int = synchronized {
++    require(!closing && (_state == SessionState.Idle || _state == SessionState.Busy),
++      s"Cannot submit a statement in session state ${_state.state}")
+     val tpe = if (codeType != null) {
+       Kind(codeType)
+@@ -161,18 +172,29 @@
      _statements.synchronized { _statements(statementId) = statement }
 -
 +
 +    val model = tpe == SQL && code.startsWith(modelPrefix)
-+    if (model) activeModels.incrementAndGet()
++    pendingStatements += 1
++    if (_state == SessionState.Idle) changeState(SessionState.Busy)
      Future {
 -      setJobGroup(tpe, statementId)
-+      if (model) {
-+        sc.setJobGroup(statementId.toString, s"IVM-DS statement $statementId")
-+      } else setJobGroup(tpe, statementId)
-       statement.compareAndTransit(StatementState.Waiting, StatementState.Running)
+-      statement.compareAndTransit(StatementState.Waiting, StatementState.Running)
 -
-+
-       if (statement.state.get() == StatementState.Running) {
-         statement.started = System.currentTimeMillis()
+-      if (statement.state.get() == StatementState.Running) {
+-        statement.started = System.currentTimeMillis()
 -        statement.output = executeCode(interpreter(tpe), statementId, code)
-+        statement.output = executeCode(interpreter(tpe), statementId,
-+          if (model) code.stripPrefix(modelPrefix) else code, model)
-       }
-@@ -174,5 +184,7 @@
-       statement.updateProgress(1.0)
-       statement.completed = System.currentTimeMillis()
+-      }
+-
+-      statement.compareAndTransit(StatementState.Running, StatementState.Available)
+-      statement.compareAndTransit(StatementState.Cancelling, StatementState.Cancelled)
+-      statement.updateProgress(1.0)
+-      statement.completed = System.currentTimeMillis()
 -    }(interpreterExecutor)
-+    }(if (model) modelExecutor else interpreterExecutor).andThen {
-+      case _ if model && activeModels.decrementAndGet() == 0 => changeState(SessionState.Idle)
-+    }(ExecutionContext.parasitic)
++      try {
++        statement.compareAndTransit(StatementState.Waiting, StatementState.Running)
++        if (statement.state.get() == StatementState.Running) {
++          if (model) {
++            sc.setJobGroup(statementId.toString, s"IVM-DS statement $statementId")
++          } else setJobGroup(tpe, statementId)
++          statement.started = System.currentTimeMillis()
++          statement.output = executeCode(interpreter(tpe), statementId,
++            if (model) code.stripPrefix(modelPrefix) else code, model)
++        }
++        statement.compareAndTransit(StatementState.Running, StatementState.Available)
++        statement.compareAndTransit(StatementState.Cancelling, StatementState.Cancelled)
++        statement.updateProgress(1.0)
++        statement.completed = System.currentTimeMillis()
++      } finally synchronized {
++        pendingStatements -= 1
++        if (!closing && pendingStatements == 0 && _state == SessionState.Busy) {
++          changeState(SessionState.Idle)
++        }
++      }
++    }(if (model) modelExecutor else interpreterExecutor)
 -
 +
      statementId
-@@ -229,3 +241,4 @@
+@@ -228,4 +250,6 @@
+-
++
    def close(): Unit = {
++    synchronized { closing = true }
 +    modelExecutor.shutdown()
      interpreterExecutor.shutdown()
      cancelExecutor.shutdown()
-@@ -263,10 +276,11 @@
+@@ -254,8 +278,6 @@
+   }
+-
++
+-  private def changeState(newState: SessionState): Unit = {
+-    synchronized {
+-      _state = newState
+-    }
++  private def changeState(newState: SessionState): Unit = synchronized {
++    _state = newState
+     stateChangedCallback(newState)
+   }
+@@ -263,19 +285,15 @@
    private def executeCode(interp: Option[Interpreter],
       executionCount: Int,
 -     code: String): String = {
+-    changeState(SessionState.Busy)
+-
+-    def transitToIdle() = {
+-      val executingLastStatement = executionCount == newStatementId.intValue() - 1
+-      if (_statements.isEmpty || executingLastStatement) {
+-        changeState(SessionState.Idle)
+-      }
+-    }
+-
 +     code: String,
 +     model: Boolean = false): String = {
-     changeState(SessionState.Busy)
--
-+
-     def transitToIdle() = {
-       val executingLastStatement = executionCount == newStatementId.intValue() - 1
--      if (_statements.isEmpty || executingLastStatement) {
-+      if (!model && (_statements.isEmpty || executingLastStatement)) {
-         changeState(SessionState.Idle)
-       }
-@@ -275,5 +289,9 @@
      val resultInJson = interp.map { i =>
        try {
 -        i.execute(code) match {
@@ -71,7 +123,44 @@
 +        }
 +        response match {
            case Interpreter.ExecuteSuccess(data) =>
-             transitToIdle()
+-            transitToIdle()
++
+-
++
+             (STATUS -> OK) ~
+@@ -284,5 +302,5 @@
+-
++
+           case Interpreter.ExecuteIncomplete() =>
+-            transitToIdle()
++
+-
++
+             (STATUS -> ERROR) ~
+@@ -293,5 +311,5 @@
+-
++
+           case Interpreter.ExecuteError(ename, evalue, traceback) =>
+-            transitToIdle()
++
+-
++
+             (STATUS -> ERROR) ~
+@@ -314,5 +332,4 @@
+           error("Exception when executing code", e)
+-
++
+-          transitToIdle()
+-
++
+           (STATUS -> ERROR) ~
+@@ -323,5 +340,5 @@
+       }
+     }.getOrElse {
+-      transitToIdle()
++
+       (STATUS -> ERROR) ~
+         (EXECUTION_COUNT -> executionCount) ~
 --- a/repl/src/main/scala/org/apache/livy/repl/SQLInterpreter.scala
 +++ b/repl/src/main/scala/org/apache/livy/repl/SQLInterpreter.scala
 @@ -89,5 +89,20 @@

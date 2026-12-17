@@ -1576,6 +1576,9 @@ versions, source hashes and per-model rows/SQL hashes are retained in
 check; it does not establish OpenIVM or remote engine acceptance.
 
 Local `spark` and `spark-openivm` run up to eight ready models per batch.
+Set `spark_tunables.dbt_threads: 1` in an experiment (or `SPARK_DBT_THREADS=1`
+on the dbt server) for a serial run of the same model path. The default is
+eight for local IVM-DS, and values above eight are capped at eight.
 Both images build the same Livy patch: only `IVM_DS_PARALLEL` SQL uses its
 eight-thread pool, with separate Spark SQL sessions on one driver and one
 catalog. Rebuild both images before running. Source replay, observers and

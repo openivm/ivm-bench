@@ -421,7 +421,7 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
     def publish(name, built):
         durations[name], materializations[name] = built
 
-    if threads == 1:
+    if threads == 1 and graph is None:
         for name in model_queries:
             publish(name, build_model(connection, name))
     else:
@@ -506,8 +506,13 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         if batch_num > 1 and state.get('compute') != connection.compute:
             raise ValueError('compute configuration changed during the run')
         state['compute'] = connection.compute
-        threads = 8 if engine in LOCAL_DELTA_ENGINES else 1
-        if engine.startswith('databricks-'):
+        threads = 1
+        if engine in LOCAL_DELTA_ENGINES:
+            requested = int(os.environ.get('SPARK_DBT_THREADS') or '8')
+            if requested < 1:
+                raise ValueError('SPARK_DBT_THREADS must be a positive integer')
+            threads = min(8, requested)
+        elif engine.startswith('databricks-'):
             from services.databricks_openivm import model_threads
             threads = model_threads()
         previous_threads = state.get('model_concurrency', 1 if engine in LOCAL_DELTA_ENGINES else threads)

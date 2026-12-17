@@ -651,7 +651,9 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
             state.setdefault('materializations', {})['m'] = {'classification':'incremental'}
             return {'m':0.1}
 
-        for engine, expected in (('databricks-enzyme', 3), ('spark', 8), ('spark-openivm', 8), ('fabric-jvm-35', 1)):
+        for engine, setting, expected in (('databricks-enzyme', '', 3), ('spark', '', 8),
+                                          ('spark-openivm', '30', 8), ('spark-openivm', '1', 1),
+                                          ('fabric-jvm-35', '8', 1)):
             with self.subTest(engine=engine), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder); manifest = root/'manifest.json'
                 manifest.write_text(json.dumps({'plan_id':'p', 'source_configuration':{}}))
@@ -662,18 +664,18 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                      patch.object(module,'replay',return_value=0.0) as replay, patch.object(module,'build',side_effect=built) as build, \
                      patch('services.extended_tpcds_profile.BatchProfile') as profile:
                     profile.return_value.finish.return_value = {}
-                    with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'3'}):
+                    with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'3','SPARK_DBT_THREADS':setting}):
                         result = module.run_batch(engine, 1, manifest, root, {})
                     self.assertEqual(result['model_concurrency'], expected)
                     self.assertEqual(build.call_args.kwargs['threads'], expected)
                     replay.reset_mock()
-                    with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'4'}):
-                        if engine != 'databricks-enzyme':
-                            self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], expected)
-                        else:
+                    with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'4','SPARK_DBT_THREADS':'4'}):
+                        if engine == 'databricks-enzyme' or engine in module.LOCAL_DELTA_ENGINES:
                             with self.assertRaisesRegex(ValueError, 'model concurrency changed'):
                                 module.run_batch(engine, 2, manifest, root, {})
                             replay.assert_not_called()
+                        else:
+                            self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], expected)
 
     def test_all_model_queries_translate_to_spark(self):
         import sqlglot
