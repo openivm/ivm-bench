@@ -669,6 +669,24 @@ class OpenIvmValidationHookTest(unittest.TestCase):
             with self.assertRaisesRegex(OpenIvmValidationError, "validation failed"):
                 self.runner(repo, 10)._validate_spark_openivm("run", 2)
 
+    def test_lost_statement_is_reported_as_not_compared_rather_than_a_row_diff(self):
+        from tempfile import TemporaryDirectory
+        from services.engine_runner import OpenIvmValidationError
+        failures = [
+            {"schema": "s", "name": "lost", "diff_count": -1,
+             "error": "Runtime Error\n  Livy statement poll failed (HTTP 404)"},
+            {"schema": "s", "name": "wrong", "diff_count": 3},
+        ]
+        with TemporaryDirectory() as repo, patch("services.engine_runner.requests.post") as post:
+            post.return_value = Mock(status_code=500)
+            post.return_value.json.return_value = {"status": "failed", "failures": failures}
+            with self.assertRaises(OpenIvmValidationError) as raised:
+                self.runner(repo, 100)._validate_spark_openivm("run", 2)
+        message = str(raised.exception)
+        self.assertIn("s.lost not compared: Runtime Error Livy statement poll failed (HTTP 404)", message)
+        self.assertNotIn("diff=-1", message)
+        self.assertIn("s.wrong diff=3", message)
+
 
 if __name__ == "__main__":
     unittest.main()
