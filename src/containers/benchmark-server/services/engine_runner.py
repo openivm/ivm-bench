@@ -767,14 +767,22 @@ class EngineRunner:
             return
         self._emit(f"[{self._engine.name}] Spark history export: {summary}")
 
-    def _timed_models(self, batch_num: int) -> Optional[List[str]]:
-        """Models the batch's saved run result reports as built, or None if unreadable."""
+    def _timed_models(self, batch_num: int) -> Optional[List[dict]]:
+        """Models the batch's saved run result reports as built, each with its completed
+        maintenance statements (caller-clock spans), or None if unreadable."""
         path = os.path.join(self._config.repo_dir, "mount", "results", str(self._config.scale_factor),
                             "dbt-server", f"run-{self._engine.name}-batch{batch_num}.json")
         try:
             with open(path) as handle:
-                nodes = json.load(handle)["nodes"]
-            return [node["name"] for node in nodes
+                run = json.load(handle)
+            spans: Dict[str, List[dict]] = {}
+            for statement in run.get("sql_statements") or []:
+                if statement.get("phase") == "maintenance" and statement.get("status") == "completed":
+                    start = statement["started_at_ms"]
+                    spans.setdefault(statement["model_id"], []).append(
+                        {"sql": statement["sql"], "start_ms": start,
+                         "end_ms": start + statement["duration_s"] * 1000})
+            return [{"name": node["name"], "statements": spans.get(node["name"], [])} for node in run["nodes"]
                     if node.get("resource_type") == "model" and node.get("status") in ("success", "pass")]
         except (OSError, ValueError, KeyError, TypeError):
             return None

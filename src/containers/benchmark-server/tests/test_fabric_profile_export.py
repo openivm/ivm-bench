@@ -100,6 +100,27 @@ class FabricProfileExportTest(unittest.TestCase):
 
     @patch.dict(os.environ, {"EXTENDED_SPARK_PROFILE": "1"})
     @patch("services.engine_runner.requests.post")
+    def test_history_request_carries_each_timed_models_maintenance_spans(self, post):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            path = Path(root) / "mount/results/100/dbt-server/run-fabric-openivm-jvm-35-batch1.json"
+            path.parent.mkdir(parents=True)
+            create = "CREATE MATERIALIZED VIEW `f` AS SELECT 1"
+            path.write_text(json.dumps({
+                "nodes": [{"name": "f", "resource_type": "model", "status": "success"},
+                          {"name": "g", "resource_type": "model", "status": "error"}],
+                "sql_statements": [
+                    {"phase": "eligibility_preflight", "model_id": "f", "status": "completed",
+                     "sql": "EXPLAIN " + create, "started_at_ms": 100, "duration_s": 1.0},
+                    {"phase": "maintenance", "model_id": "f", "status": "completed", "sql": create,
+                     "started_at_ms": 2000, "duration_s": 1.5}]}))
+            post.return_value = Mock(**{"json.return_value": {"status": "ok"}})
+            runner._export_fabric_spark_history(1)
+        self.assertEqual(post.call_args.kwargs["json"]["models"],
+                         [{"name": "f", "statements": [{"sql": create, "start_ms": 2000, "end_ms": 3500.0}]}])
+
+    @patch.dict(os.environ, {"EXTENDED_SPARK_PROFILE": "1"})
+    @patch("services.engine_runner.requests.post")
     def test_unavailable_fabric_history_is_recorded_without_failing_the_batch(self, post):
         from requests import Timeout
 
