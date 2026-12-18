@@ -35,8 +35,9 @@ class RuntimeInfoTest(unittest.TestCase):
 
 
 GOOD = {"duckdb": "1" * 40, "extension-ci-tools": "2" * 40, "third_party/lpts": "3" * 40}
-LOCK = {"spark_openivm": "a" * 40, "openivm": "b" * 40, "duckdb": "c" * 40, "lpts": "d" * 40}
-PINS = "OPENIVM_COMMIT=" + "b" * 40 + "\nLPTS_COMMIT=" + "d" * 40 + "\nDUCKDB_CLI_VERSION=v1.4.1\n"
+LOCK = {"spark_openivm": "a" * 40, "openivm": "b" * 40, "duckdb": "c" * 40, "lpts": "d" * 40,
+        "lpts_ducklake": "e" * 40, "extension_ci_tools": "f" * 40, "vcpkg": "0" * 40}
+PINS = "".join(f"{key}={LOCK[name]}\n" for name, key in runtime_info.SPARK_NATIVE_PINS.items()) + "DUCKDB_CLI_VERSION=v1.4.1\n"
 
 
 def write_bundle(root: str, files, target: str, commits: dict, **extra) -> None:
@@ -106,18 +107,43 @@ class BuildEvidenceTest(unittest.TestCase):
             self.assertEqual(evidence["status"], "verified", evidence["problems"])
             self.assertEqual(set(evidence["commits"]), set(runtime_info.SPARK_COMMITS))
 
-            write_spark(bundle, commits={**LOCK, "openivm": "e" * 40})
+            write_spark(bundle, commits={**LOCK, "openivm": "9" * 40})
             self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
                              ["openivm in the bundle is not pins.env OPENIVM_COMMIT"])
             write_spark(bundle, cli="v1.3.0")
             self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
                              ["DuckDB CLI version is not pins.env DUCKDB_CLI_VERSION"])
-            write_spark(bundle, pins=PINS.replace("b" * 40, ""))
-            self.assertIn("pins.env pins no valid OPENIVM_COMMIT",
-                          runtime_info.build_evidence("databricks-openivm", bundle)["problems"])
+            write_spark(bundle, pins=PINS.replace(f"VCPKG_COMMIT={'0' * 40}\n", "")
+                        .replace(f"LPTS_DUCKLAKE_COMMIT={'e' * 40}", "LPTS_DUCKLAKE_COMMIT=not-a-commit"))
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["pins.env LPTS_DUCKLAKE_COMMIT is not a commit"])
+            write_spark(bundle, pins=PINS.replace(f"OPENIVM_COMMIT={'b' * 40}\n", ""))
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["pins.env OPENIVM_COMMIT is missing or not a commit"])
+
+            def edit_commits(**requested):
+                write_spark(bundle)
+                info = json.loads(Path(bundle, "BUILD-INFO.json").read_text())
+                for name, value in requested.items():
+                    info["commits"][name]["requested"] = value
+                Path(bundle, "BUILD-INFO.json").write_text(json.dumps(info))
+                return runtime_info.build_evidence("databricks-openivm", bundle)
+
+            self.assertEqual(edit_commits(vcpkg=None, lpts_ducklake=None)["status"], "verified")
+            for value in (None, "9" * 40):
+                self.assertEqual(edit_commits(openivm=value)["problems"],
+                                 ["openivm was not built at a valid requested revision"])
+            for value in ("9" * 40, "not-a-commit"):
+                self.assertEqual(edit_commits(extension_ci_tools=value)["problems"],
+                                 ["extension_ci_tools was not built at its requested revision"])
+
+            write_spark(bundle, pins=None)
+            Path(bundle, runtime_info.SPARK_PINS_FILE).write_bytes(b"OPENIVM_COMMIT=\xff\xfe\n")
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["pins.env of the built openivm-spark revision is missing or unreadable"])
             write_spark(bundle, pins=None)
             Path(bundle, runtime_info.SPARK_PINS_FILE).unlink()
-            self.assertIn("pins.env of the built openivm-spark revision is missing",
+            self.assertIn("pins.env of the built openivm-spark revision is missing or unreadable",
                           runtime_info.build_evidence("databricks-openivm", bundle)["problems"])
 
             write_spark(bundle, target="spark-4.1 <unexpected>")

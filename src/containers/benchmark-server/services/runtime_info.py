@@ -114,21 +114,29 @@ def _check_spark(bin_dir: str, info: Dict[str, Any], evidence: Dict[str, Any], p
     try:
         with open(os.path.join(bin_dir, SPARK_PINS_FILE), encoding="utf-8") as handle:
             pins_text = handle.read()
-    except OSError:
-        problems.append("pins.env of the built openivm-spark revision is missing")
+    except (OSError, UnicodeDecodeError):
+        problems.append("pins.env of the built openivm-spark revision is missing or unreadable")
         return
     evidence["pins_env_sha256"] = hashlib.sha256(pins_text.encode("utf-8")).hexdigest()
     pins = paired.parse_env_text(pins_text)
-    if not _commit(pins.get("OPENIVM_COMMIT")):
-        problems.append("pins.env pins no valid OPENIVM_COMMIT")
+    raw = _mapping(info.get("commits"))
+    # OPENIVM_COMMIT is mandatory: the lock pins it and the bundle requested and built exactly it.
+    # The transitive pins are optional, but a value that is present is never skipped: a malformed pin,
+    # or an explicit requested revision that is malformed or not the one built, stays unverified.
     for name, key in SPARK_NATIVE_PINS.items():
-        want = pins.get(key, "")
-        if not want:
-            continue
-        if not _commit(want):
+        built = evidence["commits"][name]
+        pinned, want = pins.get(key, ""), _commit(pins.get(key))
+        requested = _mapping(raw.get(name)).get("requested")
+        if key == "OPENIVM_COMMIT" and not want:
+            problems.append(f"pins.env {key} is missing or not a commit")
+        elif pinned and not want:
             problems.append(f"pins.env {key} is not a commit")
-        elif evidence["commits"][name]["actual"] != want:
+        elif want and built["actual"] != want:
             problems.append(f"{name} in the bundle is not pins.env {key}")
+        if key == "OPENIVM_COMMIT" and (not built["requested"] or built["requested"] != built["actual"]):
+            problems.append(f"{name} was not built at a valid requested revision")
+        elif requested is not None and (not built["requested"] or built["requested"] != built["actual"]):
+            problems.append(f"{name} was not built at its requested revision")
     if not evidence["commits"]["duckdb"]["actual"]:
         problems.append("duckdb revision is not recorded")
     cli = _mapping(info.get("duckdb_cli"))
