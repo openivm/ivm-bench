@@ -22,6 +22,75 @@ from services import fabric, spark_openivm_profile, spark_openivm_query_log
 
 T0 = 1797592579726  # the r2 openivm batch-1 window start
 WINDOW = (T0, T0 + 2525_000)
+PLAN = {"nodeName": "SortMergeJoin", "children": [
+    {"nodeName": "Scan parquet spark_catalog.private_db.t", "metadata": {"Location": "abfss://w@h/private"}},
+    {"nodeName": "Exchange hashpartitioning(private_col#1, 200)", "children": []}]}
+
+
+def statement_log(statements, *, first_ms=T0 - 60_000):
+    """An event log of Livy statements ``(number, text, executions)``; an execution is a
+    dict with ``at=(start, end)`` and optional ``nested``, ``error``, ``job`` (a job
+    result, or None for no job) and ``ended``."""
+    events = [{"Event": "SparkListenerLogStart", "Spark Version": "3.5.1"},
+              {"Event": "SparkListenerApplicationStart", "App ID": "app", "App Attempt ID": "1",
+               "Timestamp": first_ms}]
+    sql_id = job_id = 0
+    for number, text, executions in statements:
+        for execution in executions:
+            start, end = execution["at"]
+            prefix = "Delta: " if execution.get("nested") else ""
+            events.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart",
+                           "executionId": sql_id, "time": start, "sparkPlanInfo": PLAN,
+                           "physicalPlanDescription": "== Physical Plan ==\nScan abfss://w@h/private",
+                           "description": f"{prefix}Job group for statement {number}: {text}"})
+            result = execution.get("job", "JobSucceeded")
+            if result:
+                stage = {"Stage ID": job_id, "Stage Attempt ID": 0, "Stage Name": "run", "Number of Tasks": 1,
+                         "Submission Time": start, "Completion Time": end}
+                events += [{"Event": "SparkListenerJobStart", "Job ID": job_id, "Submission Time": start,
+                            "Stage IDs": [job_id], "Properties": {"spark.sql.execution.id": str(sql_id)}},
+                           {"Event": "SparkListenerStageSubmitted", "Stage Info": stage},
+                           {"Event": "SparkListenerStageCompleted", "Stage Info": stage},
+                           {"Event": "SparkListenerJobEnd", "Job ID": job_id, "Completion Time": end,
+                            "Job Result": {"Result": result}}]
+                job_id += 1
+            if execution.get("ended", True):
+                events.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd",
+                               "executionId": sql_id, "time": end, "errorMessage": execution.get("error")})
+            sql_id += 1
+    return {"eventlog_v2_app/events_1_app": "\n".join(json.dumps(event) for event in events) + "\n"}
+
+
+# r2 run 50249464888, openivm batch 1: the window's last two models, at their real
+# event times (11:58:00Z = S), Livy statements 310-313 and the caller's spans.
+S = 1797595080000
+R2_WINDOW = (1797592579726, 1797595105220)
+PREV, LAST = "fact_7d_rolling", "fact_daily"
+CREATE = "CREATE MATERIALIZED VIEW `{}` AS SELECT MD5(CONCAT_WS('-', a.k)) AS id FROM `private_db`.`src` a"
+
+
+def ex(start, duration, **options):
+    return {"at": (S + start, S + start + duration), **options}
+
+
+def r2_last_models(*, create_313=None, extra=()):
+    statements = [
+        (310, CREATE.format(PREV), [ex(-3100, 7100), ex(2244, 82, nested=True), ex(6477, 2, job=None)]),
+        (311, "EXPLAIN " + CREATE.format(LAST), [ex(8704, 3071, job=None), ex(9755, 93), ex(11788, 4, job=None)]),
+        (312, f"DROP TABLE IF EXISTS `{LAST}`", [ex(12910, 336, job=None), ex(13257, 3, job=None)]),
+        (313, CREATE.format(LAST), [
+            ex(14229, 9340, job=None), ex(19631, 87, nested=True), ex(20038, 1426), ex(21597, 220),
+            ex(23578, 2, job=None)] if create_313 is None else create_313),
+        *extra]
+    return statement_log(statements)
+
+
+def r2_callers(last_sql=None, last_span=(1797595093692, 11.53)):
+    start, seconds = last_span
+    return [{"name": PREV, "statements": [{"sql": CREATE.format(PREV), "start_ms": 1797595076296,
+                                           "end_ms": 1797595076296 + 11730}]},
+            {"name": LAST, "statements": [{"sql": last_sql or CREATE.format(LAST), "start_ms": start,
+                                           "end_ms": start + seconds * 1000}]}]
 
 
 def event_log(sql_ids, *, first_ms=T0 - 60_000, step_ms=1000, start_event=True, end_open=(), parts=1,
@@ -40,7 +109,7 @@ def event_log(sql_ids, *, first_ms=T0 - 60_000, step_ms=1000, start_event=True, 
                                   {"Name": "unrelated", "Value": 1}]}
         events += [
             {"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart", "executionId": i,
-             "time": at, "physicalPlanDescription": "== Physical Plan ==",
+             "time": at, "physicalPlanDescription": "== Physical Plan ==", "sparkPlanInfo": PLAN,
              "description": f"Job group for statement {i}:\nREFRESH MATERIALIZED VIEW `m{i}`"},
             {"Event": "SparkListenerJobStart", "Job ID": i, "Submission Time": at, "Stage IDs": [i],
              "Properties": {"spark.sql.execution.id": str(i)}},
@@ -94,6 +163,9 @@ class FabricSparkHistoryTest(unittest.TestCase):
             urls.append(url)
             if download_error:
                 raise download_error
+            if isinstance(files, bytes):
+                Path(target).write_bytes(files)
+                return
             import zipfile
             with zipfile.ZipFile(target, "w") as archive:
                 for name, content in (files or {}).items():
@@ -181,6 +253,87 @@ class FabricSparkHistoryTest(unittest.TestCase):
                     self.assertTrue(urls[0].endswith("/app/2/logs"))
                 if reason.startswith("eventlog_attempt_un"):
                     self.assertEqual(urls, [])
+
+    def _r2(self, files, models):
+        summary, rows, *_ = self._export([], files, R2_WINDOW, models)
+        return summary, rows
+
+    def test_last_model_is_proven_only_by_its_own_successful_write(self):
+        summary, rows = self._r2(r2_last_models(), r2_callers())
+        self.assertEqual(summary["eventlog"]["status"], "ok", summary["eventlog"])
+        self.assertEqual(summary["eventlog"]["window_models_with_caller_spans"], 2)
+        late = S + 30_000  # after the window end
+        cases = {
+            # Event log and REST stop after the preflight EXPLAIN and DROP (statements 311-312).
+            "no_write": r2_last_models(create_313=[]),
+            "write_failed_or_unfinished": r2_last_models(create_313=[
+                ex(14229, 9340, job=None), ex(19631, 87, nested=True, error="Delta conflict"), ex(20038, 1426)]),
+            "write_failed_or_unfinished/job": r2_last_models(create_313=[ex(14229, 9340, job="JobFailed")]),
+            "write_failed_or_unfinished/open": r2_last_models(create_313=[ex(14229, 9340, ended=False)]),
+            "write_failed_or_unfinished/reversed": r2_last_models(create_313=[ex(14229, -100)]),
+            "write_out_of_bounds": r2_last_models(create_313=[ex(14229, late - S - 14229)]),
+            "write_reversed_or_superseded": r2_last_models(extra=[
+                (314, f"DROP TABLE IF EXISTS `{LAST}`", [ex(23800, 50, job=None)])]),
+        }
+        for label, files in cases.items():
+            for callers in (r2_callers(), [PREV, LAST]):
+                with self.subTest(case=label, caller_spans=not isinstance(callers[0], str)):
+                    summary, _ = self._r2(files, callers)
+                    gap = next(g for g in summary["eventlog"]["gaps"] if g["reason"] == "window_models_missing")
+                    self.assertEqual((gap["models"], gap["causes"]), ([LAST], {label.split("/")[0]: 1}))
+        comment = '/* {"app": "dbt", "node_id": "model.extended_tpcds.%s"} */ SELECT 1' % LAST
+        summary, _ = self._r2(r2_last_models(create_313=[], extra=[(313, comment, [ex(14229, 900)])]),
+                              [PREV, LAST])
+        self.assertIn(LAST, json.dumps(summary["eventlog"]["gaps"]))
+        for label, callers in {"caller_span_unmatched": r2_callers(last_span=(S + 60_000, 11.53)),
+                               "caller_span_unmatched/operation": r2_callers(
+                                   last_sql=f"REFRESH MATERIALIZED VIEW `{LAST}`"),
+                               "caller_span_missing": r2_callers(last_sql=f"DROP TABLE `{LAST}`")}.items():
+            with self.subTest(case=label):
+                summary, _ = self._r2(r2_last_models(), callers)
+                gap = next(g for g in summary["eventlog"]["gaps"] if g["reason"] == "window_models_missing")
+                self.assertEqual(gap["causes"], {label.split("/")[0]: 1})
+
+    def test_refresh_and_jvm_writes_are_proven_and_rows_keep_no_statement_text(self):
+        refresh = f"REFRESH MATERIALIZED VIEW `{LAST}`"
+        jvm = (f"CREATE TABLE `{LAST}` USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT 1",
+               f"INSERT OVERWRITE `{LAST}` SELECT /*+ MERGE(m) */ MD5(x) FROM `private_db`.`m`")
+        for sql in (refresh, *jvm):
+            with self.subTest(sql=sql[:20]):
+                files = statement_log([(1, f"SELECT count(*) FROM `stg_private`", [ex(1000, 10)]),
+                                       (2, sql, [ex(2000, 5000), ex(3000, 40, nested=True)])])
+                summary, rows = self._r2(files, [{"name": LAST, "statements": [
+                    {"sql": sql, "start_ms": S + 1900, "end_ms": S + 7100}]}])
+                self.assertEqual(summary["eventlog"]["status"], "ok", summary["eventlog"])
+        saved = [r["data"] for r in rows if r["kind"] == "eventlog_sql"]
+        self.assertEqual([(r["statement"], r["operation"], r["target"], r["nested"]) for r in saved],
+                         [(1, "other", None, False), (2, "insert_overwrite", LAST, False),
+                          (2, "insert_overwrite", LAST, True)])
+        text = json.dumps(rows)
+        for secret in ("private", "abfss", "SELECT", "MD5"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(saved[1]["plan_operators"], {"Exchange": 1, "Scan": 1, "SortMergeJoin": 1})
+        plans = summary["eventlog"]["detail"]["plans"]
+        self.assertEqual((plans["status"], plans["plan_text"], plans["operators"]["SortMergeJoin"]),
+                         ("complete", "not_retained", 3))
+
+    def test_unreadable_or_mixed_archives_are_partial_not_a_failed_export(self):
+        import zipfile
+        good = event_log(range(300))
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, content in good.items():
+                archive.writestr(name, content)
+        corrupt = bytearray(buffer.getvalue())
+        corrupt[200:260] = bytes(60)
+        cases = {"eventlog_unreadable_archive": bytes(corrupt),
+                 "eventlog_members_mixed": {**good, "other/eventlog": "{}\n"},
+                 "eventlog_empty_archive": {}}
+        for reason, files in cases.items():
+            with self.subTest(reason=reason):
+                summary, *_ = self._export([], files, models=timed_models(range(300)))
+                self.assertEqual(summary["status"], "partial")
+                self.assertIn(reason, [gap["reason"] for gap in summary["eventlog"]["gaps"]])
 
     def test_missing_stage_detail_is_labelled_without_claiming_it(self):
         ids = range(300)
