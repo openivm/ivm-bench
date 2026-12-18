@@ -749,8 +749,11 @@ class EngineRunner:
             extra = self._result.batches[batch_num - 1].extra
         start = time.monotonic()
         window_start_ms = extra.get("wall_window_start_ms")
+        window_end_ms = extra.get("wall_window_end_ms")
         try:
-            response = requests.post(endpoint, json={"window_start_ms": window_start_ms}, timeout=600)
+            # The event log download runs after the batch timer, so it may take longer than the REST pages.
+            response = requests.post(endpoint, json={"window_start_ms": window_start_ms,
+                                                     "window_end_ms": window_end_ms}, timeout=1800)
             response.raise_for_status()
             summary = response.json()
         except (requests.RequestException, ValueError) as exc:
