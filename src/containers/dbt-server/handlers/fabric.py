@@ -52,10 +52,13 @@ def provision():
 @bp.route("/metrics/fabric/spark-history", methods=["POST"])
 @bp.route("/metrics/fabric/spark-history/<int:batch_num>", methods=["POST"])
 def spark_history(batch_num=None):
+    window_start_ms = (request.get_json(silent=True) or {}).get("window_start_ms")
+    if not isinstance(window_start_ms, int):
+        window_start_ms = None
     if batch_num is None:
-        return jsonify(fabric.export_spark_history()), 200
+        return jsonify(fabric.export_spark_history(window_start_ms=window_start_ms)), 200
     path = Path(f"/data/stats/fabric-spark-history-batch{batch_num}.jsonl.gz")
-    return jsonify(fabric.export_spark_history(path)), 200
+    return jsonify(fabric.export_spark_history(path, window_start_ms)), 200
 
 
 @bp.route("/environment/fabric/teardown", methods=["POST"])

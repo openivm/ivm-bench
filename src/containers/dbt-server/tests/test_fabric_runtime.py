@@ -17,9 +17,10 @@ class FabricRuntimePinTest(unittest.TestCase):
         self.initial = Mock(status_code=200)
         self.initial.json.return_value = {"runtimeVersion": "2.0"}
         self.updated = Mock(status_code=200)
+        self.retention = [{"key": k, "value": v} for k, v in fabric.SPARK_UI_RETENTION.items()]
         self.updated.json.return_value = {"runtimeVersion": "1.3", "sparkProperties": [
             {"key": "spark.openivm.enabled", "value": "true"}
-        ]}
+        ] + self.retention}
         self.request.side_effect = [self.initial, Mock(status_code=200), self.updated]
 
     def test_schema_creation_payload_is_opt_in(self):
@@ -39,7 +40,7 @@ class FabricRuntimePinTest(unittest.TestCase):
         self.assertEqual(kwargs["params"], {"beta": "false"})
         self.assertEqual(kwargs["json"], {"runtimeVersion": "1.3", "sparkProperties": [
             {"key": "spark.openivm.enabled", "value": "true"}
-        ]})
+        ] + self.retention})
         self.assertEqual(self.request.call_count, 3)
 
     def test_executor_allocation_is_staged_and_verified(self):
@@ -71,7 +72,7 @@ class FabricRuntimePinTest(unittest.TestCase):
             with self.subTest(properties=properties):
                 self.request.reset_mock()
                 self.updated.json.return_value["sparkProperties"] = [
-                    {"key": k, "value": v} for k, v in properties.items()] + [shuffle]
+                    {"key": k, "value": v} for k, v in properties.items()] + self.retention + [shuffle]
                 self.request.side_effect = [self.initial, Mock(status_code=200), self.updated]
                 fabric._stage_spark_compute(properties)
                 staged = self.request.call_args_list[1].kwargs["json"]["sparkProperties"]

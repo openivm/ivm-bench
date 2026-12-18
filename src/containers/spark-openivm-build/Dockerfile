@@ -232,7 +232,9 @@ RUN set -eu; \
     git fetch --depth 1 origin "${SPARK_OPENIVM_COMMIT}"; \
     git checkout -q --detach FETCH_HEAD; \
     test "$(git rev-parse HEAD)" = "${SPARK_OPENIVM_COMMIT}"; \
-    git rev-parse HEAD > /tmp/spark-openivm-commit
+    git rev-parse HEAD > /tmp/spark-openivm-commit; \
+    if [ -f spark-ext/dev/pins.env ]; then cp spark-ext/dev/pins.env /tmp/openivm-spark-pins.env; \
+    else : > /tmp/openivm-spark-pins.env; fi
 
 WORKDIR /src/spark-ext
 
@@ -313,6 +315,8 @@ COPY --from=openivm-builder /artifacts/SHA256SUMS               /opt/spark-openi
 COPY --from=openivm-builder /artifacts/native-commits.env       /opt/build-info/native-commits.env
 COPY --from=spark-ext-builder /tmp/openivm-extension.jar        /opt/spark-openivm/openivm-extension.jar
 COPY --from=spark-ext-builder /tmp/spark-openivm-commit         /opt/build-info/spark-openivm-commit
+# pins.env of the built openivm-spark revision; Fabric checks the bundle against it.
+COPY --from=spark-ext-builder /tmp/openivm-spark-pins.env       /opt/spark-openivm/openivm-spark-pins.env
 
 # Fail the build if the compiler CLI cannot load the extension with the final
 # image's runtime libraries. Otherwise Spark treats every MV as COMPILE_FAILED.
