@@ -39,11 +39,18 @@ COPY icu_extension_config.cmake /tmp/icu_extension_config.cmake
 # config owns static registration, including its benchmark helper executables.
 RUN GEN=ninja EXTRA_EXTENSION_CONFIGS=/tmp/icu_extension_config.cmake make -j$(nproc)
 
-# The revisions actually checked out and compiled, for BUILD-INFO.json below.
+# The revisions actually checked out and compiled, for BUILD-INFO.json below:
+# per core dependency, the gitlink OpenIVM records and the HEAD of its own
+# checkout ("-" when it is not a checked-out repository).
 RUN set -eu; \
     mkdir -p /opt/build-info; \
     git rev-parse HEAD > /opt/build-info/openivm-commit; \
-    git submodule foreach --quiet 'printf "%s %s\n" "$sm_path" "$sha1"' > /opt/build-info/submodules
+    for dep in duckdb extension-ci-tools third_party/lpts; do \
+        expected="$(git ls-tree HEAD "${dep}" | awk '$2 == "commit" {print $3}')"; \
+        actual=""; \
+        if [ -e "${dep}/.git" ]; then actual="$(git -C "${dep}" rev-parse --verify -q HEAD || true)"; fi; \
+        printf '%s %s %s\n' "${dep}" "${expected:--}" "${actual:--}"; \
+    done > /opt/build-info/dependencies
 
 FROM debian:bookworm-slim
 
@@ -73,18 +80,21 @@ COPY --from=builder /src/build/release/extension/json/json.duckdb_extension /opt
 COPY --from=builder /src/benchmark/queries /opt/duckdb-openivm/queries
 
 # BUILD-INFO.json records the requested and the actual OpenIVM commit, the
-# top-level submodule commits it compiled, and the sha256 of every file the
-# DuckDB arms load. Both the duckdb and duckdb-openivm engines run this CLI.
+# expected and checked-out commit of each core dependency, and the sha256 of
+# every file the DuckDB arms load. Both duckdb engines run this CLI.
 COPY --from=builder /opt/build-info /opt/build-info
 RUN set -eu; \
     sha() { sha256sum "/opt/duckdb-openivm/$1" | awk '{print $1}'; }; \
+    q() { if [ "$1" != "-" ]; then printf '"%s"' "$1"; else printf null; fi; }; \
     { \
         printf '{\n  "schema_version": 1,\n  "target": "duckdb-cli",\n'; \
         printf '  "commits": {\n    "openivm": {"requested": "%s", "actual": "%s"}\n  },\n' \
             "${OPENIVM_COMMIT}" "$(cat /opt/build-info/openivm-commit)"; \
-        printf '  "submodules": {'; sep=''; \
-        while read -r path commit; do printf '%s\n    "%s": "%s"' "${sep}" "${path}" "${commit}"; sep=','; done \
-            < /opt/build-info/submodules; \
+        printf '  "dependencies": {'; sep=''; \
+        while read -r dep expected actual; do \
+            printf '%s\n    "%s": {"expected": %s, "actual": %s}' "${sep}" "${dep}" "$(q "${expected}")" "$(q "${actual}")"; \
+            sep=','; \
+        done < /opt/build-info/dependencies; \
         printf '\n  },\n  "sha256": {\n'; \
         printf '    "duckdb": "%s",\n' "$(sha duckdb)"; \
         printf '    "icu.duckdb_extension": "%s",\n' "$(sha icu.duckdb_extension)"; \

@@ -34,6 +34,11 @@ class RuntimeInfoTest(unittest.TestCase):
         self.assertEqual(openivm["schema"], runtime_info.SCHEMA)
 
 
+GOOD = {"duckdb": "1" * 40, "extension-ci-tools": "2" * 40, "third_party/lpts": "3" * 40}
+LOCK = {"spark_openivm": "a" * 40, "openivm": "b" * 40, "duckdb": "c" * 40, "lpts": "d" * 40}
+PINS = "OPENIVM_COMMIT=" + "b" * 40 + "\nLPTS_COMMIT=" + "d" * 40 + "\nDUCKDB_CLI_VERSION=v1.4.1\n"
+
+
 def write_bundle(root: str, files, target: str, commits: dict, **extra) -> None:
     for name in files:
         Path(root, name).write_bytes(name.encode())
@@ -42,57 +47,86 @@ def write_bundle(root: str, files, target: str, commits: dict, **extra) -> None:
     Path(root, "BUILD-INFO.json").write_text(json.dumps(info))
 
 
+def write_duckdb(root: str, deps=None, **extra) -> None:
+    deps = {name: {"expected": sha, "actual": sha} for name, sha in GOOD.items()} if deps is None else deps
+    write_bundle(root, runtime_info.DUCKDB_FILES, "duckdb-cli", {"openivm": "a" * 40}, dependencies=deps, **extra)
+
+
+def write_spark(root: str, target="spark-3.5", commits=LOCK, pins=PINS, cli="v1.4.1") -> None:
+    write_bundle(root, (paired.JAR_FILE, *paired.NATIVE_FILES), target, commits,
+                 duckdb_cli={"requested_version": cli, "actual_version": cli, "requested_sha256": None})
+    if pins is not None:
+        Path(root, runtime_info.SPARK_PINS_FILE).write_text(pins)
+
+
 class BuildEvidenceTest(unittest.TestCase):
-    def test_both_duckdb_arms_verify_the_shared_cli_and_any_gap_is_unverified(self):
+    def test_both_duckdb_arms_verify_the_shared_cli_and_its_checked_out_dependencies(self):
         with tempfile.TemporaryDirectory() as repo:
             bundle = runtime_info.bundle_dir("duckdb", repo)
             self.assertEqual(bundle, runtime_info.bundle_dir("duckdb-openivm", repo))
             os.makedirs(bundle)
-            write_bundle(bundle, runtime_info.DUCKDB_FILES, "duckdb-cli", {"openivm": "a" * 40},
-                         submodules={"duckdb": "b" * 40}, log="build output", env={"TOKEN": "x"})
+            write_duckdb(bundle, log="build output", env={"TOKEN": "x"}, submodules={"evil": "1" * 40})
             evidence = runtime_info.build_evidence("duckdb", bundle)
             self.assertEqual(evidence["status"], "verified", evidence["problems"])
             self.assertEqual(evidence, runtime_info.build_evidence("duckdb-openivm", bundle))
-            self.assertEqual(evidence["submodules"], {"duckdb": "b" * 40})
-            self.assertNotIn("log", json.dumps(evidence))
-            self.assertNotIn("TOKEN", json.dumps(evidence))
+            for leaked in ("build output", "TOKEN", "evil"):
+                self.assertNotIn(leaked, json.dumps(evidence))
 
-            Path(bundle, "json.duckdb_extension").write_bytes(b"swapped after the build")
-            evidence = runtime_info.build_evidence("duckdb", bundle)
-            self.assertEqual(evidence["status"], "unverified")
-            self.assertIn("json.duckdb_extension on disk is not the file the builder recorded", evidence["problems"])
+            diverged = {name: {"expected": sha, "actual": sha} for name, sha in GOOD.items()}
+            diverged["duckdb"]["actual"] = "9" * 40
+            del diverged["third_party/lpts"]
+            write_duckdb(bundle, deps=diverged)
+            problems = runtime_info.build_evidence("duckdb", bundle)["problems"]
+            self.assertIn("duckdb checkout is not the gitlink openivm records", problems)
+            self.assertIn("third_party/lpts checkout is not the gitlink openivm records", problems)
 
-            write_bundle(bundle, runtime_info.DUCKDB_FILES, "duckdb-cli", {"openivm": "a" * 40})
+            write_bundle(bundle, runtime_info.DUCKDB_FILES, "duckdb-cli", {}, dependencies=diverged)
             info = json.loads(Path(bundle, "BUILD-INFO.json").read_text())
-            info["commits"]["openivm"]["actual"] = "c" * 40
+            info["commits"]["openivm"] = {"requested": None, "actual": "a" * 40}
+            info["dependencies"] = {name: {"expected": sha, "actual": sha} for name, sha in GOOD.items()}
             Path(bundle, "BUILD-INFO.json").write_text(json.dumps(info))
-            self.assertIn("openivm was not built at its requested revision",
-                          runtime_info.build_evidence("duckdb", bundle)["problems"])
+            self.assertEqual(runtime_info.build_evidence("duckdb", bundle)["problems"],
+                             ["openivm was not built at a valid requested revision"])
 
+            write_duckdb(bundle)
+            Path(bundle, "json.duckdb_extension").write_bytes(b"swapped after the build")
+            self.assertEqual(runtime_info.build_evidence("duckdb", bundle)["problems"],
+                             ["json.duckdb_extension on disk is not the file the builder recorded"])
             Path(bundle, "BUILD-INFO.json").unlink()
-            evidence = runtime_info.build_evidence("duckdb", bundle)
-            self.assertEqual(evidence["status"], "unverified")
-            self.assertIn("BUILD-INFO.json is missing or unreadable", evidence["problems"])
-            self.assertIn("duckdb", evidence["sha256"])
+            self.assertEqual(runtime_info.build_evidence("duckdb", bundle)["status"], "unverified")
 
-    def test_databricks_openivm_is_checked_against_the_mounted_spark_35_bundle(self):
-        commits = {"spark_openivm": "a" * 40, "openivm": "b" * 40, "duckdb": "c" * 40}
-        files = (paired.JAR_FILE, *paired.NATIVE_FILES)
+    def test_databricks_openivm_is_checked_against_the_built_spark_35_lock(self):
         with tempfile.TemporaryDirectory() as repo, mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SPARK_OPENIVM_BIN_DIR", None)
             bundle = runtime_info.bundle_dir("databricks-openivm", repo)
             self.assertEqual(os.path.basename(bundle), "spark-openivm")
             os.makedirs(bundle)
-            write_bundle(bundle, files, "spark-3.5", commits)
-            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["status"], "verified")
+            write_spark(bundle)
+            evidence = runtime_info.build_evidence("databricks-openivm", bundle)
+            self.assertEqual(evidence["status"], "verified", evidence["problems"])
+            self.assertEqual(set(evidence["commits"]), set(runtime_info.SPARK_COMMITS))
 
-            write_bundle(bundle, files, "spark-4.1", commits)
-            self.assertIn("build target is not spark-3.5",
+            write_spark(bundle, commits={**LOCK, "openivm": "e" * 40})
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["openivm in the bundle is not pins.env OPENIVM_COMMIT"])
+            write_spark(bundle, cli="v1.3.0")
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["DuckDB CLI version is not pins.env DUCKDB_CLI_VERSION"])
+            write_spark(bundle, pins=PINS.replace("b" * 40, ""))
+            self.assertIn("pins.env pins no valid OPENIVM_COMMIT",
                           runtime_info.build_evidence("databricks-openivm", bundle)["problems"])
+            write_spark(bundle, pins=None)
+            Path(bundle, runtime_info.SPARK_PINS_FILE).unlink()
+            self.assertIn("pins.env of the built openivm-spark revision is missing",
+                          runtime_info.build_evidence("databricks-openivm", bundle)["problems"])
+
+            write_spark(bundle, target="spark-4.1 <unexpected>")
+            evidence = runtime_info.build_evidence("databricks-openivm", bundle)
+            self.assertEqual(evidence["problems"], ["build target is not spark-3.5"])
+            self.assertNotIn("unexpected", json.dumps(evidence))
             self.assertIsNone(runtime_info.build_evidence("spark", bundle))
             self.assertEqual(runtime_info.build_evidence("databricks-openivm", os.path.join(repo, "absent"))["problems"],
                              ["bundle directory is missing"])
-
 
 if __name__ == "__main__":
     unittest.main()
