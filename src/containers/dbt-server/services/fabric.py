@@ -503,7 +503,43 @@ def provision_run(openivm: bool, *, enable_schemas: bool = False) -> dict:
     return {"status": "ok", "resolved": resolved, "swept": swept["deleted"], "publish": publish}
 
 
-def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.jsonl.gz")) -> dict:
+def _history_ms(value) -> Optional[int]:
+    """Spark REST times look like ``2026-12-18T00:46:16.687GMT``."""
+    from datetime import datetime, timezone
+    try:
+        text = str(value).removesuffix("GMT").removesuffix("Z")
+        return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return None
+
+
+def _history_truncation(rows_by_app: Dict[str, Dict[str, list]], window_start_ms: Optional[int]) -> List[dict]:
+    """Spark UI retention evicts the oldest rows. A truncated application either
+    filled the retention cap or evicted rows (lowest ID above 0) whose retained
+    remainder starts after the timed window."""
+    caps = {"sql": int(SPARK_UI_RETENTION["spark.sql.ui.retainedExecutions"]),
+            "jobs": int(SPARK_UI_RETENTION["spark.ui.retainedJobs"])}
+    id_keys = {"sql": "id", "jobs": "jobId"}
+    found = []
+    for app, kinds in rows_by_app.items():
+        for kind, rows in kinds.items():
+            if not rows:
+                continue
+            if len(rows) >= caps[kind]:
+                found.append({"kind": kind, "application": app, "reason": "retention_cap", "count": len(rows)})
+                continue
+            if window_start_ms is None:
+                continue
+            ids = [row.get(id_keys[kind]) for row in rows if isinstance(row.get(id_keys[kind]), int)]
+            times = [t for t in (_history_ms(row.get("submissionTime")) for row in rows) if t is not None]
+            if ids and min(ids) > 0 and times and min(times) > window_start_ms:
+                found.append({"kind": kind, "application": app, "reason": "starts_after_window",
+                              "earliest_ms": min(times), "window_start_ms": window_start_ms, "lowest_id": min(ids)})
+    return found
+
+
+def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.jsonl.gz"),
+                         window_start_ms: Optional[int] = None) -> dict:
     """Save executed SQL plans and stage metrics before the run's lakehouse is removed."""
     output.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 420
@@ -520,11 +556,15 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
 
     counts = {"sessions": 0, "sql": 0, "jobs": 0, "stages": 0}
     failures = []
+    rows_by_app: Dict[str, Dict[str, list]] = {}
     with gzip.open(output.with_suffix(".tmp"), "wt", encoding="utf-8") as out:
         def write(kind, application, rows):
             for row in rows:
                 out.write(json.dumps({"kind": kind, "application": application, "data": row}) + "\n")
             counts[kind] += len(rows)
+            if kind in ("sql", "jobs"):
+                rows_by_app.setdefault(application, {}).setdefault(kind, []).extend(
+                    {k: row.get(k) for k in ("id", "jobId", "submissionTime")} for row in rows)
 
         continuation = {}
         sessions = []
@@ -586,7 +626,10 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                     failures.append({"kind": kind, "application": app_id, "error": str(error)})
 
     output.with_suffix(".tmp").replace(output)
-    summary = {"status": "ok" if counts["sql"] and not failures else "partial", "counts": counts, "failures": failures}
+    truncated = _history_truncation(rows_by_app, window_start_ms)
+    summary = {"status": "ok" if counts["sql"] and not failures and not truncated else "partial",
+               "counts": counts, "failures": failures, "truncated": truncated,
+               "window_start_ms": window_start_ms}
     summary_path = output.with_name(f"{output.name.removesuffix('.jsonl.gz')}-summary.json")
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     return summary
@@ -975,15 +1018,58 @@ def _env_base() -> str:
 
 def publish_empty_environment() -> dict:
     """Publish the baseline Environment with the same explicit Spark runtime."""
-    _stage_spark_compute({})
+    properties = _stage_spark_compute({})
     pub = _fabric_req("POST", f"{_env_base()}/staging/publish", headers=_fabric_headers())
     if pub.status_code in (200, 202):
-        return {"publish_state": _poll_publish()}
+        state = _poll_publish()
+        _verify_published_compute(properties)
+        provenance = {"environment": "baseline", "openivm_jar": None, "runtime_version": RUNTIME_VERSION,
+                      "spark_properties": properties}
+        _write_provenance(provenance)
+        return {"publish_state": state, "provenance": provenance}
     raise RuntimeError(f"baseline environment publish failed: HTTP {pub.status_code}")
 
 
-def _stage_spark_compute(properties: Dict[str, str]) -> None:
+# Live Spark UI retention read by the history export. Defaults (1000) kept only
+# the last ~26 min of a 40-min SF100 IVM-DS batch; one session reached ~12k SQL
+# executions, ~11k jobs and ~20k stages across three batches, so these hold a
+# whole session with ~4x headroom.
+SPARK_UI_RETENTION = {
+    "spark.sql.ui.retainedExecutions": "50000",
+    "spark.ui.retainedJobs": "50000",
+    "spark.ui.retainedStages": "100000",
+}
+
+
+def _with_ui_retention(properties: Dict[str, str]) -> Dict[str, str]:
+    conflicts = [key for key, value in SPARK_UI_RETENTION.items() if properties.get(key, value) != value]
+    if conflicts:
+        raise ValueError(f"Spark UI retention conflicts with configured {', '.join(conflicts)}")
+    return {**properties, **SPARK_UI_RETENTION}
+
+
+def _compute_mismatches(compute: dict, properties: Dict[str, str]) -> List[str]:
+    staged = {item["key"]: item["value"] for item in compute.get("sparkProperties") or []}
+    return [key for key, value in properties.items() if staged.get(key) != value]
+
+
+def _verify_published_compute(properties: Dict[str, str]) -> None:
+    """The published Environment, not only its staging copy, must carry the staged Spark properties."""
+    response = _fabric_req("GET", f"{_env_base()}/sparkcompute", headers=_fabric_headers(),
+                           params={"beta": "false"})
+    if response.status_code != 200:
+        raise RuntimeError(f"published sparkcompute GET failed: HTTP {response.status_code}")
+    compute = response.json()
+    if compute.get("runtimeVersion") != RUNTIME_VERSION:
+        raise RuntimeError(f"Published Fabric runtime is {compute.get('runtimeVersion')}, expected {RUNTIME_VERSION}")
+    mismatches = _compute_mismatches(compute, properties)
+    if mismatches:
+        raise RuntimeError(f"Published Fabric Spark properties differ: {', '.join(mismatches)}")
+
+
+def _stage_spark_compute(properties: Dict[str, str]) -> Dict[str, str]:
     """Use the stable API contract and verify the runtime/config before publish."""
+    properties = _with_ui_retention(properties)
     executor_range = os.environ.get("FABRIC_SPARK_EXECUTOR_RANGE")
     allocation = {}
     if executor_range:
@@ -1023,8 +1109,7 @@ def _stage_spark_compute(properties: Dict[str, str]) -> None:
     compute = actual.json()
     if compute.get("runtimeVersion") != RUNTIME_VERSION:
         raise RuntimeError(f"Fabric runtime pin not applied: expected {RUNTIME_VERSION}, got {compute.get('runtimeVersion')}")
-    staged = {item["key"]: item["value"] for item in compute.get("sparkProperties", [])}
-    mismatches = [key for key, value in properties.items() if staged.get(key) != value]
+    mismatches = _compute_mismatches(compute, properties)
     if mismatches:
         raise RuntimeError(f"Fabric Spark properties not applied: {', '.join(mismatches)}")
     actual_allocation = compute.get("dynamicExecutorAllocation") or {}
@@ -1032,6 +1117,7 @@ def _stage_spark_compute(properties: Dict[str, str]) -> None:
         raise RuntimeError(f"Fabric executor allocation pin not applied: expected {allocation}, got {actual_allocation}")
     logger.info("[fabric] verified runtime=%s, Spark properties=%d, executor allocation=%s",
                 RUNTIME_VERSION, len(properties), actual_allocation)
+    return properties
 
 
 def _staged_library_names(hdr: Dict[str, str]) -> List[str]:
@@ -1112,11 +1198,12 @@ def refresh_environment(spark_properties: Optional[Dict[str, str]] = None) -> di
     if not jar.exists():
         raise RuntimeError(f"openivm JAR not found at {OPENIVM_JAR_PATH}")
 
-    import hashlib
-    sha = hashlib.sha256(jar.read_bytes()).hexdigest()
+    provenance = verify_openivm_bundle(jar)
+    sha = provenance["openivm_jar"]["sha256"]
     logger.info(
-        "[fabric] openivm JAR %s sha256=%s size=%d",
-        jar.name, sha, jar.stat().st_size,
+        "[fabric] openivm JAR %s sha256=%s size=%d spark_openivm=%s openivm=%s",
+        jar.name, sha, jar.stat().st_size, provenance["openivm_jar"]["spark_openivm_commit"],
+        provenance["native"]["openivm_commit"],
     )
 
     hdr = _fabric_headers()
@@ -1129,21 +1216,27 @@ def refresh_environment(spark_properties: Optional[Dict[str, str]] = None) -> di
     # Stage the fresh JAR to OneLake for the profile's spark.jars (driver
     # classpath). azcopy --overwrite=true replaces any prior copy.
     jar_abfss = upload_jar_to_lib()
+    if _sha256_file(jar) != sha:
+        raise RuntimeError("openivm JAR changed while it was uploaded")
 
-    props = spark_properties or default_openivm_spark_properties()
-    _stage_spark_compute(props)
+    props = _stage_spark_compute(spark_properties or default_openivm_spark_properties())
 
     pub = _fabric_req("POST", f"{base}/staging/publish", headers=hdr)
     if pub.status_code not in (200, 202):
         raise RuntimeError(f"publish failed: HTTP {pub.status_code} {pub.text[:300]}")
 
     state = _poll_publish()
+    _verify_published_compute(props)
     remaining = _staged_library_names(hdr)
     if remaining:
         logger.warning(
             "[fabric] Environment still lists custom libraries after publish: %s",
             remaining,
         )
+    provenance = {"environment": "openivm", "runtime_version": RUNTIME_VERSION, "spark_properties": props,
+                  **provenance}
+    provenance["openivm_jar"]["abfss"] = jar_abfss
+    _write_provenance(provenance)
     return {
         "status": "ok",
         "deleted_libraries": deleted,
@@ -1154,7 +1247,102 @@ def refresh_environment(spark_properties: Optional[Dict[str, str]] = None) -> di
         "spark_properties": len(props),
         "publish_state": state,
         "runtime_version": RUNTIME_VERSION,
+        "provenance": provenance,
     }
+
+
+# pins.env commit keys -> BUILD-INFO.json commit names (as in benchmark-server's paired.py).
+_NATIVE_PINS = {
+    "OPENIVM_COMMIT": "openivm",
+    "LPTS_COMMIT": "lpts",
+    "LPTS_DUCKLAKE_COMMIT": "lpts_ducklake",
+    "EXTENSION_CI_TOOLS_COMMIT": "extension_ci_tools",
+    "DUCKDB_COMMIT": "duckdb",
+    "VCPKG_COMMIT": "vcpkg",
+}
+_JAR_NATIVE = {"openivm.duckdb_extension": "openivm-native/openivm.duckdb_extension",
+               "duckdb": "openivm-native/duckdb"}
+PROVENANCE_PATH = Path("/data/stats/fabric-environment-provenance.json")
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_env(text: str) -> Dict[str, str]:
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def verify_openivm_bundle(jar: Path) -> dict:
+    """Tie the JAR about to be uploaded, and the native code baked into it, to the
+    openivm-spark revision it was built from and that revision's pins.env."""
+    import hashlib
+    import re
+    import zipfile
+
+    bundle = jar.parent
+    try:
+        info = json.loads((bundle / "BUILD-INFO.json").read_text(encoding="utf-8"))
+        commits, recorded = info["commits"], info["sha256"]
+        pins_text = (bundle / "openivm-spark-pins.env").read_text(encoding="utf-8")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RuntimeError(f"openivm bundle has no readable build record and pins.env: {error}") from error
+    pins = _parse_env(pins_text)
+    spark = commits.get("spark_openivm") or {}
+    hex40 = re.compile(r"^[0-9a-f]{40}$")
+    if not hex40.match(str(spark.get("requested") or "")) or spark.get("actual") != spark.get("requested"):
+        raise RuntimeError(f"openivm JAR was not built from its pinned openivm-spark revision: {spark}")
+    if not hex40.match(pins.get("OPENIVM_COMMIT", "")):
+        raise RuntimeError("pins.env of the built openivm-spark revision pins no native OpenIVM commit")
+    for pin, name in _NATIVE_PINS.items():
+        want = pins.get(pin, "")
+        if hex40.match(want) and (commits.get(name) or {}).get("actual") != want:
+            raise RuntimeError(f"bundle {name} commit {(commits.get(name) or {}).get('actual')} is not pins.env {pin}={want}")
+    cli = info.get("duckdb_cli") or {}
+    if pins.get("DUCKDB_CLI_VERSION") and cli.get("actual_version") != pins["DUCKDB_CLI_VERSION"]:
+        raise RuntimeError(f"bundle DuckDB CLI {cli.get('actual_version')} is not pins.env {pins['DUCKDB_CLI_VERSION']}")
+
+    jar_sha = _sha256_file(jar)
+    if jar_sha != recorded.get("openivm-extension.jar"):
+        raise RuntimeError("openivm JAR is not the file its build record hashed")
+    native = {}
+    with zipfile.ZipFile(jar) as archive:
+        for name, entry in _JAR_NATIVE.items():
+            try:
+                native[name] = hashlib.sha256(archive.read(entry)).hexdigest()
+            except KeyError as error:
+                raise RuntimeError(f"openivm JAR has no baked-in {entry}") from error
+            if native[name] != recorded.get(name):
+                raise RuntimeError(f"{entry} baked into the openivm JAR is not the built {name}")
+    return {
+        "openivm_jar": {"sha256": jar_sha, "spark_openivm_commit": spark["actual"]},
+        "native": {"openivm_commit": commits["openivm"]["actual"],
+                   "openivm_extension_version": info.get("openivm_extension_version"),
+                   "openivm_extension_sha256": native["openivm.duckdb_extension"],
+                   "duckdb_cli_sha256": native["duckdb"],
+                   "duckdb_cli_version": cli.get("actual_version"),
+                   "commits": {name: (commits.get(name) or {}).get("actual") for name in _NATIVE_PINS.values()}},
+        "pins_env_sha256": hashlib.sha256(pins_text.encode("utf-8")).hexdigest(),
+    }
+
+
+def _write_provenance(record: dict) -> None:
+    try:
+        PROVENANCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PROVENANCE_PATH.write_text(json.dumps(record, indent=2) + "\n")
+    except OSError as error:
+        logger.warning("[fabric] could not write %s: %s", PROVENANCE_PATH, error)
 
 
 class ProfileClient:

@@ -60,6 +60,86 @@ class FabricSparkHistoryTest(unittest.TestCase):
         self.assertEqual({key: session[key] for key in resources}, resources)
         self.assertTrue(transport.call_args_list[1].args[1].endswith("/livySessions/session"))
 
+    def _export(self, sql, jobs, window_start_ms):
+        self.enterContext(patch("services.fabric._workspace_base", return_value="https://example.invalid/workspace"))
+        self.enterContext(patch("services.fabric._compute_lakehouse_id", return_value="lakehouse"))
+        self.enterContext(patch("services.fabric._fabric_headers", return_value={}))
+        transport = self.enterContext(patch("services.fabric._fabric_req"))
+        responses = [{"value": [{"livyId": "session", "sparkApplicationId": "app"}]}, sql, [], jobs]
+        transport.side_effect = [Mock(**{"json.return_value": payload}) for payload in responses]
+        with tempfile.TemporaryDirectory() as tmp:
+            return fabric.export_spark_history(Path(tmp) / "history.jsonl.gz", window_start_ms)
+
+    def test_evicted_history_starting_after_the_timed_window_is_partial(self):
+        window = fabric._history_ms("2026-12-18T00:20:09.000GMT")
+        sql = [{"id": 1265, "submissionTime": "2026-12-18T00:46:16.687GMT"}]
+        jobs = [{"jobId": 0, "submissionTime": "2026-12-18T00:19:55.838GMT"}]
+        summary = self._export(sql, jobs, window)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual([(t["kind"], t["reason"]) for t in summary["truncated"]], [("sql", "starts_after_window")])
+
+    def test_history_covering_the_window_or_never_evicted_is_ok(self):
+        window = fabric._history_ms("2026-12-18T00:20:09.000GMT")
+        for sql in ([{"id": 1265, "submissionTime": "2026-12-18T00:19:00.000GMT"}],
+                    [{"id": 0, "submissionTime": "2026-12-18T00:30:00.000GMT"}]):
+            with self.subTest(sql=sql):
+                summary = self._export(sql, [{"jobId": 0, "submissionTime": "2026-12-18T00:19:55.838GMT"}], window)
+                self.assertEqual((summary["status"], summary["truncated"]), ("ok", []))
+
+    def test_history_at_the_retention_cap_is_partial(self):
+        self.enterContext(patch.dict(fabric.SPARK_UI_RETENTION, {"spark.ui.retainedJobs": "2"}))
+        jobs = [{"jobId": i, "submissionTime": "2026-12-18T00:30:00.000GMT"} for i in range(2)]
+        summary = self._export([{"id": 0}], jobs, None)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["truncated"][0]["reason"], "retention_cap")
+
+
+class FabricBundleProvenanceTest(unittest.TestCase):
+    PINS = {"OPENIVM_COMMIT": "a" * 40, "LPTS_COMMIT": "b" * 40, "DUCKDB_CLI_VERSION": "v2.0.1"}
+
+    def _bundle(self, tmp, *, built_openivm="a" * 40, built_native=b"ext", baked_native=b"ext"):
+        import hashlib
+        import zipfile
+        jar = Path(tmp) / "openivm-extension.jar"
+        with zipfile.ZipFile(jar, "w") as archive:
+            archive.writestr("openivm-native/openivm.duckdb_extension", baked_native)
+            archive.writestr("openivm-native/duckdb", b"cli")
+        sha = lambda data: hashlib.sha256(data).hexdigest()
+        info = {"commits": {"spark_openivm": {"requested": "c" * 40, "actual": "c" * 40},
+                            "openivm": {"requested": "a" * 40, "actual": built_openivm},
+                            "lpts": {"requested": "b" * 40, "actual": "b" * 40}},
+                "duckdb_cli": {"actual_version": "v2.0.1"},
+                "sha256": {"openivm-extension.jar": sha(jar.read_bytes()),
+                           "openivm.duckdb_extension": sha(built_native), "duckdb": sha(b"cli")}}
+        (Path(tmp) / "BUILD-INFO.json").write_text(json.dumps(info))
+        (Path(tmp) / "openivm-spark-pins.env").write_text("".join(f"{k}={v}\n" for k, v in self.PINS.items()))
+        return jar
+
+    def test_matching_bundle_records_jar_and_native_provenance(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = self._bundle(tmp)
+            record = fabric.verify_openivm_bundle(jar)
+            jar_sha = hashlib.sha256(jar.read_bytes()).hexdigest()
+        self.assertEqual(record["openivm_jar"], {"sha256": jar_sha, "spark_openivm_commit": "c" * 40})
+        self.assertEqual(record["native"]["openivm_commit"], "a" * 40)
+        self.assertEqual(record["native"]["openivm_extension_sha256"], hashlib.sha256(b"ext").hexdigest())
+
+    def test_bundle_not_matching_its_pins_env_is_rejected(self):
+        cases = {"native commit": ({"built_openivm": "d" * 40}, "openivm commit"),
+                 "baked native": ({"baked_native": b"other"}, "baked into the openivm JAR")}
+        for name, (kwargs, message) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    fabric.verify_openivm_bundle(self._bundle(tmp, **kwargs))
+
+    def test_bundle_without_pins_env_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = self._bundle(tmp)
+            (Path(tmp) / "openivm-spark-pins.env").unlink()
+            with self.assertRaisesRegex(RuntimeError, "pins.env"):
+                fabric.verify_openivm_bundle(jar)
+
 
 class FabricCursorOwnershipTest(unittest.TestCase):
     def setUp(self):

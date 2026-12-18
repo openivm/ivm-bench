@@ -748,8 +748,9 @@ class EngineRunner:
             endpoint += f"/{batch_num}"
             extra = self._result.batches[batch_num - 1].extra
         start = time.monotonic()
+        window_start_ms = extra.get("wall_window_start_ms")
         try:
-            response = requests.post(endpoint, timeout=600)
+            response = requests.post(endpoint, json={"window_start_ms": window_start_ms}, timeout=600)
             response.raise_for_status()
             summary = response.json()
         except (requests.RequestException, ValueError) as exc:

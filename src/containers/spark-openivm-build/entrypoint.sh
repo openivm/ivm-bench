@@ -7,7 +7,7 @@
 #   * openivm.duckdb_extension   — DuckDB extension loaded by OpenIvmCompiler
 #   * duckdb                     — DuckDB CLI matching the extension ABI
 #   * libstdc++.so.6, libgcc_s.so.1 — matching GCC 13 runtime for that CLI
-#   * SHA256SUMS, BUILD-INFO.json — provenance of the bundle
+#   * SHA256SUMS, BUILD-INFO.json, openivm-spark-pins.env — provenance of the bundle
 #
 # An output directory holds exactly one (target, revision) bundle. A file whose
 # content differs from the image's is replaced, and BUILD-INFO.json is written
@@ -56,6 +56,7 @@ if [[ -f "${SOURCE_DIR}/SHA256SUMS" ]]; then
   cp "${SOURCE_DIR}/SHA256SUMS" "${OUTPUT_DIR}/SHA256SUMS"
 fi
 
+cp "${SOURCE_DIR}/openivm-spark-pins.env" "${OUTPUT_DIR}/openivm-spark-pins.env"
 cp "${SOURCE_DIR}/BUILD-INFO.json" "${OUTPUT_DIR}/BUILD-INFO.json"
 
 echo "spark-openivm: all artifacts ready at ${OUTPUT_DIR}"
