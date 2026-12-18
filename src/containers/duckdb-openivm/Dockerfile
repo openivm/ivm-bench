@@ -39,6 +39,12 @@ COPY icu_extension_config.cmake /tmp/icu_extension_config.cmake
 # config owns static registration, including its benchmark helper executables.
 RUN GEN=ninja EXTRA_EXTENSION_CONFIGS=/tmp/icu_extension_config.cmake make -j$(nproc)
 
+# The revisions actually checked out and compiled, for BUILD-INFO.json below.
+RUN set -eu; \
+    mkdir -p /opt/build-info; \
+    git rev-parse HEAD > /opt/build-info/openivm-commit; \
+    git submodule foreach --quiet 'printf "%s %s\n" "$sm_path" "$sha1"' > /opt/build-info/submodules
+
 FROM debian:bookworm-slim
 
 ARG OPENIVM_COMMIT=f29deffa730772d053b97f9edeb617e7e16de16e
@@ -65,6 +71,26 @@ COPY --from=builder /src/build/release/extension/json/json.duckdb_extension /opt
 # of sync with the pin, and no recursive clone of openivm's own submodules
 # (duckdb + lpts + benchbase) just to read ~2.5k small .sql files.
 COPY --from=builder /src/benchmark/queries /opt/duckdb-openivm/queries
+
+# BUILD-INFO.json records the requested and the actual OpenIVM commit, the
+# top-level submodule commits it compiled, and the sha256 of every file the
+# DuckDB arms load. Both the duckdb and duckdb-openivm engines run this CLI.
+COPY --from=builder /opt/build-info /opt/build-info
+RUN set -eu; \
+    sha() { sha256sum "/opt/duckdb-openivm/$1" | awk '{print $1}'; }; \
+    { \
+        printf '{\n  "schema_version": 1,\n  "target": "duckdb-cli",\n'; \
+        printf '  "commits": {\n    "openivm": {"requested": "%s", "actual": "%s"}\n  },\n' \
+            "${OPENIVM_COMMIT}" "$(cat /opt/build-info/openivm-commit)"; \
+        printf '  "submodules": {'; sep=''; \
+        while read -r path commit; do printf '%s\n    "%s": "%s"' "${sep}" "${path}" "${commit}"; sep=','; done \
+            < /opt/build-info/submodules; \
+        printf '\n  },\n  "sha256": {\n'; \
+        printf '    "duckdb": "%s",\n' "$(sha duckdb)"; \
+        printf '    "icu.duckdb_extension": "%s",\n' "$(sha icu.duckdb_extension)"; \
+        printf '    "json.duckdb_extension": "%s"\n  }\n}\n' "$(sha json.duckdb_extension)"; \
+    } > /opt/duckdb-openivm/BUILD-INFO.json; \
+    cat /opt/duckdb-openivm/BUILD-INFO.json
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh /opt/duckdb-openivm/duckdb /opt/duckdb-openivm/cost_model_benchmark

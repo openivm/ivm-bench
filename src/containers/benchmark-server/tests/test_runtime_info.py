@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,66 @@ class RuntimeInfoTest(unittest.TestCase):
         self.assertEqual(set(plain["artifact_hashes"]), {"runtime_image"})
         self.assertEqual(set(openivm["artifact_hashes"]), {"runtime_image", "spark_openivm_jar", "native_bundle"})
         self.assertEqual(openivm["schema"], runtime_info.SCHEMA)
+
+
+def write_bundle(root: str, files, target: str, commits: dict, **extra) -> None:
+    for name in files:
+        Path(root, name).write_bytes(name.encode())
+    info = {"target": target, "commits": {k: {"requested": v, "actual": v} for k, v in commits.items()},
+            "sha256": {name: paired.file_sha256(str(Path(root, name))) for name in files}, **extra}
+    Path(root, "BUILD-INFO.json").write_text(json.dumps(info))
+
+
+class BuildEvidenceTest(unittest.TestCase):
+    def test_both_duckdb_arms_verify_the_shared_cli_and_any_gap_is_unverified(self):
+        with tempfile.TemporaryDirectory() as repo:
+            bundle = runtime_info.bundle_dir("duckdb", repo)
+            self.assertEqual(bundle, runtime_info.bundle_dir("duckdb-openivm", repo))
+            os.makedirs(bundle)
+            write_bundle(bundle, runtime_info.DUCKDB_FILES, "duckdb-cli", {"openivm": "a" * 40},
+                         submodules={"duckdb": "b" * 40}, log="build output", env={"TOKEN": "x"})
+            evidence = runtime_info.build_evidence("duckdb", bundle)
+            self.assertEqual(evidence["status"], "verified", evidence["problems"])
+            self.assertEqual(evidence, runtime_info.build_evidence("duckdb-openivm", bundle))
+            self.assertEqual(evidence["submodules"], {"duckdb": "b" * 40})
+            self.assertNotIn("log", json.dumps(evidence))
+            self.assertNotIn("TOKEN", json.dumps(evidence))
+
+            Path(bundle, "json.duckdb_extension").write_bytes(b"swapped after the build")
+            evidence = runtime_info.build_evidence("duckdb", bundle)
+            self.assertEqual(evidence["status"], "unverified")
+            self.assertIn("json.duckdb_extension on disk is not the file the builder recorded", evidence["problems"])
+
+            write_bundle(bundle, runtime_info.DUCKDB_FILES, "duckdb-cli", {"openivm": "a" * 40})
+            info = json.loads(Path(bundle, "BUILD-INFO.json").read_text())
+            info["commits"]["openivm"]["actual"] = "c" * 40
+            Path(bundle, "BUILD-INFO.json").write_text(json.dumps(info))
+            self.assertIn("openivm was not built at its requested revision",
+                          runtime_info.build_evidence("duckdb", bundle)["problems"])
+
+            Path(bundle, "BUILD-INFO.json").unlink()
+            evidence = runtime_info.build_evidence("duckdb", bundle)
+            self.assertEqual(evidence["status"], "unverified")
+            self.assertIn("BUILD-INFO.json is missing or unreadable", evidence["problems"])
+            self.assertIn("duckdb", evidence["sha256"])
+
+    def test_databricks_openivm_is_checked_against_the_mounted_spark_35_bundle(self):
+        commits = {"spark_openivm": "a" * 40, "openivm": "b" * 40, "duckdb": "c" * 40}
+        files = (paired.JAR_FILE, *paired.NATIVE_FILES)
+        with tempfile.TemporaryDirectory() as repo, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPARK_OPENIVM_BIN_DIR", None)
+            bundle = runtime_info.bundle_dir("databricks-openivm", repo)
+            self.assertEqual(os.path.basename(bundle), "spark-openivm")
+            os.makedirs(bundle)
+            write_bundle(bundle, files, "spark-3.5", commits)
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["status"], "verified")
+
+            write_bundle(bundle, files, "spark-4.1", commits)
+            self.assertIn("build target is not spark-3.5",
+                          runtime_info.build_evidence("databricks-openivm", bundle)["problems"])
+            self.assertIsNone(runtime_info.build_evidence("spark", bundle))
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", os.path.join(repo, "absent"))["problems"],
+                             ["bundle directory is missing"])
 
 
 if __name__ == "__main__":

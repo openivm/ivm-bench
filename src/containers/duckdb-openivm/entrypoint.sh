@@ -7,6 +7,8 @@ ICU_EXTENSION="/opt/duckdb-openivm/icu.duckdb_extension"
 QUERIES="/opt/duckdb-openivm/queries"
 
 mkdir -p "${OUTPUT_DIR}"
+# Written last, so an interrupted export never carries a record of other files.
+rm -f "${OUTPUT_DIR}/BUILD-INFO.json"
 cp "${BINARY}" "${OUTPUT_DIR}/duckdb"
 chmod +x "${OUTPUT_DIR}/duckdb"
 echo "DuckDB-OpenIVM binary copied to ${OUTPUT_DIR}/duckdb"
@@ -32,3 +34,5 @@ if [ -d "${QUERIES}" ]; then
     cp -r "${QUERIES}" "${OUTPUT_DIR}/queries"
     echo "OpenIVM query corpus copied to ${OUTPUT_DIR}/queries ($(find "${OUTPUT_DIR}/queries" -name '*.sql' | wc -l) files)"
 fi
+
+cp /opt/duckdb-openivm/BUILD-INFO.json "${OUTPUT_DIR}/BUILD-INFO.json"

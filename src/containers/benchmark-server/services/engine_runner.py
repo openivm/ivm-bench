@@ -22,7 +22,7 @@ from models.config import (
 )
 from models.result import BatchResult, EngineResult
 from services.db import DB_LOCK, get_db
-from services import paired, runtime_info
+from services import runtime_info
 from services.docker_manager import DockerManager, compute_cpu_usage_delta
 from services.storage_sync import (
     StorageMetricsError,
@@ -346,13 +346,18 @@ class EngineRunner:
         return self._engine_mgr.runtime_images()
 
     def _record_runtime(self) -> None:
-        """Best effort: publication metadata must never fail a benchmark."""
+        """Best effort: publication metadata must never fail a benchmark.
+
+        Runs after health and before the first timed batch, so hashing stays outside every timed interval.
+        The build evidence also goes into this leg's result, since legs sharing an engine name overwrite
+        the per-engine runtime file."""
         name = self._engine.name
         try:
-            bin_dir = os.environ.get("SPARK_OPENIVM_BIN_DIR") or os.path.join(
-                self._config.repo_dir, "mount", "bin", paired.LOCAL_BUNDLE_DIR,
-            )
-            record = runtime_info.collect(name, self._engine_mgr.runtime_images(), bin_dir)
+            bin_dir = runtime_info.bundle_dir(name, self._config.repo_dir)
+            evidence = runtime_info.build_evidence(name, bin_dir)
+            if evidence is not None:
+                self._result.extra["build_evidence"] = evidence
+            record = runtime_info.collect(name, self._engine_mgr.runtime_images(), bin_dir, evidence)
             runtime_info.write(os.path.join(
                 self._config.repo_dir, "mount", "results", str(self._config.scale_factor), "dbt-server",
             ), record)
