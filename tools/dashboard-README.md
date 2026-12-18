@@ -55,8 +55,11 @@ both scales; PRs use the same recorded-failure policy. Missing requested engines
 setup/build failures, enabled validation failures, missing/invalid output and publication
 errors still fail the run.
 
-SF10 keeps `parquet/_server.parquet` and `parquet/<sha>.parquet`. SF100 uses
-`parquet/sf100/_server.parquet` and `parquet/sf100/<sha>.parquet`. Each prefix has its
+`ivmbench/parquet-ivm-bench` accepts this repository's [container SAS](../docs/benchmark-storage/README.md).
+The paired publisher uses `openivm-spark`'s separate grant, never Bench's.
+
+SF10 keeps `_server.parquet` and `<sha>.parquet` at the container root. SF100 uses
+`sf100/_server.parquet` and `sf100/<sha>.parquet`. Each prefix has its
 own 365-day history and ETag-guarded publication/retention. Retries replace the same
 SHA snapshot without duplicating history; an older run/attempt cannot overwrite a newer one.
 The publisher never merges or deletes another scale's snapshots.
@@ -89,4 +92,4 @@ rerunning or changing SF10, and `-f sf100_openivm_validate=true` to validate SF1
 Unrecorded engine versions and incrementalization measurements remain null; an
 empty log section means no matching safe messages were captured.
 
-The dashboard producer workflow checks fixtures and tests on pull requests. `tools/dashboard-storage.sh cors` requires Azure CLI, jq, and benchmark storage settings; it adds explicit site and loopback origins without clearing unrelated rules.
+The dashboard producer workflow checks fixtures and tests on pull requests. [CORS maintenance](../docs/benchmark-storage/README.md#cors) is separate from publication.
