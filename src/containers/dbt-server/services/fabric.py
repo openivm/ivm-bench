@@ -23,7 +23,9 @@ import gzip
 import json
 import logging
 import os
+import re
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -538,8 +540,205 @@ def _history_truncation(rows_by_app: Dict[str, Dict[str, list]], window_start_ms
     return found
 
 
+# The monitoring REST views keep only the newest ~1000 SQL executions and evict job
+# prefixes regardless of the session's UI retention, so they cannot prove that a
+# timed window was captured. The application's event log holds every listener
+# event; history coverage is judged from it.
+EVENTLOG_MAX_BYTES = int(os.environ.get("FABRIC_EVENTLOG_MAX_BYTES", str(8 * 1024 ** 3)))
+EVENTLOG_DEADLINE_S = int(os.environ.get("FABRIC_EVENTLOG_DEADLINE_S", "1200"))
+_EVENTLOG_CODECS = (".lz4", ".lzf", ".snappy", ".zstd")
+_STAGE_METRICS = ("executorRunTime", "executorCpuTime", "jvmGCTime", "resultSize", "peakExecutionMemory",
+                  "memoryBytesSpilled", "diskBytesSpilled", "input.bytesRead", "input.recordsRead",
+                  "output.bytesWritten", "output.recordsWritten", "shuffle.read.remoteBytesRead",
+                  "shuffle.read.localBytesRead", "shuffle.read.recordsRead", "shuffle.read.fetchWaitTime",
+                  "shuffle.write.bytesWritten", "shuffle.write.recordsWritten", "shuffle.write.writeTime")
+
+
+def _eventlog_members(names: List[str]) -> List[str]:
+    """Event log files in write order: a rolling log's ``events_<n>_...`` parts, else the single file."""
+    def order(name):
+        match = re.search(r"(?:^|/)events_(\d+)_", name)
+        return (int(match.group(1)) if match else 0, name)
+    return sorted((n for n in names if not n.endswith("/") and "appstatus_" not in n.rsplit("/", 1)[-1]), key=order)
+
+
+def parse_event_log(lines_by_file) -> dict:
+    """Compact SQL, job and stage records plus the facts needed to judge completeness."""
+    parsed = {"sql": {}, "jobs": {}, "stages": [], "first_ms": None, "last_ms": None,
+              "started": False, "bad_lines": 0, "codec": None}
+
+    def seen(ms):
+        if isinstance(ms, int):
+            parsed["first_ms"] = ms if parsed["first_ms"] is None else min(parsed["first_ms"], ms)
+            parsed["last_ms"] = ms if parsed["last_ms"] is None else max(parsed["last_ms"], ms)
+
+    for name, lines in lines_by_file:
+        if name.removesuffix(".inprogress").endswith(_EVENTLOG_CODECS):
+            parsed["codec"] = name.removesuffix(".inprogress").rsplit(".", 1)[-1]
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                parsed["bad_lines"] += 1
+                continue
+            kind = event.get("Event", "")
+            if kind in ("SparkListenerLogStart", "SparkListenerApplicationStart"):
+                parsed["started"] = True
+                seen(event.get("Timestamp"))
+            elif kind.endswith("SparkListenerSQLExecutionStart"):
+                row = parsed["sql"].setdefault(event.get("executionId"), {})
+                row.update(start_ms=event.get("time"), description=str(event.get("description", ""))[:500])
+                seen(event.get("time"))
+            elif kind.endswith("SparkListenerSQLExecutionEnd"):
+                parsed["sql"].setdefault(event.get("executionId"), {})["end_ms"] = event.get("time")
+                seen(event.get("time"))
+            elif kind == "SparkListenerJobStart":
+                sql_id = (event.get("Properties") or {}).get("spark.sql.execution.id")
+                parsed["jobs"].setdefault(event.get("Job ID"), {}).update(
+                    start_ms=event.get("Submission Time"), stage_ids=event.get("Stage IDs"),
+                    sql_id=int(sql_id) if str(sql_id or "").isdigit() else None)
+                seen(event.get("Submission Time"))
+            elif kind == "SparkListenerJobEnd":
+                parsed["jobs"].setdefault(event.get("Job ID"), {}).update(
+                    end_ms=event.get("Completion Time"), result=(event.get("Job Result") or {}).get("Result"))
+                seen(event.get("Completion Time"))
+            elif kind == "SparkListenerStageCompleted":
+                info = event.get("Stage Info") or {}
+                metrics = {}
+                for acc in info.get("Accumulables") or []:
+                    metric = str(acc.get("Name", "")).removeprefix("internal.metrics.")
+                    if metric in _STAGE_METRICS:
+                        metrics[metric] = acc.get("Value")
+                parsed["stages"].append({
+                    "stageId": info.get("Stage ID"), "attemptId": info.get("Stage Attempt ID"),
+                    "name": str(info.get("Stage Name", ""))[:200], "numTasks": info.get("Number of Tasks"),
+                    "submission_ms": info.get("Submission Time"), "completion_ms": info.get("Completion Time"),
+                    "failed": bool(info.get("Failure Reason")), "metrics": metrics})
+                seen(info.get("Completion Time"))
+            elif kind == "SparkListenerApplicationEnd":
+                seen(event.get("Timestamp"))
+    return parsed
+
+
+def _id_holes(ids) -> int:
+    ids = sorted(i for i in ids if isinstance(i, int))
+    return (ids[-1] - ids[0] + 1 - len(ids)) if ids else 0
+
+
+def eventlog_gaps(parsed: dict, window_start_ms: Optional[int], window_end_ms: Optional[int],
+                  rest_ids: Optional[Dict[str, list]] = None) -> List[dict]:
+    """Every reason the event log does not prove the timed window was captured in full.
+
+    The REST view keeps the newest executions, so an event log that reaches the newest
+    REST SQL execution and job also holds the end of the window."""
+    gaps = []
+    if parsed["codec"]:
+        gaps.append({"reason": "eventlog_codec", "codec": parsed["codec"]})
+    if not parsed["started"]:
+        gaps.append({"reason": "eventlog_missing_start"})
+    # Only an in-progress log's final line may be cut mid-write.
+    if parsed["bad_lines"] > 1:
+        gaps.append({"reason": "eventlog_unreadable_lines", "count": parsed["bad_lines"]})
+    for kind, key in (("sql", "id"), ("jobs", "jobId")):
+        holes = _id_holes(parsed[kind])
+        if holes:
+            gaps.append({"reason": f"{kind}_ids_missing", "count": holes})
+        newest = max((row.get(key) for row in (rest_ids or {}).get(kind, []) if isinstance(row.get(key), int)),
+                     default=None)
+        logged = max((i for i in parsed[kind] if isinstance(i, int)), default=None)
+        if newest is not None and (logged is None or logged < newest):
+            gaps.append({"reason": f"eventlog_behind_rest_{kind}", "rest_max_id": newest, "eventlog_max_id": logged})
+    if window_start_ms is not None:
+        if parsed["first_ms"] is None or parsed["first_ms"] > window_start_ms:
+            gaps.append({"reason": "eventlog_starts_after_window", "first_ms": parsed["first_ms"]})
+        timed = [s for s in parsed["sql"].values() if isinstance(s.get("start_ms"), int)
+                 and s["start_ms"] >= window_start_ms and (window_end_ms is None or s["start_ms"] <= window_end_ms)]
+        if not timed:
+            gaps.append({"reason": "no_sql_in_window"})
+        unfinished = sum(1 for s in timed if not isinstance(s.get("end_ms"), int))
+        if unfinished:
+            gaps.append({"reason": "sql_unfinished_in_window", "count": unfinished})
+    return gaps
+
+
+def _eventlog_coverage(apps: List[str], parsed: Dict[str, dict], unavailable: Dict[str, List[dict]],
+                       window_start_ms: Optional[int], window_end_ms: Optional[int],
+                       rest_ids: Optional[Dict[str, Dict[str, list]]] = None) -> dict:
+    """``ok`` only when every application's event log was read whole and the ones
+    overlapping the timed window cover it."""
+    gaps = {app: list(found) for app, found in unavailable.items()}
+    in_window = []
+    for app in apps:
+        if app not in parsed:
+            continue
+        log = parsed[app]
+        overlaps = window_start_ms is None or (
+            log["last_ms"] is not None and log["last_ms"] >= window_start_ms
+            and (window_end_ms is None or (log["first_ms"] is not None and log["first_ms"] <= window_end_ms)))
+        found = eventlog_gaps(log, window_start_ms if overlaps else None, window_end_ms if overlaps else None,
+                              (rest_ids or {}).get(app))
+        if overlaps:
+            in_window.append(app)
+        if found:
+            gaps[app] = gaps.get(app, []) + found
+    problems = [{"application": app, **gap} for app, found in gaps.items() for gap in found]
+    if not apps:
+        problems.append({"reason": "no_applications"})
+    elif window_start_ms is not None and not in_window and not unavailable:
+        problems.append({"reason": "no_application_in_window"})
+    timed = sum(1 for app in in_window for s in parsed[app]["sql"].values()
+                if window_start_ms is not None and isinstance(s.get("start_ms"), int)
+                and s["start_ms"] >= window_start_ms and (window_end_ms is None or s["start_ms"] <= window_end_ms))
+    return {"status": "ok" if not problems else "partial", "applications": len(apps),
+            "window_applications": in_window, "window_sql": timed, "gaps": problems}
+
+
+def _download_event_log(url: str, headers: Dict[str, str], target: Path, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Spark event log deadline reached")
+    with requests.get(url, headers=headers, stream=True, timeout=(30, min(300, remaining))) as response:
+        response.raise_for_status()
+        size = 0
+        with open(target, "wb") as out:
+            for chunk in response.iter_content(1024 * 1024):
+                size += len(chunk)
+                if size > EVENTLOG_MAX_BYTES:
+                    raise ValueError(f"Spark event log exceeds {EVENTLOG_MAX_BYTES} bytes")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Spark event log deadline reached")
+                out.write(chunk)
+
+
+def _read_event_log(path: Path) -> dict:
+    import io
+    import zipfile
+    if not zipfile.is_zipfile(path):
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return parse_event_log([("eventlog", handle)])
+    with zipfile.ZipFile(path) as archive:
+        def files():
+            for name in _eventlog_members(archive.namelist()):
+                with archive.open(name) as raw:
+                    yield name, io.TextIOWrapper(raw, encoding="utf-8", errors="replace")
+        return parse_event_log(files())
+
+
+def _event_log_attempt(base: str, get) -> str:
+    try:
+        attempts = (get(base) or {}).get("attempts") or []
+        attempt = attempts[-1].get("attemptId") if attempts else None
+    except (requests.RequestException, ValueError, KeyError, AttributeError, TimeoutError):
+        attempt = None
+    return str(attempt or "1")
+
+
 def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.jsonl.gz"),
-                         window_start_ms: Optional[int] = None) -> dict:
+                         window_start_ms: Optional[int] = None,
+                         window_end_ms: Optional[int] = None) -> dict:
     """Save executed SQL plans and stage metrics before the run's lakehouse is removed."""
     output.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 420
@@ -554,9 +753,14 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
         response.raise_for_status()
         return response.json()
 
-    counts = {"sessions": 0, "sql": 0, "jobs": 0, "stages": 0}
+    counts = {"sessions": 0, "sql": 0, "jobs": 0, "stages": 0,
+              "eventlog_sql": 0, "eventlog_jobs": 0, "eventlog_stages": 0}
     failures = []
     rows_by_app: Dict[str, Dict[str, list]] = {}
+    eventlog_apps: List[str] = []
+    eventlog_parsed: Dict[str, dict] = {}
+    eventlog_unavailable: Dict[str, List[dict]] = {}
+    eventlog_deadline = time.monotonic() + EVENTLOG_DEADLINE_S
     with gzip.open(output.with_suffix(".tmp"), "wt", encoding="utf-8") as out:
         def write(kind, application, rows):
             for row in rows:
@@ -624,12 +828,30 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                         write(kind, app_id, get(f"{base}/{kind}", **options))
                 except (requests.RequestException, ValueError, KeyError, TimeoutError) as error:
                     failures.append({"kind": kind, "application": app_id, "error": str(error)})
+            eventlog_apps.append(app_id)
+            try:
+                url = f"{base}/{_event_log_attempt(base, get)}/logs"
+                with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+                    local = Path(tmp) / "eventlog"
+                    _download_event_log(url, headers, local, eventlog_deadline)
+                    parsed = _read_event_log(local)
+            except (requests.RequestException, OSError, ValueError, TimeoutError) as error:
+                eventlog_unavailable[app_id] = [{"reason": "eventlog_unavailable", "error": str(error)[:300]}]
+                continue
+            ordered = lambda rows: sorted(rows.items(), key=lambda item: (not isinstance(item[0], int), item[0] or 0))
+            write("eventlog_sql", app_id, [{"id": i, **row} for i, row in ordered(parsed["sql"])])
+            write("eventlog_jobs", app_id, [{"jobId": i, **row} for i, row in ordered(parsed["jobs"])])
+            write("eventlog_stages", app_id, parsed["stages"])
+            eventlog_parsed[app_id] = parsed
 
     output.with_suffix(".tmp").replace(output)
     truncated = _history_truncation(rows_by_app, window_start_ms)
-    summary = {"status": "ok" if counts["sql"] and not failures and not truncated else "partial",
+    coverage = _eventlog_coverage(eventlog_apps, eventlog_parsed, eventlog_unavailable,
+                                  window_start_ms, window_end_ms, rows_by_app)
+    complete = bool(counts["sql"]) and not failures and coverage["status"] == "ok"
+    summary = {"status": "ok" if complete else "partial",
                "counts": counts, "failures": failures, "truncated": truncated,
-               "window_start_ms": window_start_ms}
+               "eventlog": coverage, "window_start_ms": window_start_ms, "window_end_ms": window_end_ms}
     summary_path = output.with_name(f"{output.name.removesuffix('.jsonl.gz')}-summary.json")
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     return summary
