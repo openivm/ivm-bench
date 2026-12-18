@@ -335,6 +335,20 @@ class FabricSparkHistoryTest(unittest.TestCase):
                 self.assertEqual(summary["status"], "partial")
                 self.assertIn(reason, [gap["reason"] for gap in summary["eventlog"]["gaps"]])
 
+    def test_a_live_applications_accepted_json_reply_is_not_read_as_its_event_log(self):
+        # Live probe of run 50319652618: HTTP 202, application/json, 192 bytes, app still running.
+        reply = Mock(status_code=202, headers={"Content-Type": "application/json; charset=utf-8"})
+        reply.__enter__ = Mock(return_value=reply)
+        reply.__exit__ = Mock(return_value=False)
+        with tempfile.TemporaryDirectory() as tmp, patch("services.fabric.requests.get", return_value=reply):
+            with self.assertRaises(fabric.EventLogNotReady):
+                fabric._download_event_log("https://x.invalid/logs", {}, Path(tmp) / "log", 1e12)
+            self.assertFalse((Path(tmp) / "log").exists())
+        summary, *_ = self._export([], download_error=fabric.EventLogNotReady(202), models=timed_models(range(3)))
+        self.assertEqual(summary["status"], "partial")
+        self.assertIn({"application": "app", "reason": "eventlog_not_ready", "status": 202},
+                      summary["eventlog"]["gaps"])
+
     def test_missing_stage_detail_is_labelled_without_claiming_it(self):
         ids = range(300)
         summary, *_ = self._export([], event_log(ids, drop=lambda e: is_stage(e, middle=range(100, 200))),

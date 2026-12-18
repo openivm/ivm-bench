@@ -998,12 +998,23 @@ def _eventlog_coverage(apps: List[str], parsed: Dict[str, dict], unavailable: Di
     return {"status": "ok" if not problems else "partial", **summary, "gaps": problems}
 
 
+class EventLogNotReady(Exception):
+    """The event log endpoint answered without the log itself (e.g. 202 Accepted)."""
+
+    def __init__(self, status: int):
+        super().__init__(f"event log not ready: HTTP {status}")
+        self.status = status
+
+
 def _download_event_log(url: str, headers: Dict[str, str], target: Path, deadline: float) -> None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Spark event log deadline reached")
     with requests.get(url, headers=headers, stream=True, timeout=(30, min(300, remaining))) as response:
         response.raise_for_status()
+        # A live application's log answered 202 with a JSON body rather than the archive.
+        if response.status_code != 200 or "json" in response.headers.get("Content-Type", "").lower():
+            raise EventLogNotReady(response.status_code)
         size = 0
         with open(target, "wb") as out:
             for chunk in response.iter_content(1024 * 1024):
@@ -1187,6 +1198,10 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                     local = Path(tmp) / "eventlog"
                     try:
                         _download_event_log(f"{base}/{attempt}/logs", headers, local, eventlog_deadline)
+                    except EventLogNotReady as error:
+                        eventlog_unavailable.setdefault(app_id, []).append(
+                            {"reason": "eventlog_not_ready", "status": error.status})
+                        continue
                     except (requests.RequestException, OSError, ValueError, TimeoutError) as error:
                         eventlog_unavailable.setdefault(app_id, []).append(
                             {"reason": "eventlog_unavailable", "error": _safe_error(error)})
