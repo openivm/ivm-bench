@@ -41,6 +41,8 @@ class EngineExecutionError(RuntimeError):
 _RETRY_DELAYS = [30, 60, 120]
 _COMPILER_BENCH_SUMMARY_LOCK = Lock()
 _FABRIC_CACHE_LOCK = Lock()
+# Covers the bounded wait for the closed application plus one event-log download.
+FABRIC_FINAL_HISTORY_TIMEOUT_S = int(os.environ.get("FABRIC_FINAL_HISTORY_TIMEOUT_S", "2700"))
 
 
 def _preserve_duckdb_openivm_sql(repo_dir: str, scale_factor: int, batch_num: int,
@@ -507,9 +509,11 @@ class EngineRunner:
                 ("stop_stats", self._stop_stats),
                 ("collect_feldera_debug", self._collect_feldera_debug),
                 ("capture_logs", self._capture_logs),
+                # Fabric's event log is only downloadable once the run's own Livy
+                # application has ended, and teardown deletes its lakehouse.
+                ("fabric_spark_history_final", self._capture_final_fabric_history),
                 ("extended_tpcds_cleanup", self._cleanup_extended_tpcds),
                 ("databricks_enzyme_drop_mvs", self._databricks_enzyme_drop_mvs),
-                ("fabric_spark_history", self._export_fabric_spark_history),
                 ("fabric_cleanup", self._fabric_cleanup),
                 ("engine_mgr.down", lambda: self._engine_mgr.down(volumes=name == "materialize-emulator")),
                 ("cleanup_staging", self._cleanup_staging),
@@ -737,56 +741,93 @@ class EngineRunner:
         except Exception as e:
             self._emit(f"[databricks-enzyme] Post-run cleanup-schema WARN: {e}")
 
-    def _export_fabric_spark_history(self, batch_num: int | None = None) -> None:
-        if self._engine.name not in ("fabric-openivm-jvm-35", "fabric-jvm-35"):
+    def _fabric_history_enabled(self) -> bool:
+        return (self._engine.name in ("fabric-openivm-jvm-35", "fabric-jvm-35")
+                and os.environ.get("EXTENDED_SPARK_PROFILE") == "1")
+
+    def _export_fabric_spark_history(self, batch_num: int) -> None:
+        """Untimed REST snapshot before validation displaces the timed work. Coverage
+        is decided later, once, by the final event-log capture."""
+        if not self._fabric_history_enabled():
             return
-        if os.environ.get("EXTENDED_SPARK_PROFILE") != "1":
-            return
-        endpoint = f"{self._dbt_url}/metrics/fabric/spark-history"
-        extra = self._result.extra
-        if batch_num is not None:
-            endpoint += f"/{batch_num}"
-            extra = self._result.batches[batch_num - 1].extra
+        extra = self._result.batches[batch_num - 1].extra
         start = time.monotonic()
-        window_start_ms = extra.get("wall_window_start_ms")
-        window_end_ms = extra.get("wall_window_end_ms")
-        models = self._timed_models(batch_num) if batch_num is not None else None
         try:
-            # The event log download runs after the batch timer, so it may take longer than the REST pages.
-            response = requests.post(endpoint, json={"window_start_ms": window_start_ms,
-                                                     "window_end_ms": window_end_ms,
-                                                     "models": models}, timeout=1800)
+            response = requests.post(f"{self._dbt_url}/metrics/fabric/spark-history/{batch_num}",
+                                      json={"window_start_ms": extra.get("wall_window_start_ms"),
+                                            "window_end_ms": extra.get("wall_window_end_ms")}, timeout=1800)
             response.raise_for_status()
             summary = response.json()
         except (requests.RequestException, ValueError) as exc:
             summary = {"status": "unavailable", "error": str(exc)}
-        extra["spark_history"] = {**summary, "export_wall_s": time.monotonic() - start}
-        if summary.get("status") != "ok":
-            extra["spark_history"]["incomplete"] = True
-            self._emit(f"[{self._engine.name}] WARN: Spark history incomplete: {summary}")
+        extra["spark_history"] = {**summary, "export_wall_s": time.monotonic() - start, "incomplete": True}
+        if summary.get("failures") or summary.get("status") == "unavailable":
+            self._emit(f"[{self._engine.name}] WARN: Spark history snapshot incomplete: {summary}")
             return
-        self._emit(f"[{self._engine.name}] Spark history export: {summary}")
+        self._emit(f"[{self._engine.name}] Spark history snapshot saved; coverage awaits the final event log")
 
-    def _timed_models(self, batch_num: int) -> Optional[List[dict]]:
-        """Models the batch's saved run result reports as built, each with its completed
-        maintenance statements (caller-clock spans), or None if unreadable."""
+    def _capture_final_fabric_history(self) -> None:
+        """After every batch and its validation, before any teardown: one event-log
+        read of this run's own ended application, reconciled per batch."""
+        if not self._fabric_history_enabled():
+            return
+        batches = []
+        for batch in self._result.batches:
+            if batch.status != "completed":
+                continue
+            models, evidence = self._timed_models(batch.batch_num)
+            batches.append({"batch_num": batch.batch_num, "window_start_ms": batch.extra.get("wall_window_start_ms"),
+                            "window_end_ms": batch.extra.get("wall_window_end_ms"), "models": models,
+                            "caller_evidence": evidence})
+        start = time.monotonic()
+        try:
+            response = requests.post(f"{self._dbt_url}/metrics/fabric/spark-history/final",
+                                     json={"engine": self._engine.name, "batches": batches},
+                                     timeout=FABRIC_FINAL_HISTORY_TIMEOUT_S)
+            response.raise_for_status()
+            summary = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            summary = {"status": "unavailable", "error": str(exc), "batches": {}}
+        self._result.extra["spark_history_final"] = {
+            **{k: v for k, v in summary.items() if k != "batches"}, "export_wall_s": time.monotonic() - start}
+        for batch in self._result.batches:
+            if "spark_history" not in batch.extra:
+                continue
+            coverage = (summary.get("batches") or {}).get(str(batch.batch_num))
+            history = batch.extra["spark_history"]
+            history["eventlog"] = coverage or {"status": "partial", "gaps": [
+                {"reason": "final_capture_" + str(summary.get("status", "unavailable"))}] + list(
+                    summary.get("problems") or [])}
+            history["incomplete"] = bool(history.get("failures")) or history["eventlog"].get("status") != "ok"
+            self._persist_batch_result(batch.batch_num, batch)
+        level = "Spark history final capture" if summary.get("status") == "ok" else "WARN: Spark history incomplete"
+        self._emit(f"[{self._engine.name}] {level}: "
+                   f"{ {k: v for k, v in summary.items() if k != 'batches'} }")
+
+    def _timed_models(self, batch_num: int) -> tuple:
+        """Models the batch's saved run result reports as built, with the caller
+        evidence that run kept: IVM-DS records each model's maintenance statements
+        (caller-clock spans); TPC-DI dbt results keep only model names and durations.
+        Returns (None, "unavailable") if unreadable."""
         path = os.path.join(self._config.repo_dir, "mount", "results", str(self._config.scale_factor),
                             "dbt-server", f"run-{self._engine.name}-batch{batch_num}.json")
         try:
             with open(path) as handle:
                 run = json.load(handle)
+            built = [node["name"] for node in run["nodes"]
+                     if node.get("resource_type") == "model" and node.get("status") in ("success", "pass")]
+            if "sql_statements" not in run:
+                return built, "model_names"
             spans: Dict[str, List[dict]] = {}
-            for statement in run.get("sql_statements") or []:
+            for statement in run["sql_statements"]:
                 if statement.get("phase") == "maintenance" and statement.get("status") == "completed":
                     start = statement["started_at_ms"]
                     spans.setdefault(statement["model_id"], []).append(
                         {"sql": statement["sql"], "start_ms": start,
                          "end_ms": start + statement["duration_s"] * 1000})
-            return [{"name": node["name"], "statements": spans.get(node["name"], [])} for node in run["nodes"]
-                    if node.get("resource_type") == "model" and node.get("status") in ("success", "pass")]
+            return [{"name": name, "statements": spans.get(name, [])} for name in built], "maintenance_spans"
         except (OSError, ValueError, KeyError, TypeError):
-            return None
-
+            return None, "unavailable"
     def _fabric_cleanup(self) -> None:
         """End-of-run: tear down this run's compute lakehouse + environment so no
         experiment leaves stale resources behind (the shared cache lakehouse is
