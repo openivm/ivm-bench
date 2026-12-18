@@ -541,12 +541,31 @@ def _history_truncation(rows_by_app: Dict[str, Dict[str, list]], window_start_ms
 
 
 # The monitoring REST views keep only the newest ~1000 SQL executions and evict job
-# prefixes regardless of the session's UI retention, so they cannot prove that a
-# timed window was captured. The application's event log holds every listener
-# event; history coverage is judged from it.
+# prefixes regardless of the session's UI retention, and they are served from the
+# same listener events as the event log, so neither proves on its own that a timed
+# window was captured. Coverage is judged from the application's event log and
+# checked against the models the caller timed in the window.
 EVENTLOG_MAX_BYTES = int(os.environ.get("FABRIC_EVENTLOG_MAX_BYTES", str(8 * 1024 ** 3)))
 EVENTLOG_DEADLINE_S = int(os.environ.get("FABRIC_EVENTLOG_DEADLINE_S", "1200"))
 _EVENTLOG_CODECS = (".lz4", ".lzf", ".snappy", ".zstd")
+# Livy describes every execution as ``Job group for statement N:`` plus the
+# statement text; a model's own statements write to it or carry its dbt node_id.
+_STATEMENT_TARGET = re.compile(
+    r"^(?:EXPLAIN\s+)?(?:CREATE(?:\s+OR\s+REPLACE)?(?:\s+MATERIALIZED)?\s+(?:VIEW|TABLE)"
+    r"(?:\s+IF\s+NOT\s+EXISTS)?|REFRESH\s+MATERIALIZED\s+VIEW|INSERT\s+(?:OVERWRITE|INTO)(?:\s+TABLE)?"
+    r"|MERGE\s+INTO)\s+((?:`[^`]+`|\w+)(?:\.(?:`[^`]+`|\w+))*)", re.I)
+_DBT_NODE = re.compile(r'"node_id"\s*:\s*"model\.\w+\.(\w+)"')
+
+
+def _statement_targets(description: str) -> List[str]:
+    """The relations a Livy statement writes, by name, and its dbt model if any."""
+    text = re.sub(r"^Job group for statement \d+:\s*", "", description)
+    targets = _DBT_NODE.findall(text[:2000])
+    text = re.sub(r"/\*.*?\*/|--[^\n]*", "", text, flags=re.S).strip()
+    match = _STATEMENT_TARGET.match(text)
+    if match:
+        targets.append(match.group(1).rsplit(".", 1)[-1].strip("`"))
+    return targets
 _STAGE_METRICS = ("executorRunTime", "executorCpuTime", "jvmGCTime", "resultSize", "peakExecutionMemory",
                   "memoryBytesSpilled", "diskBytesSpilled", "input.bytesRead", "input.recordsRead",
                   "output.bytesWritten", "output.recordsWritten", "shuffle.read.remoteBytesRead",
@@ -554,18 +573,23 @@ _STAGE_METRICS = ("executorRunTime", "executorCpuTime", "jvmGCTime", "resultSize
                   "shuffle.write.bytesWritten", "shuffle.write.recordsWritten", "shuffle.write.writeTime")
 
 
+def _eventlog_part(name: str) -> Optional[int]:
+    match = re.search(r"(?:^|/)events_(\d+)_", name)
+    return int(match.group(1)) if match else None
+
+
 def _eventlog_members(names: List[str]) -> List[str]:
     """Event log files in write order: a rolling log's ``events_<n>_...`` parts, else the single file."""
-    def order(name):
-        match = re.search(r"(?:^|/)events_(\d+)_", name)
-        return (int(match.group(1)) if match else 0, name)
-    return sorted((n for n in names if not n.endswith("/") and "appstatus_" not in n.rsplit("/", 1)[-1]), key=order)
+    return sorted((n for n in names if not n.endswith("/") and "appstatus_" not in n.rsplit("/", 1)[-1]),
+                  key=lambda name: (_eventlog_part(name) or 0, name))
 
 
 def parse_event_log(lines_by_file) -> dict:
     """Compact SQL, job and stage records plus the facts needed to judge completeness."""
-    parsed = {"sql": {}, "jobs": {}, "stages": [], "first_ms": None, "last_ms": None,
-              "started": False, "bad_lines": 0, "codec": None}
+    parsed = {"sql": {}, "jobs": {}, "stages": [], "stages_submitted": set(), "first_ms": None,
+              "last_ms": None, "application": None, "ended": False, "bad_lines": 0,
+              "trailing_partial_line": False, "codec": None, "compacted": False, "parts": []}
+    pending_bad = False
 
     def seen(ms):
         if isinstance(ms, int):
@@ -573,24 +597,37 @@ def parse_event_log(lines_by_file) -> dict:
             parsed["last_ms"] = ms if parsed["last_ms"] is None else max(parsed["last_ms"], ms)
 
     for name, lines in lines_by_file:
-        if name.removesuffix(".inprogress").endswith(_EVENTLOG_CODECS):
-            parsed["codec"] = name.removesuffix(".inprogress").rsplit(".", 1)[-1]
+        bare = name.removesuffix(".inprogress")
+        parsed["parts"].append(_eventlog_part(name))
+        if bare.endswith(".compact"):
+            parsed["compacted"] = True
+        if bare.endswith(_EVENTLOG_CODECS):
+            parsed["codec"] = bare.rsplit(".", 1)[-1]
             continue
         for line in lines:
             if not line.strip():
                 continue
             try:
                 event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError
             except ValueError:
-                parsed["bad_lines"] += 1
+                # Only the last line of a log still being written may be cut mid-write.
+                parsed["bad_lines"] += int(pending_bad)
+                pending_bad = True
                 continue
-            kind = event.get("Event", "")
-            if kind in ("SparkListenerLogStart", "SparkListenerApplicationStart"):
-                parsed["started"] = True
+            parsed["bad_lines"] += int(pending_bad)
+            pending_bad = False
+            kind = str(event.get("Event", ""))
+            if kind == "SparkListenerApplicationStart":
+                parsed["application"] = {"id": event.get("App ID"), "attempt": event.get("App Attempt ID"),
+                                         "start_ms": event.get("Timestamp")}
                 seen(event.get("Timestamp"))
             elif kind.endswith("SparkListenerSQLExecutionStart"):
                 row = parsed["sql"].setdefault(event.get("executionId"), {})
-                row.update(start_ms=event.get("time"), description=str(event.get("description", ""))[:500])
+                description = str(event.get("description", ""))
+                row.update(start_ms=event.get("time"), plan=bool(event.get("physicalPlanDescription")),
+                           description=description[:500], targets=_statement_targets(description))
                 seen(event.get("time"))
             elif kind.endswith("SparkListenerSQLExecutionEnd"):
                 parsed["sql"].setdefault(event.get("executionId"), {})["end_ms"] = event.get("time")
@@ -605,6 +642,9 @@ def parse_event_log(lines_by_file) -> dict:
                 parsed["jobs"].setdefault(event.get("Job ID"), {}).update(
                     end_ms=event.get("Completion Time"), result=(event.get("Job Result") or {}).get("Result"))
                 seen(event.get("Completion Time"))
+            elif kind == "SparkListenerStageSubmitted":
+                info = event.get("Stage Info") or {}
+                parsed["stages_submitted"].add((info.get("Stage ID"), info.get("Stage Attempt ID")))
             elif kind == "SparkListenerStageCompleted":
                 info = event.get("Stage Info") or {}
                 metrics = {}
@@ -619,81 +659,170 @@ def parse_event_log(lines_by_file) -> dict:
                     "failed": bool(info.get("Failure Reason")), "metrics": metrics})
                 seen(info.get("Completion Time"))
             elif kind == "SparkListenerApplicationEnd":
+                parsed["ended"] = True
                 seen(event.get("Timestamp"))
+    parsed["trailing_partial_line"] = pending_bad
     return parsed
 
 
-def _id_holes(ids) -> int:
-    ids = sorted(i for i in ids if isinstance(i, int))
-    return (ids[-1] - ids[0] + 1 - len(ids)) if ids else 0
+def _ids_from_zero(kind: str, rows: dict) -> List[dict]:
+    """Spark numbers SQL executions and jobs from 0 per application, so a complete
+    log holds every ID from 0 to its newest one."""
+    ids = sorted(i for i in rows if isinstance(i, int))
+    if len(ids) != len(rows):
+        return [{"reason": f"{kind}_ids_invalid", "count": len(rows) - len(ids)}]
+    if not ids:
+        return []
+    if ids[0] != 0:
+        return [{"reason": f"{kind}_ids_not_from_zero", "lowest_id": ids[0]}]
+    missing = ids[-1] + 1 - len(ids)
+    return [{"reason": f"{kind}_ids_missing", "count": missing}] if missing else []
+
+
+def _in_window(ms, window_start_ms: int, window_end_ms: int) -> bool:
+    return isinstance(ms, int) and window_start_ms <= ms <= window_end_ms
 
 
 def eventlog_gaps(parsed: dict, window_start_ms: Optional[int], window_end_ms: Optional[int],
-                  rest_ids: Optional[Dict[str, list]] = None) -> List[dict]:
-    """Every reason the event log does not prove the timed window was captured in full.
-
-    The REST view keeps the newest executions, so an event log that reaches the newest
-    REST SQL execution and job also holds the end of the window."""
+                  rest_ids: Optional[Dict[str, list]] = None, application: Optional[str] = None,
+                  attempt: Optional[str] = None) -> List[dict]:
+    """Every reason one application's event log does not prove its share of the timed window."""
     gaps = []
     if parsed["codec"]:
         gaps.append({"reason": "eventlog_codec", "codec": parsed["codec"]})
-    if not parsed["started"]:
-        gaps.append({"reason": "eventlog_missing_start"})
-    # Only an in-progress log's final line may be cut mid-write.
-    if parsed["bad_lines"] > 1:
+    if parsed["compacted"]:
+        gaps.append({"reason": "eventlog_compacted"})
+    parts = parsed["parts"]
+    if any(p is not None for p in parts) and sorted(parts) != list(range(1, len(parts) + 1)):
+        gaps.append({"reason": "eventlog_parts_missing", "parts": len(parts)})
+    app = parsed["application"]
+    if not app:
+        gaps.append({"reason": "eventlog_missing_application_start"})
+    else:
+        if application is not None and app["id"] != application:
+            gaps.append({"reason": "eventlog_application_mismatch"})
+        if attempt is not None and str(app["attempt"]) != str(attempt):
+            gaps.append({"reason": "eventlog_attempt_mismatch"})
+    if parsed["bad_lines"]:
         gaps.append({"reason": "eventlog_unreadable_lines", "count": parsed["bad_lines"]})
+    if parsed["trailing_partial_line"] and parsed["ended"]:
+        gaps.append({"reason": "eventlog_unreadable_lines", "count": 1})
     for kind, key in (("sql", "id"), ("jobs", "jobId")):
-        holes = _id_holes(parsed[kind])
-        if holes:
-            gaps.append({"reason": f"{kind}_ids_missing", "count": holes})
-        newest = max((row.get(key) for row in (rest_ids or {}).get(kind, []) if isinstance(row.get(key), int)),
-                     default=None)
-        logged = max((i for i in parsed[kind] if isinstance(i, int)), default=None)
-        if newest is not None and (logged is None or logged < newest):
-            gaps.append({"reason": f"eventlog_behind_rest_{kind}", "rest_max_id": newest, "eventlog_max_id": logged})
-    if window_start_ms is not None:
-        if parsed["first_ms"] is None or parsed["first_ms"] > window_start_ms:
-            gaps.append({"reason": "eventlog_starts_after_window", "first_ms": parsed["first_ms"]})
-        timed = [s for s in parsed["sql"].values() if isinstance(s.get("start_ms"), int)
-                 and s["start_ms"] >= window_start_ms and (window_end_ms is None or s["start_ms"] <= window_end_ms)]
-        if not timed:
-            gaps.append({"reason": "no_sql_in_window"})
+        gaps += _ids_from_zero(kind, parsed[kind])
+        unstarted = sum(1 for row in parsed[kind].values() if not isinstance(row.get("start_ms"), int))
+        if unstarted:
+            gaps.append({"reason": f"{kind}_end_without_start", "count": unstarted})
+        rest = {row.get(key) for row in (rest_ids or {}).get(kind, []) if isinstance(row.get(key), int)}
+        absent = len(rest - set(parsed[kind]))
+        if absent:
+            gaps.append({"reason": f"eventlog_missing_rest_{kind}", "count": absent})
+    orphan = sum(1 for job in parsed["jobs"].values()
+                 if job.get("sql_id") is not None and job["sql_id"] not in parsed["sql"])
+    if orphan:
+        gaps.append({"reason": "jobs_reference_missing_sql", "count": orphan})
+    if window_start_ms is not None and window_end_ms is not None:
+        timed = [s for s in parsed["sql"].values() if _in_window(s.get("start_ms"), window_start_ms, window_end_ms)]
         unfinished = sum(1 for s in timed if not isinstance(s.get("end_ms"), int))
         if unfinished:
             gaps.append({"reason": "sql_unfinished_in_window", "count": unfinished})
+        jobs = [j for j in parsed["jobs"].values() if _in_window(j.get("start_ms"), window_start_ms, window_end_ms)]
+        if timed and not jobs:
+            gaps.append({"reason": "no_jobs_in_window"})
+        unfinished = sum(1 for j in jobs if not isinstance(j.get("end_ms"), int))
+        if unfinished:
+            gaps.append({"reason": "jobs_unfinished_in_window", "count": unfinished})
     return gaps
+
+
+def _detail_coverage(logs: List[dict], window_start_ms: int, window_end_ms: int) -> dict:
+    """Stage and plan detail for the timed jobs, reported apart from SQL/job coverage.
+
+    A stage a job lists but never submits is either skipped (its output was reused)
+    or lost; the event log cannot tell these apart, so such stages stay unproven."""
+    referenced = submitted = completed = unmatched = plans = sql = 0
+    for log in logs:
+        done = {(s["stageId"], s["attemptId"]) for s in log["stages"]}
+        unmatched += len(done - log["stages_submitted"]) + len(log["stages_submitted"] - done)
+        run = {stage for stage, _ in log["stages_submitted"]}
+        for job in log["jobs"].values():
+            if not _in_window(job.get("start_ms"), window_start_ms, window_end_ms):
+                continue
+            ids = [i for i in job.get("stage_ids") or [] if isinstance(i, int)]
+            referenced += len(ids)
+            submitted += sum(1 for i in ids if i in run)
+            completed += sum(1 for i in ids if i in {stage for stage, _ in done})
+        for row in log["sql"].values():
+            if _in_window(row.get("start_ms"), window_start_ms, window_end_ms):
+                sql += 1
+                plans += int(bool(row.get("plan")))
+    stages = ("complete" if not unmatched and submitted == completed == referenced
+              else "unproven" if not unmatched and submitted == completed else "incomplete")
+    return {"stages": {"status": stages, "referenced": referenced, "submitted": submitted,
+                       "completed": completed, "unpaired_events": unmatched,
+                       "not_submitted_skipped_or_missing": referenced - submitted},
+            "plans": {"status": "complete" if plans == sql else "incomplete", "window_sql": sql,
+                      "with_plan": plans}}
+
+
+def _missing_models(models: List[str], logs: List[dict], window_start_ms: int, window_end_ms: int) -> List[str]:
+    """Models the caller timed with no completed in-window SQL execution writing them."""
+    written = {target.lower() for log in logs for row in log["sql"].values()
+               if _in_window(row.get("start_ms"), window_start_ms, window_end_ms)
+               and isinstance(row.get("end_ms"), int) for target in row.get("targets") or []}
+    return [model for model in models if model.lower() not in written]
 
 
 def _eventlog_coverage(apps: List[str], parsed: Dict[str, dict], unavailable: Dict[str, List[dict]],
                        window_start_ms: Optional[int], window_end_ms: Optional[int],
-                       rest_ids: Optional[Dict[str, Dict[str, list]]] = None) -> dict:
-    """``ok`` only when every application's event log was read whole and the ones
-    overlapping the timed window cover it."""
+                       rest_ids: Optional[Dict[str, Dict[str, list]]] = None,
+                       models: Optional[List[str]] = None,
+                       attempts: Optional[Dict[str, Optional[str]]] = None) -> dict:
+    """``ok`` only when every application's event log was read whole and verified, and
+    together the logs overlapping the timed window hold every model the caller timed."""
     gaps = {app: list(found) for app, found in unavailable.items()}
+    problems = []
+    windowed = window_start_ms is not None and window_end_ms is not None
+    if not windowed:
+        problems.append({"reason": "window_bounds_missing"})
     in_window = []
     for app in apps:
         if app not in parsed:
             continue
         log = parsed[app]
-        overlaps = window_start_ms is None or (
-            log["last_ms"] is not None and log["last_ms"] >= window_start_ms
-            and (window_end_ms is None or (log["first_ms"] is not None and log["first_ms"] <= window_end_ms)))
+        overlaps = windowed and log["first_ms"] is not None and log["first_ms"] <= window_end_ms and (
+            not log["ended"] or (log["last_ms"] is not None and log["last_ms"] >= window_start_ms))
         found = eventlog_gaps(log, window_start_ms if overlaps else None, window_end_ms if overlaps else None,
-                              (rest_ids or {}).get(app))
+                              (rest_ids or {}).get(app), app, (attempts or {}).get(app))
         if overlaps:
             in_window.append(app)
         if found:
             gaps[app] = gaps.get(app, []) + found
-    problems = [{"application": app, **gap} for app, found in gaps.items() for gap in found]
+    problems += [{"application": app, **gap} for app, found in gaps.items() for gap in found]
     if not apps:
         problems.append({"reason": "no_applications"})
-    elif window_start_ms is not None and not in_window and not unavailable:
-        problems.append({"reason": "no_application_in_window"})
-    timed = sum(1 for app in in_window for s in parsed[app]["sql"].values()
-                if window_start_ms is not None and isinstance(s.get("start_ms"), int)
-                and s["start_ms"] >= window_start_ms and (window_end_ms is None or s["start_ms"] <= window_end_ms))
-    return {"status": "ok" if not problems else "partial", "applications": len(apps),
-            "window_applications": in_window, "window_sql": timed, "gaps": problems}
+    logs = [parsed[app] for app in in_window]
+    summary = {"applications": len(apps), "window_applications": in_window}
+    if windowed:
+        if not in_window and not unavailable:
+            problems.append({"reason": "no_application_in_window"})
+        summary["window_sql"] = sum(1 for log in logs for s in log["sql"].values()
+                                    if _in_window(s.get("start_ms"), window_start_ms, window_end_ms))
+        if not summary["window_sql"] and in_window:
+            problems.append({"reason": "no_sql_in_window"})
+        summary["started_in_window"] = [app for app in in_window if (parsed[app]["application"] or {}).get(
+            "start_ms", window_start_ms) > window_start_ms]
+        if models is None:
+            problems.append({"reason": "window_models_unavailable"})
+        else:
+            missing = _missing_models(models, logs, window_start_ms, window_end_ms)
+            summary["window_models"] = len(models)
+            if not models:
+                problems.append({"reason": "window_models_unavailable"})
+            elif missing:
+                problems.append({"reason": "window_models_missing", "count": len(missing),
+                                 "models": missing[:10]})
+        summary["detail"] = _detail_coverage(logs, window_start_ms, window_end_ms)
+    return {"status": "ok" if not problems else "partial", **summary, "gaps": problems}
 
 
 def _download_event_log(url: str, headers: Dict[str, str], target: Path, deadline: float) -> None:
@@ -727,19 +856,34 @@ def _read_event_log(path: Path) -> dict:
         return parse_event_log(files())
 
 
-def _event_log_attempt(base: str, get) -> str:
+def _event_log_attempt(base: str, get) -> Tuple[Optional[str], List[dict]]:
+    """The application's latest attempt, or the reasons it cannot be identified."""
     try:
-        attempts = (get(base) or {}).get("attempts") or []
-        attempt = attempts[-1].get("attemptId") if attempts else None
-    except (requests.RequestException, ValueError, KeyError, AttributeError, TimeoutError):
-        attempt = None
-    return str(attempt or "1")
+        attempts = (get(base) or {}).get("attempts")
+    except (requests.RequestException, ValueError, AttributeError, TimeoutError) as error:
+        return None, [{"reason": "eventlog_attempt_unavailable", "error": type(error).__name__}]
+    ids = [str(a.get("attemptId")) for a in attempts or [] if isinstance(a, dict) and a.get("attemptId")]
+    if not attempts or len(ids) != len(attempts) or not all(i.isdigit() for i in ids):
+        return None, [{"reason": "eventlog_attempt_unidentified"}]
+    # Spark lists attempts newest first; an earlier attempt may hold timed work.
+    gaps = [{"reason": "eventlog_multiple_attempts", "count": len(ids)}] if len(ids) > 1 else []
+    return max(ids, key=int), gaps
+
+
+def _safe_error(error: BaseException) -> str:
+    """An error label without URLs, tokens or response text."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return f"{type(error).__name__}" + (f" HTTP {status}" if status else "")
 
 
 def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.jsonl.gz"),
                          window_start_ms: Optional[int] = None,
-                         window_end_ms: Optional[int] = None) -> dict:
-    """Save executed SQL plans and stage metrics before the run's lakehouse is removed."""
+                         window_end_ms: Optional[int] = None,
+                         models: Optional[List[str]] = None) -> dict:
+    """Save executed SQL plans and stage metrics before the run's lakehouse is removed.
+
+    ``models`` are the models the caller timed in the window; each must appear in
+    the retained event log for the window to count as covered."""
     output.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 420
     lakehouse = f"{_workspace_base()}/lakehouses/{_compute_lakehouse_id()}/livySessions"
@@ -760,6 +904,7 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
     eventlog_apps: List[str] = []
     eventlog_parsed: Dict[str, dict] = {}
     eventlog_unavailable: Dict[str, List[dict]] = {}
+    eventlog_attempts: Dict[str, Optional[str]] = {}
     eventlog_deadline = time.monotonic() + EVENTLOG_DEADLINE_S
     with gzip.open(output.with_suffix(".tmp"), "wt", encoding="utf-8") as out:
         def write(kind, application, rows):
@@ -783,7 +928,7 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                     raise ValueError("Repeated Fabric session continuation token")
                 continuation = {"continuationToken": token}
         except (requests.RequestException, ValueError, KeyError, TimeoutError) as error:
-            failures.append({"kind": "sessions", "error": str(error)})
+            failures.append({"kind": "sessions", "error": _safe_error(error)})
 
         # Prefer completed sessions so their metrics include validation and teardown jobs.
         for session in sorted(sessions, key=lambda x: not x.get("endDateTime")):
@@ -804,7 +949,7 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                         if key in details:
                             identity[key] = details[key]
                 except (requests.RequestException, ValueError, TimeoutError) as error:
-                    failures.append({"kind": "session_compute", "application": app_id, "error": str(error)})
+                    failures.append({"kind": "session_compute", "application": app_id, "error": _safe_error(error)})
             write("sessions", app_id, [identity])
             base = f"{lakehouse}/{livy_id}/applications/{app_id}"
             for kind in ("sql", "stages", "jobs"):
@@ -827,16 +972,22 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                         options = {"withSummaries": "true", "details": "false"} if kind == "stages" else {}
                         write(kind, app_id, get(f"{base}/{kind}", **options))
                 except (requests.RequestException, ValueError, KeyError, TimeoutError) as error:
-                    failures.append({"kind": kind, "application": app_id, "error": str(error)})
+                    failures.append({"kind": kind, "application": app_id, "error": _safe_error(error)})
             eventlog_apps.append(app_id)
+            attempt, attempt_gaps = _event_log_attempt(base, get)
+            if attempt_gaps:
+                eventlog_unavailable[app_id] = attempt_gaps
+            if attempt is None:
+                continue
+            eventlog_attempts[app_id] = attempt
             try:
-                url = f"{base}/{_event_log_attempt(base, get)}/logs"
                 with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
                     local = Path(tmp) / "eventlog"
-                    _download_event_log(url, headers, local, eventlog_deadline)
+                    _download_event_log(f"{base}/{attempt}/logs", headers, local, eventlog_deadline)
                     parsed = _read_event_log(local)
             except (requests.RequestException, OSError, ValueError, TimeoutError) as error:
-                eventlog_unavailable[app_id] = [{"reason": "eventlog_unavailable", "error": str(error)[:300]}]
+                eventlog_unavailable.setdefault(app_id, []).append(
+                    {"reason": "eventlog_unavailable", "error": _safe_error(error)})
                 continue
             ordered = lambda rows: sorted(rows.items(), key=lambda item: (not isinstance(item[0], int), item[0] or 0))
             write("eventlog_sql", app_id, [{"id": i, **row} for i, row in ordered(parsed["sql"])])
@@ -847,7 +998,7 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
     output.with_suffix(".tmp").replace(output)
     truncated = _history_truncation(rows_by_app, window_start_ms)
     coverage = _eventlog_coverage(eventlog_apps, eventlog_parsed, eventlog_unavailable,
-                                  window_start_ms, window_end_ms, rows_by_app)
+                                  window_start_ms, window_end_ms, rows_by_app, models, eventlog_attempts)
     complete = bool(counts["sql"]) and not failures and coverage["status"] == "ok"
     summary = {"status": "ok" if complete else "partial",
                "counts": counts, "failures": failures, "truncated": truncated,
