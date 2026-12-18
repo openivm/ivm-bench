@@ -1,0 +1,559 @@
+"""Plan deterministic source mutations and export typed before/after row images.
+
+Updates/deletes affect existing source rows before inserts, matching ivm-bench.
+The source pool and selection work are outside measured engine execution.
+"""
+
+import argparse
+import hashlib
+import json
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+
+import duckdb
+
+if __package__:
+    from .generate import HERE, quote, key_counts
+else:
+    from generate import HERE, quote, key_counts
+
+SCORE_MODULUS = 1_000_000
+MODES = ("insertion", "updates", "deletes", "days", "repeated_insertions", "mixed")
+# Inserts in these modes are the next arrival-time slice of the generated
+# timeline: the planner withholds later arrivals and replays them in order.
+ARRIVAL_MODES = ("insertion", "mixed")
+# Independently arriving event feeds. Repeated insertions copy these rows and
+# give them new physical IDs.
+EVENT_TABLES = ("ext_purchase_usage_events", "ext_engagement_status_events", "ext_customer_status_events",
+                "ext_purchase_receipt_events", "ext_engagement_observation_events")
+# When each generated row becomes visible to the source system. Every other
+# source (calendar, price catalog, account household) is static.
+ARRIVALS = {
+    "ext_purchase_usage_events": "(try_strptime(purchase_date_key, '%Y%m%d') + INTERVAL 1 SECOND * try_cast(purchase_second_key AS BIGINT))",
+    "ext_engagement_status_events": "ingestion_time",
+    "ext_customer_status_events": "ingestion_time",
+    "ext_purchase_receipt_events": "receipt_time",
+    "ext_engagement_observation_events": "observation_time",
+    "ext_entity_registry": "effective_start",
+    "ext_account_profile": "effective_start",
+    "ext_customer_policy_history": "effective_start",
+    "ext_engagement_service_history": "effective_start",
+    "ext_engagement_activity_history": "effective_start",
+    "ext_engagement_capacity_history": "effective_start",
+    "ext_engagement_channel_history": "effective_start",
+    "ext_engagement_product_history": "effective_start",
+    "ext_customer_profile_history": "effective_start",
+    "ext_customer_preference_history": "effective_start",
+}
+# Attribute histories: a new version retires the previous current version of
+# the same key (UPDATE is_current=FALSE), then inserts its successor.
+VERSION_KEYS = {
+    "ext_account_profile": "account_id",
+    "ext_customer_policy_history": "coalesce(customer_path, _source_row_id)",
+    "ext_engagement_service_history": "engagement_path",
+    "ext_engagement_activity_history": "engagement_path",
+    "ext_engagement_capacity_history": "engagement_path",
+    "ext_engagement_channel_history": "assessment_key",
+    "ext_engagement_product_history": "engagement_path",
+    "ext_customer_profile_history": "customer_path",
+    "ext_customer_preference_history": "customer_path",
+}
+SCD_RETIREMENT = "is_current=FALSE"
+# Generator tables the planner reads besides the sources.
+COHORT_TABLES = ("xt_run", "xt_engagements", "xt_customers", "xt_accounts")
+UPDATES = {
+    "ext_purchase_usage_events": "purchase_quantity=coalesce(purchase_quantity,0)+1",
+    "ext_engagement_status_events": "assessment_key=md5('updated:' || coalesce(assessment_key,''))",
+    "ext_customer_status_events": "customer_status=CASE WHEN customer_status='inactive' THEN 'active' ELSE 'inactive' END",
+    "ext_purchase_receipt_events": "receipt_payload=json_merge_patch(receipt_payload, to_json(struct_pack(ReportedUnits := coalesce(try_cast(json_extract_string(receipt_payload,'$.ReportedUnits') AS INTEGER),0)+1)))",
+    "ext_engagement_observation_events": "reported_units=(coalesce(try_cast(reported_units AS INTEGER),0)+1)::VARCHAR",
+    "ext_engagement_capacity_history": "reported_units=coalesce(reported_units,0)+1, allocated_units=coalesce(allocated_units,0)+1",
+    "ext_engagement_channel_history": "store_eligibility=CASE WHEN store_eligibility IS NULL THEN 'ready' ELSE NULL END",
+    "ext_customer_profile_history": "parent_capacity=coalesce(parent_capacity,0)+1, parent_limit=coalesce(parent_limit,0)+2",
+    "ext_account_profile": "offer_type=CASE WHEN offer_type='Member' THEN 'Guest' ELSE 'Member' END",
+}
+
+
+def percentage(value):
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("percentage must be a number") from exc
+    if not number.is_finite() or number < 0 or number > 100:
+        raise ValueError("percentage must be finite and between 0 and 100")
+    return number
+
+
+def bucket_boundary(value):
+    return int((value * SCORE_MODULUS / 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def bucket_width(value):
+    return bucket_boundary(percentage(value))
+
+
+def score(seed, batch):
+    return f"(CAST('0x' || substr(md5({quote(str(seed) + ':' + str(batch))} || ':' || _source_row_id),1,8) AS UBIGINT) % {SCORE_MODULUS})"
+
+
+def sources():
+    return json.loads((HERE / "source-schema.json").read_text())
+
+
+def timestamp(value):
+    return f"TIMESTAMP {quote(value.isoformat(sep=' '))}"
+
+
+def arrived(expression, bound):
+    """Rows visible by ``bound``: None is before everything, True after everything.
+
+    A NULL arrival marks rows that are always part of the initial snapshot."""
+    if bound is None:
+        return f"(({expression}) IS NULL)"
+    if bound is True:
+        return "TRUE"
+    return f"(({expression}) IS NULL OR ({expression}) <= {timestamp(bound)})"
+
+
+def current_at(retired, bound):
+    """A version is current at ``bound`` until its successor has arrived."""
+    if bound is None:
+        return "TRUE"
+    if bound is True:
+        return f"(({retired}) IS NULL)"
+    return f"(({retired}) IS NULL OR ({retired}) > {timestamp(bound)})"
+
+
+def event_window(configuration):
+    """Benchmark-region, in-window event rows define the arrival quantiles."""
+    first = configuration["window_start"][:7].replace("-", "")
+    last = configuration["report_date"][:7].replace("-", "")
+    region = quote(configuration["benchmark_region"])
+    return {table: (f"{'region' if table in ('ext_purchase_receipt_events', 'ext_engagement_observation_events') else 'region_partition'} = {region} "
+                    f"AND event_month BETWEEN {quote(first)} AND {quote(last)}") for table in EVENT_TABLES}
+
+
+def arrival_cutoffs(connection, relations, configuration, shares):
+    """Common time cutoffs: the cumulative-share quantiles of in-window event arrival."""
+    window = event_window(configuration)
+    union = " UNION ALL ".join(f"SELECT {ARRIVALS[table]} AS arrival FROM {relations[table]} WHERE {window[table]}"
+                               for table in EVENT_TABLES)
+    inner = [share for share in shares if 0 < share < 1]
+    values = []
+    if inner:
+        values = connection.execute(f"SELECT quantile_disc(arrival, {[float(share) for share in inner]}) FROM ({union}) WHERE arrival IS NOT NULL").fetchone()[0] or []
+    quantiles = dict(zip(inner, values))
+    return [None if share <= 0 else True if share >= 1 else quantiles.get(share) for share in shares]
+
+
+def complete_initial(mode, initial_pct, steps):
+    """True when the initial load is the whole generated source population."""
+    if mode == "days" or bucket_width(initial_pct) != SCORE_MODULUS:
+        return False
+    return not (mode in ARRIVAL_MODES and any(percentage(step["insert_pct"]) for step in steps))
+
+
+def default_percentages(mode):
+    return {"insert_pct": "1" if mode in ("insertion", "repeated_insertions", "mixed") else "0",
+            "update_pct": "1" if mode in ("updates", "mixed") else "0",
+            "delete_pct": "1" if mode in ("deletes", "mixed") else "0"}
+
+
+def cohort_predicate(table, cohort):
+    if cohort == "all":
+        return "TRUE"
+    if cohort not in ("hot", "cold"):
+        raise ValueError("mutation cohort must be all, hot or cold")
+    if table == "ext_purchase_usage_events":
+        key, lookup = "registry_key", "SELECT engagement_registry_key FROM xt_engagements"
+    elif table == "ext_engagement_status_events":
+        key, lookup = "engagement_registry_key", "SELECT engagement_registry_key FROM xt_engagements"
+    elif table == "ext_engagement_channel_history":
+        key, lookup = "assessment_key", "SELECT md5('assessment:' || engagement_path) FROM xt_engagements"
+    elif table in ("ext_purchase_receipt_events", "ext_engagement_observation_events", "ext_engagement_capacity_history",
+                   "ext_engagement_activity_history", "ext_engagement_product_history", "ext_engagement_service_history"):
+        key, lookup = "engagement_path", "SELECT engagement_path FROM xt_engagements"
+    elif table == "ext_customer_status_events":
+        key, lookup = "customer_registry_key", "SELECT md5(customer_path) FROM xt_customers"
+    elif table in ("ext_customer_profile_history", "ext_customer_preference_history", "ext_customer_policy_history"):
+        key, lookup = "customer_path", "SELECT customer_path FROM xt_customers"
+    elif table in ("ext_account_profile", "ext_entity_registry"):
+        key, lookup = "account_id", "SELECT account_id FROM xt_accounts"
+    else:
+        raise ValueError(f"no mutation cohort mapping for {table}")
+    return f"{key} IN ({lookup} WHERE household_cohort={quote(cohort)})"
+
+
+def file_checksum(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def export_rows(connection, sql, path, root):
+    connection.execute(f"COPY ({sql}) TO {quote(path)} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 1)")
+    rows = connection.execute(f"SELECT count(*) FROM read_parquet({quote(path)})").fetchone()[0]
+    return {"path": str(path.relative_to(root)), "rows": rows,
+            "sha256": file_checksum(path)}
+
+
+def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=None,
+         days=3, seed=17, mutation_cohort="all", mutate_source=True, expected_initial_rows=None):
+    if mode not in MODES:
+        raise ValueError("unknown mutation mode")
+    if not mutate_source and mode not in ("insertion", "repeated_insertions"):
+        raise ValueError("read-only planning requires an insert-only mode")
+    if type(days) is not int or days < 1:
+        raise ValueError("days must be a positive integer")
+    if type(seed) is not int:
+        raise ValueError("mutation seed must be an integer")
+    if mutation_cohort not in ("all", "hot", "cold"):
+        raise ValueError("mutation cohort must be all, hot or cold")
+    initial_width = bucket_width(initial_pct)
+    default = default_percentages(mode)
+    steps = [dict(default) for _ in range(days if mode == "days" else 2)] if steps is None else steps
+    arrival = mode == "days" or (mode in ARRIVAL_MODES and any(percentage(step.get("insert_pct", 0)) for step in steps))
+    reuse_initial_pool = not arrival and initial_width == SCORE_MODULUS
+    if expected_initial_rows is not None and (not reuse_initial_pool or set(expected_initial_rows) != set(sources())):
+        raise ValueError("deferred identity validation requires a complete initial snapshot")
+    if mode == "days" and len(steps) != days:
+        raise ValueError("days mode requires one step per day")
+    for step in steps:
+        if set(step) - set(default):
+            raise ValueError("unknown batch percentage field")
+        if any(key not in step for key in default):
+            raise ValueError("each batch must specify insert, update and delete percentages")
+        insert, update, delete = [percentage(step[key]) for key in default]
+        if update + delete > 100:
+            raise ValueError("update and delete percentages must sum to at most 100")
+        if mode in ("insertion", "repeated_insertions") and (update or delete):
+            raise ValueError("insert modes cannot update or delete; use mixed")
+        if mode == "updates" and (insert or delete):
+            raise ValueError("updates mode cannot insert or delete; use mixed")
+        if mode == "deletes" and (insert or update):
+            raise ValueError("deletes mode cannot insert or update; use mixed")
+        if mode == "days" and insert:
+            raise ValueError("daily arrival sizes follow arrival dates; insert percentage must be zero")
+    directory = Path(directory)
+    if directory.exists():
+        raise ValueError("plan output must be a new directory")
+    configuration = json.loads(connection.execute("SELECT configuration FROM xt_run").fetchone()[0])
+    report = date.fromisoformat(configuration["report_date"])
+    start = report - timedelta(days=days - 1)
+    settings = {"mode": mode, "initial_pct": str(initial_pct), "steps": steps, "days": days,
+                "seed": seed, "mutation_cohort": mutation_cohort, "clock": "fixed_report_date",
+                "insert_semantics": ("daily_arrival_slices_with_original_physical_ids" if mode == "days"
+                                     else "arrival_time_slices_with_original_physical_ids" if arrival
+                                     else "source_pool_copies_with_fresh_physical_ids"),
+                "physical_insert_identity": ("original_source_row_id" if arrival else
+                                             "md5(insert:source_dataset_id:mutation_seed:batch:original_source_row_id)"),
+                "repeat_selection": "same_source_selection_each_round" if mode == "repeated_insertions" else "seeded_per_batch"}
+    if mode == "updates":
+        settings["update_selection"] = "consecutive_seeded_buckets"
+    timeline = list(ARRIVALS) if arrival else []
+    pools = {}
+    for table in sources():
+        if table in timeline or (table in EVENT_TABLES and not reuse_initial_pool):
+            kind = "TABLE" if mutate_source else "VIEW"
+            connection.execute(f"CREATE TEMP {kind} pool_{table} AS SELECT * FROM {table}")
+            pools[table] = f"pool_{table}"
+    bounds = []
+    if arrival:
+        if mode == "days":
+            midnight = lambda day: datetime.combine(day, datetime.min.time())
+            bounds = [midnight(start + timedelta(days=k)) for k in range(days)] + [True]
+        else:
+            cumulative = [Decimal(percentage(initial_pct))]
+            for step in steps:
+                cumulative.append(cumulative[-1] + percentage(step["insert_pct"]))
+            bounds = arrival_cutoffs(connection, pools, configuration, [value / cumulative[-1] for value in cumulative])
+        settings["arrival"] = {"cutoffs": [None if b is None else "end" if b is True else b.isoformat() for b in bounds],
+                               "shares": "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals"
+                                         if mode != "days" else "midnight of each released arrival day",
+                               "expressions": ARRIVALS, "version_keys": VERSION_KEYS,
+                               "version_retirement": SCD_RETIREMENT}
+    identity = {"mutation_version": 2, "source_configuration": configuration, "settings": settings,
+                "update_assignments": UPDATES}
+    manifest = {**identity, "workload": "extended-tpcds",
+                "plan_id": hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:16],
+                "schemas": {name: {"_source_row_id": "VARCHAR", **columns} for name, columns in sources().items()},
+                "initial": {}, "batches": []}
+    directory.mkdir(parents=True)
+    (directory / "initial").mkdir()
+
+    def arrival_of(table, alias="p"):
+        # Only the mutation cohort arrives later; other households are loaded
+        # upfront with their final state.
+        expression = ARRIVALS[table]
+        cohort = cohort_predicate(table, mutation_cohort)
+        if cohort == "TRUE":
+            return expression
+        return f"CASE WHEN coalesce(({cohort}), FALSE) THEN {expression} END"
+
+    # Versions of keys that change after the initial cutoff, with the arrival
+    # of their successor (the time they stop being current).
+    for table in timeline:
+        if table in VERSION_KEYS:
+            key, pool = VERSION_KEYS[table], pools[table]
+            connection.execute(f"""CREATE OR REPLACE TEMP TABLE late_{table} AS
+                SELECT _source_row_id, _arrival,
+                       lead(_arrival) OVER (PARTITION BY _key ORDER BY _arrival, _source_row_id) AS _retired
+                FROM (SELECT _source_row_id, {key} AS _key, {arrival_of(table)} AS _arrival FROM {pool}
+                      WHERE {key} IN (SELECT {key} FROM {pool} WHERE NOT {arrived(arrival_of(table), bounds[0])}))""")
+
+    def snapshot(table, lower, upper):
+        """Rows arriving in (lower, upper], with is_current as of ``upper``."""
+        pool = pools[table]
+        selected = arrived(arrival_of(table), upper)
+        if lower is not False:
+            selected += f" AND NOT {arrived(arrival_of(table), lower)}"
+        if table not in VERSION_KEYS:
+            return f"SELECT * FROM {pool} p WHERE {selected}"
+        return (f"SELECT p.* REPLACE (CASE WHEN l._source_row_id IS NULL THEN p.is_current ELSE {current_at('l._retired', upper)} END AS is_current) "
+                f"FROM {pool} p LEFT JOIN late_{table} l ON l._source_row_id = p._source_row_id WHERE {selected}")
+
+    # A full initial selection needs only the score's NULL behavior, not hashing.
+    initial_filter = ("_source_row_id IS NOT NULL" if initial_width == SCORE_MODULUS
+                      else f"{score(seed, 1)} < {initial_width}")
+    for table in sources():
+        if table in timeline:
+            sql = snapshot(table, False, bounds[0])
+        elif table in EVENT_TABLES and not arrival:
+            sql = f"SELECT * FROM {pools.get(table, table)} WHERE {initial_filter}"
+        else:
+            sql = f"SELECT * FROM {table}"
+        if mutate_source and sql != f"SELECT * FROM {table}":
+            connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS {sql}")
+            connection.execute(f"DELETE FROM {table}")
+            connection.execute(f"INSERT INTO {table} SELECT * FROM changes")
+            sql = f"SELECT * FROM {table}"
+        manifest["initial"][table] = export_rows(connection, sql, directory / "initial" / f"{table}.parquet", directory)
+        if expected_initial_rows is not None:
+            path = directory / manifest["initial"][table]["path"]
+            total, unique = key_counts(connection, f"SELECT _source_row_id::UUID AS key FROM read_parquet({quote(path)})")
+            if total != unique:
+                raise ValueError(f"duplicate physical identities in {table}")
+            if total != expected_initial_rows[table]:
+                raise ValueError(f"incomplete initial snapshot for {table}")
+    # Full initial images are the immutable source pool, even when later updates
+    # mutate working tables.
+    if reuse_initial_pool:
+        for table in EVENT_TABLES:
+            path = directory / manifest["initial"][table]["path"]
+            connection.execute(f"CREATE TEMP VIEW pool_{table} AS SELECT * FROM read_parquet({quote(path)})")
+            pools[table] = f"pool_{table}"
+    row_counts = {table: image["rows"] for table, image in manifest["initial"].items()}
+    update_total = Decimal(0)
+    for number, step in enumerate(steps, 2):
+        batch_path = directory / f"batch{number}"
+        batch_path.mkdir()
+        summary = {"number": number, "percentages": step,
+                   "arrival_date": str(start + timedelta(days=number - 2)) if mode == "days" else None,
+                   "operations": []}
+        if arrival:
+            lower, upper = bounds[number - 2], bounds[number - 1]
+            summary["arrival_window"] = [None if b is None else "end" if b is True else b.isoformat() for b in (lower, upper)]
+        update_width = bucket_width(step["update_pct"])
+        update_score = score(seed, number)
+        if mode == "updates":
+            # Cut one seeded cycle at cumulative percentage boundaries.
+            # Equal cumulative percentages select the same logical updates,
+            # even when split at different batch boundaries or across a wrap.
+            start_bucket = bucket_boundary(update_total)
+            update_total += percentage(step["update_pct"])
+            update_width = bucket_boundary(update_total) - start_bucket
+            offset = start_bucket % SCORE_MODULUS
+            update_score = f"(({score(seed, 2)} + {SCORE_MODULUS - offset}) % {SCORE_MODULUS})"
+        delete_width = min(bucket_width(step["delete_pct"]), SCORE_MODULUS - update_width)
+        for table, assignments in UPDATES.items():
+            predicate = cohort_predicate(table, mutation_cohort)
+            if table in VERSION_KEYS:
+                predicate += " AND is_current"
+            for operation, lower_bucket, upper_bucket in [("update", 0, update_width), ("delete", update_width, update_width + delete_width)]:
+                if lower_bucket == upper_bucket:
+                    continue
+                # Plan both disjoint buckets against existing physical keys.
+                selected = f"({predicate}) AND {update_score} >= {lower_bucket} AND {update_score} < {upper_bucket}"
+                connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS SELECT * FROM {table} WHERE {selected}")
+                before = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.{operation}.before.parquet", directory)
+                if operation == "delete":
+                    connection.execute(f"DELETE FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
+                    after = None
+                else:
+                    connection.execute(f"UPDATE {table} SET {assignments} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
+                    after = export_rows(connection, f"SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)", batch_path / f"{table}.{operation}.after.parquet", directory)
+                summary["operations"].append({"table": table, "kind": operation, "before": before, "after": after})
+        if arrival:
+            # Retire the versions whose successor arrives in this slice, then
+            # insert every arrival with its original physical ID.
+            for table in timeline:
+                if table not in VERSION_KEYS:
+                    continue
+                retiring = (f"SELECT _source_row_id FROM late_{table} WHERE {arrived('_arrival', lower)} "
+                            f"AND _retired IS NOT NULL AND NOT {current_at('_retired', upper)} AND {current_at('_retired', lower)}")
+                current = (f"SELECT * FROM {table} WHERE is_current AND _source_row_id IN ({retiring})" if mutate_source else
+                           f"SELECT * REPLACE (TRUE AS is_current) FROM {pools[table]} WHERE _source_row_id IN ({retiring})")
+                connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS {current}")
+                if not connection.execute("SELECT count(*) FROM changes").fetchone()[0]:
+                    continue
+                before = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.version.before.parquet", directory)
+                after = export_rows(connection, "SELECT * REPLACE (FALSE AS is_current) FROM changes",
+                                    batch_path / f"{table}.version.after.parquet", directory)
+                if mutate_source:
+                    connection.execute(f"UPDATE {table} SET {SCD_RETIREMENT} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
+                summary["operations"].append({"table": table, "kind": "update", "before": before, "after": after,
+                                              "assignment": SCD_RETIREMENT})
+            for table in timeline:
+                connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS {snapshot(table, lower, upper)}")
+                if not connection.execute("SELECT count(*) FROM changes").fetchone()[0]:
+                    continue
+                after = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.insert.after.parquet", directory)
+                if mutate_source:
+                    connection.execute(f"INSERT INTO {table} SELECT * FROM changes")
+                row_counts[table] += after["rows"]
+                summary["operations"].append({"table": table, "kind": "insert", "before": None, "after": after})
+        else:
+            insert_width = bucket_width(step["insert_pct"])
+            for table in EVENT_TABLES if insert_width else ():
+                selection_batch = 2 if mode == "repeated_insertions" else number
+                selected = f"{score(seed, selection_batch)} < {insert_width}"
+                # IDs depend on this arrival, not on future schedule length.
+                identity_prefix = f"insert:{configuration['dataset_id']}:{seed}:{number}"
+                sql = (f"SELECT md5({quote(identity_prefix)} || ':' || _source_row_id) AS _source_row_id, * EXCLUDE(_source_row_id) "
+                       f"FROM {pools[table]} WHERE {selected} AND {cohort_predicate(table, mutation_cohort)}")
+                if mutate_source:
+                    connection.execute("CREATE OR REPLACE TEMP TABLE changes AS " + sql)
+                    sql = "SELECT * FROM changes"
+                after = export_rows(connection, sql, batch_path / f"{table}.insert.after.parquet", directory)
+                if mutate_source:
+                    connection.execute(f"INSERT INTO {table} SELECT * FROM changes")
+                row_counts[table] += after["rows"]
+                summary["operations"].append({"table": table, "kind": "insert", "before": None, "after": after})
+        summary["source_rows"] = ({table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in sources()}
+                                  if mutate_source else dict(row_counts))
+        manifest["batches"].append(summary)
+    for table in timeline:
+        if table in VERSION_KEYS:
+            connection.execute(f"DROP TABLE late_{table}")
+    connection.execute("DROP TABLE IF EXISTS changes")
+    (directory / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+    return manifest
+
+
+def load_initial(connection, manifest, directory):
+    if set(manifest["initial"]) != set(sources()):
+        raise ValueError("initial snapshot must contain all extension sources")
+    connection.execute("BEGIN")
+    try:
+        for table, image in manifest["initial"].items():
+            path = Path(directory) / image["path"]
+            if file_checksum(path) != image["sha256"]:
+                raise ValueError(f"initial image checksum mismatch: {path.name}")
+            connection.execute(f"CREATE TABLE {table} AS SELECT * FROM read_parquet({quote(path)})")
+        connection.execute("CREATE TABLE xt_run(configuration JSON)")
+        connection.execute("INSERT INTO xt_run VALUES (?)", [json.dumps(manifest["source_configuration"])])
+        connection.execute("CREATE TABLE xt_applied_batch(number INTEGER, plan_id VARCHAR)")
+        connection.execute("INSERT INTO xt_applied_batch VALUES (1, ?)", [manifest["plan_id"]])
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+
+
+def apply_batch(connection, manifest, directory, batch):
+    """Apply explicit row images atomically; reject replay or out-of-order batches."""
+    current, plan_id = connection.execute("SELECT number,plan_id FROM xt_applied_batch").fetchone()
+    if manifest["plan_id"] != plan_id:
+        raise ValueError("mutation plan does not match the loaded initial snapshot")
+    if batch["number"] != current + 1:
+        raise ValueError("batches must be applied once, in order")
+    connection.execute("BEGIN")
+    try:
+        for operation in batch["operations"]:
+            table = operation["table"]
+            if table not in sources():
+                raise ValueError("unknown source in mutation batch")
+            for kind in ("before", "after"):
+                image = operation[kind]
+                if image is not None:
+                    path = Path(directory) / image["path"]
+                    if file_checksum(path) != image["sha256"]:
+                        raise ValueError(f"mutation image checksum mismatch: {path.name}")
+            if operation["before"] is not None:
+                before_path = Path(directory) / operation["before"]["path"]
+                # Compare complete before-images, not just keys. Missing rows,
+                # duplicate IDs and payload drift must fail before state changes.
+                connection.execute(f"CREATE OR REPLACE TEMP TABLE expected_before AS SELECT * FROM read_parquet({quote(before_path)})")
+                mismatch = connection.execute(f"SELECT count(*) FROM ((SELECT * FROM expected_before EXCEPT ALL SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM expected_before)) UNION ALL (SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM expected_before) EXCEPT ALL SELECT * FROM expected_before))").fetchone()[0]
+                if mismatch:
+                    raise ValueError(f"before-image mismatch in {table}")
+                if operation["kind"] == "delete":
+                    connection.execute(f"DELETE FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM expected_before)")
+            if operation["after"] is not None:
+                after_path = Path(directory) / operation["after"]["path"]
+                if operation["kind"] == "update":
+                    assignments = ", ".join(f"{column}=a.{column}" for column in sources()[table])
+                    connection.execute(f"UPDATE {table} SET {assignments} FROM read_parquet({quote(after_path)}) a WHERE {table}._source_row_id=a._source_row_id")
+                else:
+                    connection.execute(f"INSERT INTO {table} SELECT * FROM read_parquet({quote(after_path)})")
+                duplicate = connection.execute(f"SELECT count(*)-count(DISTINCT _source_row_id) FROM {table}").fetchone()[0]
+                if duplicate:
+                    raise ValueError(f"duplicate physical source keys in {table}")
+        connection.execute("UPDATE xt_applied_batch SET number=?", [batch["number"]])
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", type=Path, required=True, help="generated extension database, read-only")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--mode", choices=MODES, default="insertion")
+    parser.add_argument("--batches", type=int, default=3, help="including initial construction; days mode uses --days")
+    parser.add_argument("--days", type=int, default=3)
+    parser.add_argument("--initial-pct", default="100")
+    parser.add_argument("--insert-pct")
+    parser.add_argument("--update-pct")
+    parser.add_argument("--delete-pct")
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--mutation-cohort", choices=["all", "hot", "cold"], default="all")
+    parser.add_argument("--experiment", type=Path, help="one ivm-bench experiment object with batch_N percentages")
+    args = parser.parse_args()
+    if not args.database.is_file() or args.batches < 1:
+        parser.error("input database must exist and batches must be positive")
+    defaults = default_percentages(args.mode)
+    step = {key: getattr(args, key) if getattr(args, key) is not None else value for key, value in defaults.items()}
+    steps = [dict(step) for _ in range(args.days if args.mode == "days" else args.batches - 1)]
+    initial_pct = args.initial_pct
+    if args.experiment:
+        experiment = json.loads(args.experiment.read_text())
+        if "experiments" in experiment:
+            if len(experiment["experiments"]) != 1:
+                parser.error("choose one experiment per mutation plan")
+            experiment = experiment["experiments"][0]
+        initial_pct = experiment.get("batch_1_pct", experiment.get("batch_1_insert_pct", initial_pct))
+        for number, batch in enumerate(steps, 2):
+            for key in defaults:
+                canonical = f"batch_{number}_pct" if key == "insert_pct" else f"batch_{number}_{key}"
+                batch[key] = experiment.get(canonical, experiment.get(f"batch_{number}_{key}", batch[key]))
+    with duckdb.connect() as connection:
+        connection.execute("ATTACH " + quote(args.database.resolve()) + " AS raw (READ_ONLY)")
+        for table in [*sources(), *COHORT_TABLES]:
+            connection.execute(f"CREATE TABLE {table} AS SELECT * FROM raw.main.{table}")
+        if args.experiment and "scale_factor" in experiment:
+            config = json.loads(connection.execute("SELECT configuration FROM xt_run").fetchone()[0])
+            if config.get("base_scale_factor") is not None and float(experiment["scale_factor"]) != config["base_scale_factor"]:
+                parser.error("experiment scale factor differs from the generated input")
+        manifest = plan(connection, args.output_dir, mode=args.mode, initial_pct=initial_pct,
+                        steps=steps, days=args.days, seed=args.seed, mutation_cohort=args.mutation_cohort)
+    print(json.dumps({"plan_id": manifest["plan_id"], "mode": args.mode, "batches": len(manifest["batches"]) + 1,
+                      "manifest": str(args.output_dir / "manifest.json")}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

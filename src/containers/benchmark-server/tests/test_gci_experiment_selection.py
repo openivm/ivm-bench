@@ -242,6 +242,8 @@ class PresetCoverageTest(unittest.TestCase):
         ci = yaml.load((WORKFLOWS / "ci.yaml").read_text(), Loader=yaml.BaseLoader)
         for trigger in ("workflow_dispatch", "workflow_call"):
             self.assertNotIn("runner", ci["on"][trigger]["inputs"])
+        self.assertNotIn("runner_label", ci["on"]["workflow_call"]["inputs"])
+        self.assertEqual(ci["on"]["workflow_dispatch"]["inputs"]["runner_label"]["default"], "")
         self.assertEqual(ci["jobs"]["benchmark"]["runs-on"], [
             "self-hosted", "Linux", "X64", "ivm-bench-azure",
             "${{ inputs.runner_label || 'ivm-bench-azure' }}",
