@@ -1,0 +1,54 @@
+{
+  "_design_notes": [
+    "Bench-only SF100 recipe. Harness 12e9545ab95bab4ce591bcf718b7a63782e5ff8b (#84 8d7bc03 + #135 temp-view patch + Fabric instrumentation); builder pinned to openivm-spark #182 79b3dc3d72e43e99b8b3971614d2539403b053ce and its spark-ext/dev/pins.env (native 25f0758369c9e7ead1a18e36fad6fa0aa358349f)."
+  ],
+  "baseline": {
+    "workload": "ivm-ds",
+    "scale_factor": 100,
+    "engines": [
+      "spark",
+      "spark-openivm"
+    ],
+    "schedule": "serial",
+    "parallel": false,
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "batch_2_update_pct": "0",
+    "batch_2_delete_pct": "0",
+    "batch_3_update_pct": "0",
+    "batch_3_delete_pct": "0",
+    "ivm_ds": {
+      "mode": "insertion",
+      "report_date": "2002-12-31",
+      "history_months": 12,
+      "batches": 3,
+      "statement_timeout_s": 3600,
+      "fallback_policy": "strict",
+      "validation_timeout_s": 14400
+    },
+    "feature_flags": {
+      "allow_engine_failures": false,
+      "openivm_validate": true,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": false,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true,
+      "extended_spark_profile": false,
+      "storage_metrics": false,
+      "spark_metrics_capture": false,
+      "preserve_raw": true
+    },
+    "spark_tunables": {
+      "shuffle_partitions": 64,
+      "dbt_threads": 8,
+      "refresh_adaptive_broadcast": false
+    }
+  },
+  "experiments": [
+    {
+      "label": "Local Spark IVM-DS SF100: candidate vs full recompute, 8 ready models, shuffle 64, validation ON"
+    }
+  ]
+}
