@@ -729,7 +729,7 @@ def parse_event_log(lines_by_file) -> dict:
                         metrics[metric] = acc.get("Value")
                 parsed["stages"].append({
                     "stageId": info.get("Stage ID"), "attemptId": info.get("Stage Attempt ID"),
-                    "name": str(info.get("Stage Name", ""))[:200], "numTasks": info.get("Number of Tasks"),
+                    "numTasks": info.get("Number of Tasks"),
                     "submission_ms": info.get("Submission Time"), "completion_ms": info.get("Completion Time"),
                     "failed": bool(info.get("Failure Reason")), "metrics": metrics})
                 seen(info.get("Completion Time"))
@@ -1203,28 +1203,117 @@ FINAL_CAPTURE_WAIT_S = int(os.environ.get("FABRIC_FINAL_CAPTURE_WAIT_S", "600"))
 _ENDED_SESSION_STATES = frozenset({"Succeeded", "Cancelled", "Failed", "Dead", "Killed", "Stopped"})
 
 
-def _batch_snapshot(path: Path, application: str) -> Tuple[Optional[Dict[str, list]], List[dict]]:
-    """REST SQL/job IDs a batch saved for ``application``, or the reason they cannot be used."""
+def _read_batch_snapshot(path: Path) -> dict:
+    """What one batch's REST snapshot saved: its applications, Livy sessions, SQL/job
+    IDs per application and whether its own export reported failures."""
     if not path.exists():
-        return None, [{"reason": "batch_rest_snapshot_missing"}]
-    ids: Dict[str, list] = {"sql": [], "jobs": []}
-    apps = set()
+        return {"problem": "batch_rest_snapshot_missing"}
+    snapshot = {"apps": set(), "livy_ids": set(), "ids": {}}
     try:
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             for line in handle:
                 row = json.loads(line)
-                apps.add(row.get("application"))
-                if row.get("application") == application and row.get("kind") in ids:
-                    data = row.get("data") or {}
-                    ids[row["kind"]].append({k: data.get(k) for k in ("id", "jobId")})
+                data = row.get("data") or {}
+                snapshot["apps"].add(row.get("application"))
+                if row.get("kind") == "sessions":
+                    snapshot["livy_ids"].add(data.get("livyId"))
+                elif row.get("kind") in ("sql", "jobs"):
+                    snapshot["ids"].setdefault(row.get("application"), {"sql": [], "jobs": []})[row["kind"]].append(
+                        {k: data.get(k) for k in ("id", "jobId")})
+        summary = json.loads(path.with_name(f"{path.name.removesuffix('.jsonl.gz')}-summary.json").read_text())
     except (OSError, ValueError, EOFError) as error:
-        return None, [{"reason": "batch_rest_snapshot_unreadable", "error": type(error).__name__}]
+        return {"problem": "batch_rest_snapshot_unreadable", "error": type(error).__name__}
+    snapshot["failed"] = bool(summary.get("failures")) or not isinstance(summary.get("counts"), dict)
+    return snapshot
+
+
+def _batch_snapshot(snapshot: dict, application: str) -> Tuple[Optional[Dict[str, list]], List[dict]]:
+    """REST SQL/job IDs a batch saved for ``application``, or the reasons they cannot be used.
+    A snapshot proves nothing unless its export succeeded and it holds comparable IDs."""
+    if "problem" in snapshot:
+        return None, [{k: v for k, v in (("reason", snapshot["problem"]), ("error", snapshot.get("error"))) if v}]
     problems = []
-    if application not in apps:
+    if snapshot["failed"]:
+        problems.append({"reason": "batch_rest_snapshot_failed"})
+    if application not in snapshot["apps"]:
         problems.append({"reason": "batch_application_differs"})
-    elif len(apps) > 1:
-        problems.append({"reason": "batch_multiple_applications", "count": len(apps)})
+    elif len(snapshot["apps"]) > 1:
+        problems.append({"reason": "batch_multiple_applications", "count": len(snapshot["apps"])})
+    ids = snapshot["ids"].get(application, {"sql": [], "jobs": []})
+    for kind, key in (("sql", "id"), ("jobs", "jobId")):
+        if not any(isinstance(row.get(key), int) for row in ids[kind]):
+            problems.append({"reason": f"batch_rest_snapshot_no_{kind}_ids"})
     return ids, problems
+
+
+OWNERSHIP_SLACK_MS = int(os.environ.get("FABRIC_OWNERSHIP_SLACK_MS", "300000"))
+
+
+def _token_principal(headers: Dict[str, str]) -> Optional[str]:
+    """The ``oid`` claim of our own bearer token (read locally, never logged)."""
+    import base64
+    try:
+        payload = headers.get("Authorization", "").split(" ", 1)[1].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError, TypeError):
+        return None
+    oid = claims.get("oid")
+    return oid.lower() if isinstance(oid, str) else None
+
+
+def _session_not_ours(engine: str, livy_id: str, session: dict, session_file: Path,
+                      snapshots: Dict[int, dict], headers: Dict[str, str]) -> Optional[str]:
+    """Why a listed session cannot be shown to be one this run created, or None.
+
+    The harness reuses Livy sessions (``reuse_session``), so a session-file match is
+    not enough: the session must sit on this run's own fresh compute lakehouse, be
+    submitted by our principal after the run started, and be the session and
+    application every saved batch snapshot recorded."""
+    resolved = _load_resolved()
+    lakehouse_id = str(resolved.get("lakehouse_id") or "")
+    name = f"{BASE_NAME}_{RUN_ID}"
+    if not RUN_ID or resolved.get("run_id") != RUN_ID or resolved.get("lakehouse_name") != name:
+        return "run_identity"
+    if resolved.get("fresh_compute") is not True or not lakehouse_id or \
+            lakehouse_id == str(resolved.get("cache_lakehouse_id") or ""):
+        return "compute_lakehouse"
+    if bool(resolved.get("openivm")) != (engine == "fabric-openivm-jvm-35"):
+        return "engine"
+    run_us = _run_ts_us(name, BASE_NAME)
+    if run_us is None:
+        return "run_identity"
+    started_ms = run_us / 1000 - OWNERSHIP_SLACK_MS
+    if (session.get("item") or {}).get("itemId") != lakehouse_id:
+        return "session_item"
+    submitted = _iso_ms(session.get("submittedDateTime"))
+    if submitted is None or submitted < started_ms:
+        return "session_predates_run"
+    try:
+        if session_file.stat().st_mtime * 1000 < started_ms:
+            return "session_file_predates_run"
+    except OSError:
+        return "session_file"
+    ours = _token_principal(headers)
+    submitter = str((session.get("submitter") or {}).get("id") or "").lower()
+    if not ours or submitter != ours:
+        return "submitter"
+    saved = [s for s in snapshots.values() if "problem" not in s]
+    if not saved:
+        return "saved_application"
+    app_id = session.get("sparkApplicationId")
+    if any(s["apps"] != {app_id} or s["livy_ids"] != {livy_id} for s in saved):
+        return "saved_application"
+    return None
+
+
+def _iso_ms(value) -> Optional[float]:
+    from datetime import datetime
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
+    except ValueError:
+        return None
 
 
 def capture_final_spark_history(engine: str, batches: List[dict], stats_dir: Path = Path("/data/stats"),
@@ -1273,6 +1362,12 @@ def capture_final_spark_history(engine: str, batches: List[dict], stats_dir: Pat
     if len(owned) != 1 or not owned[0].get("sparkApplicationId"):
         return finish("session_ownership_unproven", detail="monitoring", matches=len(owned))
     app_id = owned[0]["sparkApplicationId"]
+    snapshots = {batch.get("batch_num"): _read_batch_snapshot(
+        stats_dir / f"fabric-spark-history-batch{batch.get('batch_num')}.jsonl.gz") for batch in batches}
+    # Checked before anything is stopped: a reused or foreign session is never closed.
+    not_ours = _session_not_ours(engine, livy_id, owned[0], session_file, snapshots, headers)
+    if not_ours:
+        return finish("session_ownership_unproven", detail=not_ours)
     result["application_identified"] = True
     base = f"{monitoring}/{livy_id}/applications/{app_id}"
 
@@ -1340,17 +1435,31 @@ def capture_final_spark_history(engine: str, batches: List[dict], stats_dir: Pat
         output.with_suffix(".tmp").replace(output)
     for batch in batches:
         number = batch.get("batch_num")
-        rest, snapshot_gaps = _batch_snapshot(stats_dir / f"fabric-spark-history-batch{number}.jsonl.gz", app_id)
+        rest, snapshot_gaps = _batch_snapshot(snapshots[number], app_id)
+        evidence_gaps = _caller_evidence_gaps(batch)
+        gaps = unavailable + snapshot_gaps + evidence_gaps
         coverage = _eventlog_coverage(
             [app_id], {app_id: parsed} if parsed is not None else {},
-            {app_id: unavailable + snapshot_gaps} if unavailable or snapshot_gaps else {},
+            {app_id: gaps} if gaps else {},
             batch.get("window_start_ms"), batch.get("window_end_ms"), {app_id: rest} if rest else None,
             batch.get("models"), {app_id: attempt})
         coverage["caller_evidence"] = batch.get("caller_evidence", "unspecified")
         result["batches"][str(number)] = coverage
-    if all(c["status"] == "ok" for c in result["batches"].values()):
+    if not result["problems"] and all(c["status"] == "ok" for c in result["batches"].values()):
         result["status"] = "ok"
     return finish()
+
+
+def _caller_evidence_gaps(batch: dict) -> List[dict]:
+    """IVM-DS must send each timed model's maintenance spans; a bare model name is
+    never accepted as one. TPC-DI sends names, its only per-model evidence."""
+    evidence, models = batch.get("caller_evidence"), batch.get("models") or []
+    if evidence == "maintenance_spans":
+        bare = sum(1 for m in models if not isinstance(m, dict) or not isinstance(m.get("statements"), list))
+        return [{"reason": "caller_spans_required", "count": bare}] if bare else []
+    if evidence == "model_names":
+        return []
+    return [{"reason": "caller_evidence_unspecified"}]
 
 
 def teardown_run() -> dict:
