@@ -1086,21 +1086,7 @@ def _safe_error(error: BaseException) -> str:
     return f"{type(error).__name__}" + (f" HTTP {status}" if status else "")
 
 
-def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.jsonl.gz"),
-                         window_start_ms: Optional[int] = None,
-                         window_end_ms: Optional[int] = None,
-                         models: Optional[List[str]] = None) -> dict:
-    """Save executed SQL plans and stage metrics before the run's lakehouse is removed.
-
-    ``models`` are the models the caller timed in the window, as names or as
-    ``{name, statements}`` with the caller's maintenance statements (``sql``,
-    ``start_ms``, ``end_ms``); each must have a proven write in the retained event
-    log for the window to count as covered. Statement text is never persisted."""
-    output.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + 420
-    lakehouse = f"{_workspace_base()}/lakehouses/{_compute_lakehouse_id()}/livySessions"
-    headers = _fabric_headers()
-
+def _history_get(deadline: float, headers: Dict[str, str]):
     def get(url, **params):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1108,17 +1094,40 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
         response = _fabric_req("GET", url, headers=headers, params=params, timeout=min(60, remaining), retries=1)
         response.raise_for_status()
         return response.json()
+    return get
 
-    counts = {"sessions": 0, "sql": 0, "jobs": 0, "stages": 0,
-              "eventlog_sql": 0, "eventlog_jobs": 0, "eventlog_stages": 0}
+
+def _list_sessions(lakehouse: str, get) -> List[dict]:
+    continuation = {}
+    sessions = []
+    while True:
+        page = get(lakehouse, **continuation)
+        sessions.extend(page["value"])
+        token = page.get("continuationToken")
+        if not token:
+            return sessions
+        if token == continuation.get("continuationToken"):
+            raise ValueError("Repeated Fabric session continuation token")
+        continuation = {"continuationToken": token}
+
+
+def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.jsonl.gz"),
+                         window_start_ms: Optional[int] = None,
+                         window_end_ms: Optional[int] = None,
+                         models: Optional[List[str]] = None) -> dict:
+    """Save the retained REST view of SQL plans and stage metrics before validation
+    displaces the timed work.
+
+    The REST view keeps only the newest executions, so it never proves coverage on
+    its own; the event log of a running application is not downloadable (HTTP 202),
+    so each batch is reconciled once by ``capture_final_spark_history`` after the
+    session ends. ``models`` is accepted for that later reconciliation's callers."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lakehouse = f"{_workspace_base()}/lakehouses/{_compute_lakehouse_id()}/livySessions"
+    get = _history_get(time.monotonic() + 420, _fabric_headers())
+    counts = {"sessions": 0, "sql": 0, "jobs": 0, "stages": 0}
     failures = []
     rows_by_app: Dict[str, Dict[str, list]] = {}
-    eventlog_apps: List[str] = []
-    eventlog_parsed: Dict[str, dict] = {}
-    eventlog_unavailable: Dict[str, List[dict]] = {}
-    eventlog_attempts: Dict[str, Optional[str]] = {}
-    eventlog_deadline = time.monotonic() + EVENTLOG_DEADLINE_S
-    known_models = {(m if isinstance(m, str) else str(m.get("name", ""))).lower() for m in models or []}
     with gzip.open(output.with_suffix(".tmp"), "wt", encoding="utf-8") as out:
         def write(kind, application, rows):
             for row in rows:
@@ -1128,18 +1137,9 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                 rows_by_app.setdefault(application, {}).setdefault(kind, []).extend(
                     {k: row.get(k) for k in ("id", "jobId", "submissionTime")} for row in rows)
 
-        continuation = {}
         sessions = []
         try:
-            while True:
-                page = get(lakehouse, **continuation)
-                sessions.extend(page["value"])
-                token = page.get("continuationToken")
-                if not token:
-                    break
-                if token == continuation.get("continuationToken"):
-                    raise ValueError("Repeated Fabric session continuation token")
-                continuation = {"continuationToken": token}
+            sessions = _list_sessions(lakehouse, get)
         except (requests.RequestException, ValueError, KeyError, TimeoutError) as error:
             failures.append({"kind": "sessions", "error": _safe_error(error)})
 
@@ -1186,49 +1186,171 @@ def export_spark_history(output: Path = Path("/data/stats/fabric-spark-history.j
                         write(kind, app_id, get(f"{base}/{kind}", **options))
                 except (requests.RequestException, ValueError, KeyError, TimeoutError) as error:
                     failures.append({"kind": kind, "application": app_id, "error": _safe_error(error)})
-            eventlog_apps.append(app_id)
-            attempt, attempt_gaps = _event_log_attempt(base, get)
-            if attempt_gaps:
-                eventlog_unavailable[app_id] = attempt_gaps
-            if attempt is None:
-                continue
-            eventlog_attempts[app_id] = attempt
-            try:
-                with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-                    local = Path(tmp) / "eventlog"
-                    try:
-                        _download_event_log(f"{base}/{attempt}/logs", headers, local, eventlog_deadline)
-                    except EventLogNotReady as error:
-                        eventlog_unavailable.setdefault(app_id, []).append(
-                            {"reason": "eventlog_not_ready", "status": error.status})
-                        continue
-                    except (requests.RequestException, OSError, ValueError, TimeoutError) as error:
-                        eventlog_unavailable.setdefault(app_id, []).append(
-                            {"reason": "eventlog_unavailable", "error": _safe_error(error)})
-                        continue
-                    parsed = _read_event_log(local)
-            except _ARCHIVE_ERRORS as error:
-                eventlog_unavailable.setdefault(app_id, []).append(
-                    {"reason": "eventlog_unreadable_archive", "error": type(error).__name__})
-                continue
-            ordered = lambda rows: sorted(rows.items(), key=lambda item: (not isinstance(item[0], int), item[0] or 0))
-            write("eventlog_sql", app_id, [{"id": i, **_eventlog_row(row, known_models)}
-                                           for i, row in ordered(parsed["sql"])])
-            write("eventlog_jobs", app_id, [{"jobId": i, **row} for i, row in ordered(parsed["jobs"])])
-            write("eventlog_stages", app_id, parsed["stages"])
-            eventlog_parsed[app_id] = parsed
 
     output.with_suffix(".tmp").replace(output)
-    truncated = _history_truncation(rows_by_app, window_start_ms)
-    coverage = _eventlog_coverage(eventlog_apps, eventlog_parsed, eventlog_unavailable,
-                                  window_start_ms, window_end_ms, rows_by_app, models, eventlog_attempts)
-    complete = bool(counts["sql"]) and not failures and coverage["status"] == "ok"
-    summary = {"status": "ok" if complete else "partial",
-               "counts": counts, "failures": failures, "truncated": truncated,
-               "eventlog": coverage, "window_start_ms": window_start_ms, "window_end_ms": window_end_ms}
+    summary = {"status": "partial", "counts": counts, "failures": failures,
+               "truncated": _history_truncation(rows_by_app, window_start_ms),
+               "eventlog": {"status": "deferred", "reason": "eventlog_read_after_session_end"},
+               "window_start_ms": window_start_ms, "window_end_ms": window_end_ms}
     summary_path = output.with_name(f"{output.name.removesuffix('.jsonl.gz')}-summary.json")
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     return summary
+
+
+FABRIC_ENGINES = ("fabric-jvm-35", "fabric-openivm-jvm-35")
+LIVY_RESOURCE = "https://analysis.windows.net/powerbi/api"
+FINAL_CAPTURE_WAIT_S = int(os.environ.get("FABRIC_FINAL_CAPTURE_WAIT_S", "600"))
+_ENDED_SESSION_STATES = frozenset({"Succeeded", "Cancelled", "Failed", "Dead", "Killed", "Stopped"})
+
+
+def _batch_snapshot(path: Path, application: str) -> Tuple[Optional[Dict[str, list]], List[dict]]:
+    """REST SQL/job IDs a batch saved for ``application``, or the reason they cannot be used."""
+    if not path.exists():
+        return None, [{"reason": "batch_rest_snapshot_missing"}]
+    ids: Dict[str, list] = {"sql": [], "jobs": []}
+    apps = set()
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            for line in handle:
+                row = json.loads(line)
+                apps.add(row.get("application"))
+                if row.get("application") == application and row.get("kind") in ids:
+                    data = row.get("data") or {}
+                    ids[row["kind"]].append({k: data.get(k) for k in ("id", "jobId")})
+    except (OSError, ValueError, EOFError) as error:
+        return None, [{"reason": "batch_rest_snapshot_unreadable", "error": type(error).__name__}]
+    problems = []
+    if application not in apps:
+        problems.append({"reason": "batch_application_differs"})
+    elif len(apps) > 1:
+        problems.append({"reason": "batch_multiple_applications", "count": len(apps)})
+    return ids, problems
+
+
+def capture_final_spark_history(engine: str, batches: List[dict], stats_dir: Path = Path("/data/stats"),
+                                session_file: Optional[Path] = None) -> dict:
+    """Once, after every batch and its validation, read the completed event log of
+    this run's own Livy application and reconcile it against each batch.
+
+    The application is ours only when the per-run lakehouse lists exactly one
+    session whose Livy ID is the one dbt wrote to its session file. The session is
+    closed only through the documented Livy API, and only while it is idle; its
+    application must then report a completed attempt before the log is read. Any
+    unproven step leaves the session alone and the result partial."""
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    output = stats_dir / "fabric-spark-history-final.jsonl.gz"
+    summary_path = stats_dir / "fabric-spark-history-final-summary.json"
+    result = {"status": "partial", "engine": engine, "closed_session": False, "problems": [], "batches": {}}
+
+    def finish(reason: Optional[str] = None, **detail):
+        if reason:
+            result["problems"].append({"reason": reason, **detail})
+        summary_path.write_text(json.dumps(result, indent=2) + "\n")
+        return result
+
+    if engine not in FABRIC_ENGINES:
+        return finish("engine_not_fabric")
+    if not batches:
+        return finish("no_batches")
+    session_file = session_file or Path(f"/tmp/{engine}-livy.session-id")
+    try:
+        livy_id = session_file.read_text().strip()
+    except OSError:
+        livy_id = ""
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", livy_id):
+        return finish("session_ownership_unproven", detail="session_file")
+
+    lakehouse_id = _compute_lakehouse_id()
+    monitoring = f"{_workspace_base()}/lakehouses/{lakehouse_id}/livySessions"
+    livy = (f"{FABRIC_API_BASE}/v1/workspaces/{WORKSPACE_ID}/lakehouses/{lakehouse_id}"
+            f"/livyapi/versions/2023-12-01/sessions/{livy_id}")
+    headers = _fabric_headers()
+    get = _history_get(time.monotonic() + FINAL_CAPTURE_WAIT_S + 300, headers)
+    try:
+        owned = [s for s in _list_sessions(monitoring, get) if s.get("livyId") == livy_id]
+    except (requests.RequestException, ValueError, KeyError, TimeoutError) as error:
+        return finish("session_listing_failed", error=_safe_error(error))
+    if len(owned) != 1 or not owned[0].get("sparkApplicationId"):
+        return finish("session_ownership_unproven", detail="monitoring", matches=len(owned))
+    app_id = owned[0]["sparkApplicationId"]
+    result["application_identified"] = True
+    base = f"{monitoring}/{livy_id}/applications/{app_id}"
+
+    if owned[0].get("state") not in _ENDED_SESSION_STATES:
+        livy_headers = {"Authorization": f"Bearer {get_token(LIVY_RESOURCE)}"}
+        try:
+            state = _fabric_req("GET", livy, headers=livy_headers, timeout=60, retries=1)
+            state.raise_for_status()
+            livy_state = str((state.json() or {}).get("state", "")).lower()
+        except (requests.RequestException, ValueError) as error:
+            return finish("session_state_unavailable", error=_safe_error(error))
+        if livy_state != "idle":
+            # A running statement belongs to someone; never stop it.
+            return finish("session_not_idle", state=livy_state if livy_state in (
+                "busy", "starting", "not_started", "shutting_down", "error", "dead", "killed", "success") else "other")
+        try:
+            closed = _fabric_req("DELETE", livy, headers=livy_headers, timeout=120, retries=1)
+        except requests.RequestException as error:
+            return finish("session_close_failed", error=_safe_error(error))
+        if closed.status_code not in (200, 404):
+            return finish("session_close_failed", status=closed.status_code)
+        result["closed_session"] = closed.status_code == 200
+
+    attempt, attempt_gaps, waited = None, [], time.monotonic() + FINAL_CAPTURE_WAIT_S
+    while True:
+        try:
+            attempts = (get(base) or {}).get("attempts") or []
+        except (requests.RequestException, ValueError, AttributeError, TimeoutError) as error:
+            return finish("eventlog_attempt_unavailable", error=_safe_error(error))
+        attempt, attempt_gaps = _event_log_attempt(base, lambda _url: {"attempts": attempts})
+        if attempt is None:
+            result["problems"].extend(attempt_gaps)
+            return finish()
+        latest = next((a for a in attempts if isinstance(a, dict) and str(a.get("attemptId")) == attempt), None)
+        if latest and latest.get("completed") is True:
+            break
+        if time.monotonic() >= waited:
+            return finish("application_not_completed")
+        time.sleep(15)
+
+    parsed, unavailable = None, list(attempt_gaps)
+    with tempfile.TemporaryDirectory(dir=stats_dir) as tmp:
+        local = Path(tmp) / "eventlog"
+        try:
+            _download_event_log(f"{base}/{attempt}/logs", headers, local, time.monotonic() + EVENTLOG_DEADLINE_S)
+        except EventLogNotReady as error:
+            unavailable.append({"reason": "eventlog_not_ready", "status": error.status})
+        except (requests.RequestException, OSError, ValueError, TimeoutError) as error:
+            unavailable.append({"reason": "eventlog_unavailable", "error": _safe_error(error)})
+        else:
+            try:
+                parsed = _read_event_log(local)
+            except _ARCHIVE_ERRORS as error:
+                unavailable.append({"reason": "eventlog_unreadable_archive", "error": type(error).__name__})
+
+    known = {(m if isinstance(m, str) else str(m.get("name", ""))).lower()
+             for batch in batches for m in batch.get("models") or []}
+    if parsed is not None:
+        with gzip.open(output.with_suffix(".tmp"), "wt", encoding="utf-8") as out:
+            for kind, rows in (("eventlog_sql", [{"id": i, **_eventlog_row(r, known)} for i, r in parsed["sql"].items()]),
+                               ("eventlog_jobs", [{"jobId": i, **r} for i, r in parsed["jobs"].items()]),
+                               ("eventlog_stages", parsed["stages"])):
+                for row in rows:
+                    out.write(json.dumps({"kind": kind, "application": app_id, "data": row}) + "\n")
+        output.with_suffix(".tmp").replace(output)
+    for batch in batches:
+        number = batch.get("batch_num")
+        rest, snapshot_gaps = _batch_snapshot(stats_dir / f"fabric-spark-history-batch{number}.jsonl.gz", app_id)
+        coverage = _eventlog_coverage(
+            [app_id], {app_id: parsed} if parsed is not None else {},
+            {app_id: unavailable + snapshot_gaps} if unavailable or snapshot_gaps else {},
+            batch.get("window_start_ms"), batch.get("window_end_ms"), {app_id: rest} if rest else None,
+            batch.get("models"), {app_id: attempt})
+        coverage["caller_evidence"] = batch.get("caller_evidence", "unspecified")
+        result["batches"][str(number)] = coverage
+    if all(c["status"] == "ok" for c in result["batches"].values()):
+        result["status"] = "ok"
+    return finish()
 
 
 def teardown_run() -> dict:

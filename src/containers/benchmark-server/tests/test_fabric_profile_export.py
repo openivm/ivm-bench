@@ -100,24 +100,89 @@ class FabricProfileExportTest(unittest.TestCase):
 
     @patch.dict(os.environ, {"EXTENDED_SPARK_PROFILE": "1"})
     @patch("services.engine_runner.requests.post")
-    def test_history_request_carries_each_timed_models_maintenance_spans(self, post):
-        with tempfile.TemporaryDirectory() as root:
-            runner = self.runner(root)
-            path = Path(root) / "mount/results/100/dbt-server/run-fabric-openivm-jvm-35-batch1.json"
-            path.parent.mkdir(parents=True)
-            create = "CREATE MATERIALIZED VIEW `f` AS SELECT 1"
-            path.write_text(json.dumps({
-                "nodes": [{"name": "f", "resource_type": "model", "status": "success"},
-                          {"name": "g", "resource_type": "model", "status": "error"}],
-                "sql_statements": [
-                    {"phase": "eligibility_preflight", "model_id": "f", "status": "completed",
-                     "sql": "EXPLAIN " + create, "started_at_ms": 100, "duration_s": 1.0},
-                    {"phase": "maintenance", "model_id": "f", "status": "completed", "sql": create,
-                     "started_at_ms": 2000, "duration_s": 1.5}]}))
-            post.return_value = Mock(**{"json.return_value": {"status": "ok"}})
-            runner._export_fabric_spark_history(1)
-        self.assertEqual(post.call_args.kwargs["json"]["models"],
-                         [{"name": "f", "statements": [{"sql": create, "start_ms": 2000, "end_ms": 3500.0}]}])
+    def test_final_capture_sends_each_batchs_bounds_and_the_runs_actual_caller_evidence(self, post):
+        create = "CREATE MATERIALIZED VIEW `f` AS SELECT 1"
+        shapes = {
+            # IVM-DS records each model's maintenance statements.
+            "maintenance_spans": ({"sql_statements": [
+                {"phase": "eligibility_preflight", "model_id": "f", "status": "completed",
+                 "sql": "EXPLAIN " + create, "started_at_ms": 100, "duration_s": 1.0},
+                {"phase": "maintenance", "model_id": "f", "status": "completed", "sql": create,
+                 "started_at_ms": 2000, "duration_s": 1.5}]},
+                [{"name": "f", "statements": [{"sql": create, "start_ms": 2000, "end_ms": 3500.0}]}]),
+            # TPC-DI dbt results (run 50221225534) keep node names and durations only.
+            "model_names": ({}, ["f"]),
+        }
+        for evidence, (fields, models) in shapes.items():
+            with self.subTest(evidence=evidence), tempfile.TemporaryDirectory() as root:
+                runner = self.runner(root)
+                runner._persist_batch_result = Mock()
+                path = Path(root) / "mount/results/100/dbt-server/run-fabric-openivm-jvm-35-batch1.json"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"nodes": [
+                    {"name": "f", "resource_type": "model", "status": "success", "execution_time_s": 1.5},
+                    {"name": "g", "resource_type": "model", "status": "error"},
+                    {"name": "op", "resource_type": "operation", "status": "success"}], **fields}))
+                batch = runner._result.batches[0]
+                batch.status = "completed"
+                batch.extra.update(wall_window_start_ms=10, wall_window_end_ms=20,
+                                   spark_history={"status": "partial", "failures": [], "incomplete": True})
+                runner._result.batches[1].status = "failed"
+                post.return_value = Mock(**{"json.return_value": {
+                    "status": "ok", "batches": {"1": {"status": "ok", "gaps": []}}}})
+                runner._capture_final_fabric_history()
+                self.assertEqual(post.call_args.args[0], "http://dbt/metrics/fabric/spark-history/final")
+                self.assertEqual(post.call_args.kwargs["json"], {"engine": "fabric-openivm-jvm-35", "batches": [
+                    {"batch_num": 1, "window_start_ms": 10, "window_end_ms": 20, "models": models,
+                     "caller_evidence": evidence}]})
+                self.assertFalse(batch.extra["spark_history"]["incomplete"])
+                runner._persist_batch_result.assert_called_once_with(1, batch)
+        post.return_value = Mock(**{"json.return_value": {
+            "status": "partial", "problems": [{"reason": "session_not_idle", "state": "busy"}]}})
+        runner._capture_final_fabric_history()
+        self.assertTrue(batch.extra["spark_history"]["incomplete"])
+        self.assertEqual([g["reason"] for g in batch.extra["spark_history"]["eventlog"]["gaps"]],
+                         ["final_capture_partial", "session_not_idle"])
+
+    def test_final_capture_precedes_every_teardown_and_never_blocks_cleanup(self):
+        from models.config import BenchmarkConfig
+        from services.engine_runner import EngineExecutionError
+
+        for workload in ("standard", "extended-tpcds"):
+            with self.subTest(workload=workload), tempfile.TemporaryDirectory() as root:
+                runner = self.runner(root)
+                runner._config = BenchmarkConfig(scale_factor=100)
+                runner._config.workload = workload
+                runner._config.repo_dir = root
+                runner._parallel = False
+                runner._storage_barrier = None
+                runner._override_file = runner._batch_override_file = None
+                runner._engine_mgr = Mock()
+                runner._compiler_bench_enabled = Mock(return_value=False)
+                order = []
+                for method in ("_batch_loader_init", "_batch_loader_append", "_up_with_retry",
+                               "_resolve_dbt_server_port", "_wait_for_dbt_health", "_start_stats",
+                               "_persist_batch_result", "_stop_stats", "_collect_feldera_debug", "_capture_logs",
+                               "_databricks_enzyme_drop_mvs", "_cleanup_staging", "_capture_delta_stats",
+                               "_fetch_sql_analysis", "_fetch_lineage", "_check_fabric_compute"):
+                    setattr(runner, method, Mock())
+                for method in ("_capture_final_fabric_history", "_cleanup_extended_tpcds", "_fabric_cleanup"):
+                    setattr(runner, method, Mock(side_effect=lambda m=method: order.append(m)))
+                runner._capture_final_fabric_history.side_effect = lambda: (
+                    order.append("_capture_final_fabric_history"), (_ for _ in ()).throw(RuntimeError("capture")))
+                runner._engine_mgr.down.side_effect = lambda **_: order.append("down")
+                failure = EngineExecutionError("batch 2 failed")
+
+                def batch(n):
+                    if n == 2:
+                        raise failure
+                    runner._result.batches[n - 1].status = "completed"
+                runner._run_extended_tpcds_batch = Mock(side_effect=batch)
+                runner._run_batch = Mock(side_effect=batch)
+                result = runner.run()
+                self.assertIn("batch 2 failed", result.error)
+                self.assertEqual(order, ["_capture_final_fabric_history", "_cleanup_extended_tpcds",
+                                         "_fabric_cleanup", "down"])
 
     @patch.dict(os.environ, {"EXTENDED_SPARK_PROFILE": "1"})
     @patch("services.engine_runner.requests.post")
@@ -132,7 +197,8 @@ class FabricProfileExportTest(unittest.TestCase):
         self.assertEqual(extra["error"], "history timed out")
         self.assertTrue(extra["incomplete"])
         post.side_effect = None
-        post.return_value = Mock(**{"json.return_value": {"status": "partial", "counts": {"sql": 0}}})
+        post.return_value = Mock(**{"json.return_value": {"status": "partial", "counts": {"sql": 0},
+                                                          "failures": [{"kind": "sql", "error": "HTTPError"}]}})
         runner._export_fabric_spark_history(2)
         self.assertTrue(runner._result.batches[1].extra["spark_history"]["incomplete"])
         self.assertIn("WARN", runner._emit.call_args.args[0])

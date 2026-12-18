@@ -118,7 +118,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
                 "_capture_delta_stats", "_start_cpu_measurement", "_finish_cpu_measurement",
                 "_ensure_cpu_measurement_status", "_persist_batch_result", "_stop_stats",
                 "_collect_feldera_debug", "_capture_logs", "_databricks_enzyme_drop_mvs",
-                "_export_fabric_spark_history", "_fabric_cleanup", "_cleanup_staging",
+                "_export_fabric_spark_history", "_capture_final_fabric_history", "_fabric_cleanup", "_cleanup_staging",
                 "_save_openivm_ops_chart", "_capture_storage_metrics", "_fetch_sql_analysis", "_fetch_lineage",
             ):
                 setattr(value, method, Mock())
