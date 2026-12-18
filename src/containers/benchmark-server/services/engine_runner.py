@@ -750,10 +750,12 @@ class EngineRunner:
         start = time.monotonic()
         window_start_ms = extra.get("wall_window_start_ms")
         window_end_ms = extra.get("wall_window_end_ms")
+        models = self._timed_models(batch_num) if batch_num is not None else None
         try:
             # The event log download runs after the batch timer, so it may take longer than the REST pages.
             response = requests.post(endpoint, json={"window_start_ms": window_start_ms,
-                                                     "window_end_ms": window_end_ms}, timeout=1800)
+                                                     "window_end_ms": window_end_ms,
+                                                     "models": models}, timeout=1800)
             response.raise_for_status()
             summary = response.json()
         except (requests.RequestException, ValueError) as exc:
@@ -764,6 +766,18 @@ class EngineRunner:
             self._emit(f"[{self._engine.name}] WARN: Spark history incomplete: {summary}")
             return
         self._emit(f"[{self._engine.name}] Spark history export: {summary}")
+
+    def _timed_models(self, batch_num: int) -> Optional[List[str]]:
+        """Models the batch's saved run result reports as built, or None if unreadable."""
+        path = os.path.join(self._config.repo_dir, "mount", "results", str(self._config.scale_factor),
+                            "dbt-server", f"run-{self._engine.name}-batch{batch_num}.json")
+        try:
+            with open(path) as handle:
+                nodes = json.load(handle)["nodes"]
+            return [node["name"] for node in nodes
+                    if node.get("resource_type") == "model" and node.get("status") in ("success", "pass")]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def _fabric_cleanup(self) -> None:
         """End-of-run: tear down this run's compute lakehouse + environment so no

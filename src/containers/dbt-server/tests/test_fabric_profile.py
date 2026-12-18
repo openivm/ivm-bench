@@ -21,38 +21,58 @@ from services import fabric, spark_openivm_profile, spark_openivm_query_log
 
 
 T0 = 1797592579726  # the r2 openivm batch-1 window start
+WINDOW = (T0, T0 + 2525_000)
 
 
-def event_log(sql_ids, *, first_ms=T0 - 60_000, step_ms=1000, start_event=True, end_open=(), parts=1):
-    """A Spark event log: one SQL execution and one job per ID, ``step_ms`` apart."""
-    lines = []
+def event_log(sql_ids, *, first_ms=T0 - 60_000, step_ms=1000, start_event=True, end_open=(), parts=1,
+              app="app", attempt="1", drop=lambda event: False, bad_after=None, trailing_bad=False):
+    """A Spark event log: per ID one Livy statement refreshing model ``m<ID>`` with one SQL
+    execution, job and stage, ``step_ms`` apart. ``drop`` removes chosen events."""
+    events = [{"Event": "SparkListenerLogStart", "Spark Version": "3.5.1"}]
     if start_event:
-        lines.append({"Event": "SparkListenerLogStart", "Spark Version": "3.5.1"})
-        lines.append({"Event": "SparkListenerApplicationStart", "Timestamp": first_ms})
+        events.append({"Event": "SparkListenerApplicationStart", "App ID": app, "App Attempt ID": attempt,
+                       "Timestamp": first_ms})
     for n, i in enumerate(sql_ids):
         at = first_ms + (n + 1) * step_ms
-        lines.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart",
-                      "executionId": i, "time": at, "description": f"model {i}"})
-        lines.append({"Event": "SparkListenerJobStart", "Job ID": i, "Submission Time": at, "Stage IDs": [i],
-                      "Properties": {"spark.sql.execution.id": str(i)}})
-        lines.append({"Event": "SparkListenerStageCompleted", "Stage Info": {
-            "Stage ID": i, "Stage Attempt ID": 0, "Stage Name": "run", "Number of Tasks": 4,
-            "Submission Time": at, "Completion Time": at + 400,
-            "Accumulables": [{"Name": "internal.metrics.executorRunTime", "Value": 900},
-                             {"Name": "unrelated", "Value": 1}]}})
-        lines.append({"Event": "SparkListenerJobEnd", "Job ID": i, "Completion Time": at + 500,
-                      "Job Result": {"Result": "JobSucceeded"}})
+        stage = {"Stage ID": i, "Stage Attempt ID": 0, "Stage Name": "run", "Number of Tasks": 4,
+                 "Submission Time": at, "Completion Time": at + 400,
+                 "Accumulables": [{"Name": "internal.metrics.executorRunTime", "Value": 900},
+                                  {"Name": "unrelated", "Value": 1}]}
+        events += [
+            {"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart", "executionId": i,
+             "time": at, "physicalPlanDescription": "== Physical Plan ==",
+             "description": f"Job group for statement {i}:\nREFRESH MATERIALIZED VIEW `m{i}`"},
+            {"Event": "SparkListenerJobStart", "Job ID": i, "Submission Time": at, "Stage IDs": [i],
+             "Properties": {"spark.sql.execution.id": str(i)}},
+            {"Event": "SparkListenerStageSubmitted", "Stage Info": stage},
+            {"Event": "SparkListenerStageCompleted", "Stage Info": stage},
+            {"Event": "SparkListenerJobEnd", "Job ID": i, "Completion Time": at + 500,
+             "Job Result": {"Result": "JobSucceeded"}},
+        ]
         if i not in end_open:
-            lines.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd",
-                          "executionId": i, "time": at + 500})
-    text = [json.dumps(line) for line in lines]
+            events.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd",
+                           "executionId": i, "time": at + 500})
+    text = [json.dumps(event) for event in events if not drop(event)]
+    if bad_after is not None:
+        text.insert(bad_after, '{"Event": "SparkListenerJobSt')
+    if trailing_bad:
+        text.append('{"Event": "SparkListenerJobSt')
     size = -(-len(text) // parts)
     return {f"eventlog_v2_app/events_{n + 1}_app": "\n".join(text[n * size:(n + 1) * size]) + "\n"
             for n in range(parts)}
 
 
+def timed_models(sql_ids, first_ms=T0 - 60_000, step_ms=1000, window=WINDOW):
+    return [f"m{i}" for n, i in enumerate(sql_ids) if window[0] <= first_ms + (n + 1) * step_ms <= window[1]]
+
+
+def is_stage(event, *, middle):
+    return "Stage Info" in event and event["Stage Info"]["Stage ID"] in middle
+
+
 class FabricSparkHistoryTest(unittest.TestCase):
-    def _export(self, rest_sql, files=None, window=(None, None), download_error=None, rest_jobs=()):
+    def _export(self, rest_sql, files=None, window=WINDOW, models=None, download_error=None, rest_jobs=(),
+                attempts=({"attemptId": "1"},)):
         """REST pages for one session, then its event log zip (``files``) or a download error."""
         self.enterContext(patch("services.fabric._workspace_base", return_value="https://example.invalid/workspace"))
         self.enterContext(patch("services.fabric._compute_lakehouse_id", return_value="lakehouse"))
@@ -60,10 +80,14 @@ class FabricSparkHistoryTest(unittest.TestCase):
         pages = [rest_sql[i:i + 100] for i in range(0, len(rest_sql), 100)]
         if not pages or len(pages[-1]) == 100:
             pages.append([])
-        responses = [{"value": [{"livyId": "session", "sparkApplicationId": "app"}]}, *pages, [],
-                     list(rest_jobs), {"attempts": [{"attemptId": "1"}]}]
+        responses = [Mock(**{"json.return_value": payload}) for payload in (
+            {"value": [{"livyId": "session", "sparkApplicationId": "app"}]}, *pages, [], list(rest_jobs))]
+        if isinstance(attempts, Exception):
+            responses.append(Mock(**{"raise_for_status.side_effect": attempts}))
+        else:
+            responses.append(Mock(**{"json.return_value": {"attempts": list(attempts)}}))
         transport = self.enterContext(patch("services.fabric._fabric_req"))
-        transport.side_effect = [Mock(**{"json.return_value": payload}) for payload in responses]
+        transport.side_effect = responses
         urls = []
 
         def download(url, headers, target, deadline):
@@ -78,7 +102,7 @@ class FabricSparkHistoryTest(unittest.TestCase):
         self.enterContext(patch("services.fabric._download_event_log", side_effect=download))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fabric-spark-history-batch2.jsonl.gz"
-            summary = fabric.export_spark_history(path, *window)
+            summary = fabric.export_spark_history(path, *window, models)
             self.assertEqual(json.loads((Path(tmp) / "fabric-spark-history-batch2-summary.json").read_text()), summary)
             with gzip.open(path, "rt") as f:
                 rows = [json.loads(line) for line in f]
@@ -87,18 +111,19 @@ class FabricSparkHistoryTest(unittest.TestCase):
     def test_event_log_recovers_executions_the_rest_view_evicted(self):
         # r2 openivm batch 1: about 2000 executions, REST kept only the newest 1000 (from ID 1037).
         ids = list(range(2037))
-        window = (T0, T0 + 2525_000)
         from datetime import datetime, timezone
         submitted = lambda i: datetime.fromtimestamp((T0 - 60_000 + (i + 1) * 1200) / 1000, timezone.utc) \
             .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "GMT"
         summary, rows, urls, transport = self._export(
             [{"id": i, "submissionTime": submitted(i)} for i in range(1037, 2037)],
-            event_log(ids, step_ms=1200, parts=3), window)
+            event_log(ids, step_ms=1200, parts=3, trailing_bad=True), models=timed_models(ids, step_ms=1200))
         self.assertEqual([t["reason"] for t in summary["truncated"]], ["starts_after_window"])
         self.assertEqual(summary["status"], "ok", summary)
         self.assertEqual(summary["counts"]["sql"], 1000)
         self.assertEqual(summary["counts"]["eventlog_sql"], 2037)
-        self.assertEqual(summary["eventlog"]["window_sql"], sum(1 for i in ids if T0 - 60_000 + (i + 1) * 1200 >= T0))
+        self.assertEqual(summary["eventlog"]["window_sql"], len(timed_models(ids, step_ms=1200)))
+        self.assertEqual(summary["eventlog"]["detail"]["stages"]["status"], "complete")
+        self.assertEqual(summary["eventlog"]["detail"]["plans"]["status"], "complete")
         self.assertEqual(transport.call_args_list[2].kwargs["params"]["offset"], 100)
         self.assertTrue(urls[0].endswith("/livySessions/session/applications/app/1/logs"))
         stage = next(r["data"] for r in rows if r["kind"] == "eventlog_stages")
@@ -106,34 +131,78 @@ class FabricSparkHistoryTest(unittest.TestCase):
         job = next(r["data"] for r in rows if r["kind"] == "eventlog_jobs")
         self.assertEqual((job["jobId"], job["sql_id"], job["result"]), (0, 0, "JobSucceeded"))
 
-    def test_any_gap_in_the_event_log_keeps_the_history_partial(self):
-        window = (T0, T0 + 100_000)
-        rest = [{"id": i} for i in range(5)]
+    def test_application_started_inside_the_window_is_covered_from_its_start(self):
+        # TPC-DI batch 1 opens its Livy session inside the timed window.
+        ids = range(300)
+        summary, *_ = self._export([], event_log(ids, first_ms=T0 + 30_000),
+                                   models=timed_models(ids, first_ms=T0 + 30_000))
+        self.assertEqual(summary["eventlog"]["status"], "ok", summary["eventlog"])
+        self.assertEqual(summary["eventlog"]["started_in_window"], ["app"])
+
+    def test_false_complete_histories_stay_partial(self):
+        ids = range(300)
+        models = timed_models(ids)
         cases = {
-            "eventlog_missing_start": dict(files=event_log(range(1265, 1400), start_event=False)),
-            "eventlog_starts_after_window": dict(files=event_log(range(200), first_ms=T0 + 10_000)),
-            "eventlog_behind_rest_sql": dict(files=event_log(range(300)), rest=[{"id": i} for i in range(300, 310)]),
-            "sql_ids_missing": dict(files=event_log([*range(100), *range(101, 300)])),
-            "no_sql_in_window": dict(files=event_log(range(2), first_ms=T0 - 1500), window=(T0, T0 + 1)),
-            "sql_unfinished_in_window": dict(files=event_log(range(300), end_open={150})),
+            "sql_ids_not_from_zero": dict(files=event_log(range(1265, 1400)),
+                                          models=timed_models(range(1265, 1400))),
+            "eventlog_missing_application_start": dict(files=event_log(range(1265, 1400), start_event=False)),
+            "jobs_end_without_start": dict(files=event_log(ids, drop=lambda e: e["Event"] == "SparkListenerJobStart"
+                                                           and e["Job ID"] == 150)),
+            "sql_end_without_start": dict(files=event_log(ids, drop=lambda e: e.get("executionId") == 150
+                                                          and e["Event"].endswith("Start"))),
+            "no_jobs_in_window": dict(files=event_log(ids, drop=lambda e: "Job ID" in e)),
+            "eventlog_unreadable_lines": dict(files=event_log(ids, bad_after=100)),
+            "eventlog_parts_missing": dict(files={k: v for k, v in event_log(ids, parts=3).items() if "_2_" not in k}),
+            # Event log and REST stop together before the last timed statements.
+            "window_models_missing": dict(files=event_log(range(250)), rest=[{"id": i} for i in range(150, 250)]),
+            "window_models_unavailable": dict(models=None),
+            "window_bounds_missing": dict(window=(None, None)),
+            "sql_unfinished_in_window": dict(files=event_log(ids, end_open={150})),
+            "eventlog_missing_rest_sql": dict(rest=[{"id": 400}]),
+            "eventlog_application_mismatch": dict(files=event_log(ids, app="application_other")),
+            "eventlog_attempt_mismatch": dict(files=event_log(ids, attempt="2")),
+            "eventlog_multiple_attempts": dict(attempts=({"attemptId": "2"}, {"attemptId": "1"}),
+                                               files=event_log(ids, attempt="2")),
+            "eventlog_attempt_unavailable": dict(attempts=requests.HTTPError("503 for url: https://x.invalid/a")),
+            "eventlog_attempt_unidentified": dict(attempts=({},)),
             "eventlog_codec": dict(files={"eventlog_v2_app/events_1_app.zstd": "x"}),
-            "eventlog_unavailable": dict(download_error=requests.HTTPError("404 Client Error")),
+            "eventlog_unavailable": dict(download_error=requests.HTTPError("404 for url: https://x.invalid/logs")),
         }
         for reason, case in cases.items():
             with self.subTest(reason=reason):
-                summary, *_ = self._export(case.get("rest", rest), case.get("files"), case.get("window", window),
-                                           case.get("download_error"))
+                summary, _, urls, _ = self._export(
+                    case.get("rest", []), case.get("files", event_log(ids)), case.get("window", WINDOW),
+                    case.get("models", models), case.get("download_error"), attempts=case.get(
+                        "attempts", ({"attemptId": "1"},)))
                 self.assertEqual(summary["status"], "partial")
                 self.assertIn(reason, [gap["reason"] for gap in summary["eventlog"]["gaps"]])
+                self.assertNotIn("invalid", json.dumps(summary))
+                if reason == "eventlog_multiple_attempts":
+                    self.assertTrue(urls[0].endswith("/app/2/logs"))
+                if reason.startswith("eventlog_attempt_un"):
+                    self.assertEqual(urls, [])
+
+    def test_missing_stage_detail_is_labelled_without_claiming_it(self):
+        ids = range(300)
+        summary, *_ = self._export([], event_log(ids, drop=lambda e: is_stage(e, middle=range(100, 200))),
+                                   models=timed_models(ids))
+        self.assertEqual(summary["eventlog"]["status"], "ok", summary["eventlog"])
+        stages = summary["eventlog"]["detail"]["stages"]
+        self.assertEqual(stages["status"], "unproven")
+        self.assertEqual(stages["not_submitted_skipped_or_missing"], 100)
+        torn, *_ = self._export([], event_log(ids, drop=lambda e: e["Event"] == "SparkListenerStageCompleted"
+                                              and e["Stage Info"]["Stage ID"] == 150), models=timed_models(ids))
+        self.assertEqual(torn["eventlog"]["detail"]["stages"]["status"], "incomplete")
 
     def test_a_failed_rest_page_keeps_the_history_partial_even_with_a_complete_event_log(self):
         self.enterContext(patch("services.fabric._workspace_base", return_value="https://example.invalid/workspace"))
         self.enterContext(patch("services.fabric._compute_lakehouse_id", return_value="lakehouse"))
         self.enterContext(patch("services.fabric._fabric_headers", return_value={}))
-        failed = Mock(**{"raise_for_status.side_effect": requests.HTTPError("500")})
+        failed = Mock(**{"raise_for_status.side_effect": requests.HTTPError("500 for url: https://x.invalid")})
         ok = lambda payload: Mock(**{"json.return_value": payload})
         self.enterContext(patch("services.fabric._fabric_req", side_effect=[
-            ok({"value": [{"livyId": "session", "sparkApplicationId": "app"}]}), failed, ok([]), ok([]), ok({})]))
+            ok({"value": [{"livyId": "session", "sparkApplicationId": "app"}]}), failed, ok([]), ok([]),
+            ok({"attempts": [{"attemptId": "1"}]})]))
 
         def download(url, headers, target, deadline):
             import zipfile
@@ -143,10 +212,10 @@ class FabricSparkHistoryTest(unittest.TestCase):
 
         self.enterContext(patch("services.fabric._download_event_log", side_effect=download))
         with tempfile.TemporaryDirectory() as tmp:
-            summary = fabric.export_spark_history(Path(tmp) / "history.jsonl.gz", T0, T0 + 100_000)
+            summary = fabric.export_spark_history(Path(tmp) / "history.jsonl.gz", *WINDOW, timed_models(range(300)))
         self.assertEqual(summary["eventlog"]["status"], "ok")
         self.assertEqual(summary["status"], "partial")
-        self.assertEqual(summary["failures"][0]["kind"], "sql")
+        self.assertEqual({k: summary["failures"][0][k] for k in ("kind", "error")}, {"kind": "sql", "error": "HTTPError"})
 
     def test_exports_requested_executor_shape_for_pinned_runs(self):
         self.enterContext(patch.dict(os.environ, {"FABRIC_SPARK_EXECUTOR_RANGE": "[4,9]"}))

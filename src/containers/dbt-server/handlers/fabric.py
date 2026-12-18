@@ -58,10 +58,14 @@ def spark_history(batch_num=None):
         window_start_ms = None
     if not isinstance(window_end_ms, int):
         window_end_ms = None
+    models = body.get("models")
+    if not isinstance(models, list) or not all(isinstance(m, str) and m for m in models):
+        models = None
     if batch_num is None:
-        return jsonify(fabric.export_spark_history(window_start_ms=window_start_ms, window_end_ms=window_end_ms)), 200
+        return jsonify(fabric.export_spark_history(window_start_ms=window_start_ms, window_end_ms=window_end_ms,
+                                                   models=models)), 200
     path = Path(f"/data/stats/fabric-spark-history-batch{batch_num}.jsonl.gz")
-    return jsonify(fabric.export_spark_history(path, window_start_ms, window_end_ms)), 200
+    return jsonify(fabric.export_spark_history(path, window_start_ms, window_end_ms, models)), 200
 
 
 @bp.route("/environment/fabric/teardown", methods=["POST"])
