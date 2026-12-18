@@ -135,28 +135,71 @@ def timed_models(sql_ids, first_ms=T0 - 60_000, step_ms=1000, window=WINDOW):
     return [f"m{i}" for n, i in enumerate(sql_ids) if window[0] <= first_ms + (n + 1) * step_ms <= window[1]]
 
 
+def timed_spans(sql_ids, first_ms=T0 - 60_000, step_ms=1000, window=WINDOW):
+    """IVM-DS caller evidence for ``event_log``: each model's maintenance statement and span."""
+    spans = []
+    for n, i in enumerate(sql_ids):
+        at = first_ms + (n + 1) * step_ms
+        if window[0] <= at <= window[1]:
+            spans.append({"name": f"m{i}", "statements": [
+                {"sql": f"REFRESH MATERIALIZED VIEW `m{i}`", "start_ms": at - 100, "end_ms": at + 600}]})
+    return spans
+
+
 def is_stage(event, *, middle):
     return "Stage Info" in event and event["Stage Info"]["Stage ID"] in middle
 
 
 LIVY_ID = "0f8d6c3a-1b2e-4c5d-8e9f-0a1b2c3d4e5f"
+OID = "6a1f0c2e-9b7d-4e3a-8c5f-1d2e3f4a5b6c"
+RUN_ID = f"{(T0 - 3_600_000) * 1000}_ab12cd"
+
+
+def iso(ms):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def jwt(oid):
+    import base64
+    claims = base64.urlsafe_b64encode(json.dumps({"oid": oid}).encode()).decode().rstrip("=")
+    return {"Authorization": f"Bearer e30.{claims}.sig"}
+
+
+def owned_session(**overrides):
+    return {"livyId": LIVY_ID, "sparkApplicationId": "app", "state": "InProgress",
+            "item": {"itemId": "lakehouse"}, "submittedDateTime": iso(T0 - 1_800_000),
+            "submitter": {"id": OID, "type": "User"}, **overrides}
+
+
+RESOLVED = {"run_id": RUN_ID, "lakehouse_id": "lakehouse", "lakehouse_name": f"openivm_jvm_35_{RUN_ID}",
+            "cache_lakehouse_id": "cache", "fresh_compute": True, "openivm": True}
 
 
 class FabricSparkHistoryTest(unittest.TestCase):
     def _export(self, rest_sql, files=None, window=WINDOW, models=None, download_error=None, rest_jobs=(),
                 attempts=({"attemptId": "1"},), sessions=None, livy_state="idle", session_file=LIVY_ID,
-                snapshot=True, engine="fabric-openivm-jvm-35", evidence="maintenance_spans"):
+                snapshot=True, engine="fabric-openivm-jvm-35", evidence=None, resolved=RESOLVED,
+                token_oid=OID, file_ms=T0 - 1_700_000):
         """The run's final capture: its own session listed for the per-run lakehouse,
-        the batch-2 REST snapshot (``rest_sql``), then the ended application's event
-        log zip (``files``) or a download error. Returns batch 2's reconciliation as
-        ``summary["eventlog"]`` alongside the run-level result."""
+        the batch-2 REST snapshot (``rest_sql``, defaulting to execution and job 0;
+        ``snapshot`` may be False, "session_only" or "failed"), then the ended
+        application's event log zip (``files``) or a download error. Returns batch 2's
+        reconciliation as ``summary["eventlog"]`` alongside the run-level result."""
         self.enterContext(patch("services.fabric._workspace_base", return_value="https://example.invalid/workspace"))
         self.enterContext(patch("services.fabric._compute_lakehouse_id", return_value="lakehouse"))
-        self.enterContext(patch("services.fabric._fabric_headers", return_value={}))
+        self.enterContext(patch("services.fabric._fabric_headers", return_value=jwt(token_oid)))
+        self.enterContext(patch("services.fabric._load_resolved", return_value=resolved))
+        self.enterContext(patch("services.fabric.RUN_ID", RUN_ID))
+        self.enterContext(patch("services.fabric.BASE_NAME", "openivm_jvm_35"))
         self.enterContext(patch("services.fabric.get_token", return_value="token"))
         self.enterContext(patch("services.fabric.time.sleep"))
+        if evidence is None:
+            evidence = "maintenance_spans" if models and all(isinstance(m, dict) for m in models) else "model_names"
+        rest_sql = rest_sql or [{"id": 0}]
+        rest_jobs = rest_jobs or [{"jobId": 0}]
         if sessions is None:
-            sessions = [{"livyId": LIVY_ID, "sparkApplicationId": "app", "state": "InProgress"}]
+            sessions = [owned_session()]
         if not isinstance(attempts, Exception):
             attempts = [{"completed": True, **a} if a.get("attemptId") else a for a in attempts]
         calls = []
@@ -189,11 +232,17 @@ class FabricSparkHistoryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stats = Path(tmp)
             (stats / "livy.session-id").write_text(session_file)
+            os.utime(stats / "livy.session-id", (file_ms / 1000, file_ms / 1000))
             if snapshot:
+                rows = [("sessions", {"livyId": LIVY_ID})]
+                if snapshot != "session_only":
+                    rows += [*(("sql", r) for r in rest_sql), *(("jobs", r) for r in rest_jobs)]
                 with gzip.open(stats / "fabric-spark-history-batch2.jsonl.gz", "wt") as out:
-                    for kind, row in [("sessions", {"livyId": LIVY_ID}), *(("sql", r) for r in rest_sql),
-                                      *(("jobs", r) for r in rest_jobs)]:
+                    for kind, row in rows:
                         out.write(json.dumps({"kind": kind, "application": "app", "data": row}) + "\n")
+                (stats / "fabric-spark-history-batch2-summary.json").write_text(json.dumps(
+                    {"status": "partial", "counts": {"sql": len(rest_sql)},
+                     "failures": [{"kind": "jobs", "error": "HTTPError"}] if snapshot == "failed" else []}))
             result = fabric.capture_final_spark_history(
                 engine, [{"batch_num": 2, "window_start_ms": window[0], "window_end_ms": window[1],
                           "models": models, "caller_evidence": evidence}], stats, stats / "livy.session-id")
@@ -208,7 +257,7 @@ class FabricSparkHistoryTest(unittest.TestCase):
         ids = list(range(2037))
         summary, rows, urls, calls = self._export(
             [{"id": i} for i in range(1037, 2037)],
-            event_log(ids, step_ms=1200, parts=3, trailing_bad=True), models=timed_models(ids, step_ms=1200))
+            event_log(ids, step_ms=1200, parts=3, trailing_bad=True), models=timed_spans(ids, step_ms=1200))
         self.assertEqual(summary["status"], "ok", summary)
         self.assertTrue(summary["closed_session"])
         self.assertEqual(sum(1 for r in rows if r["kind"] == "eventlog_sql"), 2037)
@@ -221,17 +270,29 @@ class FabricSparkHistoryTest(unittest.TestCase):
         self.assertTrue(urls[0].endswith(f"/livySessions/{LIVY_ID}/applications/app/1/logs"))
         stage = next(r["data"] for r in rows if r["kind"] == "eventlog_stages")
         self.assertEqual(stage["metrics"], {"executorRunTime": 900})
+        self.assertNotIn("name", stage)
         job = next(r["data"] for r in rows if r["kind"] == "eventlog_jobs")
         self.assertEqual((job["jobId"], job["sql_id"], job["result"]), (0, 0, "JobSucceeded"))
 
     def test_session_is_never_stopped_without_proof_it_is_ours_and_idle(self):
         ids = range(300)
+        other = "1f8d6c3a-1b2e-4c5d-8e9f-0a1b2c3d4e5f"
         cases = {
-            "session_ownership_unproven/file": dict(session_file="not-a-session"),
-            "session_ownership_unproven/other": dict(sessions=[
-                {"livyId": "1f8d6c3a-1b2e-4c5d-8e9f-0a1b2c3d4e5f", "sparkApplicationId": "app"}]),
-            "session_ownership_unproven/twice": dict(sessions=[
-                {"livyId": LIVY_ID, "sparkApplicationId": "app"}] * 2),
+            "session_ownership_unproven/session_file": dict(session_file="not-a-session"),
+            "session_ownership_unproven/monitoring": dict(sessions=[owned_session(livyId=other)]),
+            "session_ownership_unproven/monitoring/twice": dict(sessions=[owned_session()] * 2),
+            # A session the harness reused from before this run (reuse_session: true).
+            "session_ownership_unproven/session_predates_run": dict(
+                sessions=[owned_session(submittedDateTime=iso(T0 - 7_200_000))]),
+            "session_ownership_unproven/session_file_predates_run": dict(file_ms=T0 - 7_200_000),
+            "session_ownership_unproven/submitter": dict(token_oid="7b2a1c3d-0000-4000-8000-000000000000"),
+            "session_ownership_unproven/submitter/missing": dict(sessions=[owned_session(submitter=None)]),
+            "session_ownership_unproven/session_item": dict(sessions=[owned_session(item={"itemId": "cache"})]),
+            "session_ownership_unproven/run_identity": dict(resolved={**RESOLVED, "run_id": "1797500000000000_ff"}),
+            "session_ownership_unproven/compute_lakehouse": dict(resolved={**RESOLVED, "cache_lakehouse_id": "lakehouse"}),
+            "session_ownership_unproven/engine": dict(engine="fabric-jvm-35"),
+            "session_ownership_unproven/saved_application": dict(sessions=[owned_session(sparkApplicationId="app2")]),
+            "session_ownership_unproven/saved_application/none": dict(snapshot=False),
             "session_not_idle": dict(livy_state="busy"),
             "engine_not_fabric": dict(engine="spark-openivm"),
         }
@@ -239,15 +300,19 @@ class FabricSparkHistoryTest(unittest.TestCase):
             with self.subTest(case=label):
                 summary, _, urls, calls = self._export([], event_log(ids), models=timed_models(ids), **case)
                 self.assertEqual(summary["status"], "partial")
-                self.assertEqual(summary["problems"][0]["reason"], label.split("/")[0])
+                reason, *detail = label.split("/")
+                self.assertEqual(summary["problems"][0]["reason"], reason)
+                if detail:
+                    self.assertEqual(summary["problems"][0]["detail"], detail[0])
                 self.assertNotIn("DELETE", [m for m, _ in calls])
                 self.assertEqual(urls, [])
+                self.assertNotIn(OID, json.dumps(summary))
         self.enterContext(patch("services.fabric.FINAL_CAPTURE_WAIT_S", 0))
         summary, _, urls, _ = self._export([], event_log(ids), models=timed_models(ids),
                                            attempts=({"attemptId": "1", "completed": False},))
         self.assertEqual((summary["problems"][0]["reason"], urls), ("application_not_completed", []))
-        ended, _, _, calls = self._export([], event_log(ids), models=timed_models(ids), sessions=[
-            {"livyId": LIVY_ID, "sparkApplicationId": "app", "state": "Succeeded"}])
+        ended, _, _, calls = self._export([], event_log(ids), models=timed_models(ids),
+                                          sessions=[owned_session(state="Succeeded")])
         self.assertEqual((ended["status"], ended["closed_session"]), ("ok", False))
         self.assertNotIn("DELETE", [m for m, _ in calls])
 
@@ -261,8 +326,16 @@ class FabricSparkHistoryTest(unittest.TestCase):
         missing, *_ = self._export([], event_log(ids), models=spans)
         gap = next(g for g in missing["eventlog"]["gaps"] if g["reason"] == "window_models_missing")
         self.assertEqual(gap["causes"], {"caller_span_missing": len(spans)})
-        absent, *_ = self._export([], event_log(ids), models=timed_models(ids), snapshot=False)
-        self.assertIn("batch_rest_snapshot_missing", [g["reason"] for g in absent["eventlog"]["gaps"]])
+        cases = {"caller_spans_required": dict(models=timed_models(ids), evidence="maintenance_spans"),
+                 "caller_evidence_unspecified": dict(models=timed_models(ids), evidence="unspecified"),
+                 "batch_rest_snapshot_no_sql_ids": dict(snapshot="session_only"),
+                 "batch_rest_snapshot_failed": dict(snapshot="failed")}
+        for reason, case in cases.items():
+            with self.subTest(reason=reason):
+                case.setdefault("models", timed_models(ids))
+                summary, *_ = self._export([], event_log(ids), **case)
+                self.assertEqual((summary["status"], summary["eventlog"]["status"]), ("partial", "partial"))
+                self.assertIn(reason, [g["reason"] for g in summary["eventlog"]["gaps"]])
 
     def test_application_started_inside_the_window_is_covered_from_its_start(self):
         # TPC-DI batch 1 opens its Livy session inside the timed window.

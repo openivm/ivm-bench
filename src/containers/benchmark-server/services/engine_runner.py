@@ -798,7 +798,8 @@ class EngineRunner:
             history["eventlog"] = coverage or {"status": "partial", "gaps": [
                 {"reason": "final_capture_" + str(summary.get("status", "unavailable"))}] + list(
                     summary.get("problems") or [])}
-            history["incomplete"] = bool(history.get("failures")) or history["eventlog"].get("status") != "ok"
+            history["incomplete"] = (bool(history.get("failures")) or history["eventlog"].get("status") != "ok"
+                                     or summary.get("status") != "ok")
             self._persist_batch_result(batch.batch_num, batch)
         level = "Spark history final capture" if summary.get("status") == "ok" else "WARN: Spark history incomplete"
         self._emit(f"[{self._engine.name}] {level}: "
@@ -816,10 +817,12 @@ class EngineRunner:
                 run = json.load(handle)
             built = [node["name"] for node in run["nodes"]
                      if node.get("resource_type") == "model" and node.get("status") in ("success", "pass")]
-            if "sql_statements" not in run:
+            if self._config.workload != "extended-tpcds":
                 return built, "model_names"
+            # IVM-DS always needs per-model spans; a run file without them leaves every
+            # model with an empty span list, which the capture reports as unproven.
             spans: Dict[str, List[dict]] = {}
-            for statement in run["sql_statements"]:
+            for statement in run.get("sql_statements") or []:
                 if statement.get("phase") == "maintenance" and statement.get("status") == "completed":
                     start = statement["started_at_ms"]
                     spans.setdefault(statement["model_id"], []).append(

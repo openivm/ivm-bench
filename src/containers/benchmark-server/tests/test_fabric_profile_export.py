@@ -102,20 +102,26 @@ class FabricProfileExportTest(unittest.TestCase):
     @patch("services.engine_runner.requests.post")
     def test_final_capture_sends_each_batchs_bounds_and_the_runs_actual_caller_evidence(self, post):
         create = "CREATE MATERIALIZED VIEW `f` AS SELECT 1"
-        shapes = {
+        shapes = [
             # IVM-DS records each model's maintenance statements.
-            "maintenance_spans": ({"sql_statements": [
+            ("ivm-ds", "extended-tpcds", {"sql_statements": [
                 {"phase": "eligibility_preflight", "model_id": "f", "status": "completed",
                  "sql": "EXPLAIN " + create, "started_at_ms": 100, "duration_s": 1.0},
                 {"phase": "maintenance", "model_id": "f", "status": "completed", "sql": create,
                  "started_at_ms": 2000, "duration_s": 1.5}]},
-                [{"name": "f", "statements": [{"sql": create, "start_ms": 2000, "end_ms": 3500.0}]}]),
+             [{"name": "f", "statements": [{"sql": create, "start_ms": 2000, "end_ms": 3500.0}]}],
+             "maintenance_spans"),
+            # An IVM-DS run file that lost its statements still requires spans; it is
+            # never downgraded to names.
+            ("ivm-ds without sql_statements", "extended-tpcds", {}, [{"name": "f", "statements": []}],
+             "maintenance_spans"),
             # TPC-DI dbt results (run 50221225534) keep node names and durations only.
-            "model_names": ({}, ["f"]),
-        }
-        for evidence, (fields, models) in shapes.items():
-            with self.subTest(evidence=evidence), tempfile.TemporaryDirectory() as root:
+            ("tpc-di", "standard", {}, ["f"], "model_names"),
+        ]
+        for label, workload, fields, models, evidence in shapes:
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as root:
                 runner = self.runner(root)
+                runner._config.workload = workload
                 runner._persist_batch_result = Mock()
                 path = Path(root) / "mount/results/100/dbt-server/run-fabric-openivm-jvm-35-batch1.json"
                 path.parent.mkdir(parents=True)
@@ -143,6 +149,11 @@ class FabricProfileExportTest(unittest.TestCase):
         self.assertTrue(batch.extra["spark_history"]["incomplete"])
         self.assertEqual([g["reason"] for g in batch.extra["spark_history"]["eventlog"]["gaps"]],
                          ["final_capture_partial", "session_not_idle"])
+        # A batch that reconciled cleanly stays incomplete while the run-level capture is partial.
+        post.return_value = Mock(**{"json.return_value": {
+            "status": "partial", "batches": {"1": {"status": "ok", "gaps": []}}}})
+        runner._capture_final_fabric_history()
+        self.assertTrue(batch.extra["spark_history"]["incomplete"])
 
     def test_final_capture_precedes_every_teardown_and_never_blocks_cleanup(self):
         from models.config import BenchmarkConfig
