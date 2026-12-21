@@ -1,0 +1,32 @@
+{
+  "_design_notes": [
+    "Native-only bench tag on harness a307ac08f4737be9c12d8e13e995d5f53f2e367b with duckdb-openivm OPENIVM_COMMIT 85a7a3e6d5f4694aaf69091f67267e7478c59fe4 (identical tag content to the native IVM-DS pair; only this recipe and label differ). Standard TPC-DI (DuckLake): plain duckdb runs the Python module, duckdb-openivm runs the shared OpenIVM CLI through its dbt adapter with the adapter's own snapshot settings. Serial, stock CPU/memory, 100/1/0.01, native refresh profiling on, SF100 validation off for both. Native-only timing, not final integrated qualification."
+  ],
+  "baseline": {
+    "workload": "tpc-di",
+    "scale_factor": 100,
+    "schedule": "serial",
+    "parallel": false,
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "engines": [
+      "duckdb",
+      "duckdb-openivm"
+    ],
+    "feature_flags": {
+      "allow_engine_failures": false,
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": false,
+      "storage_metrics": false,
+      "spark_metrics_capture": false,
+      "preserve_raw": true
+    }
+  },
+  "experiments": [
+    {
+      "label": "Native TPC-DI SF100: DuckDB vs DuckDB OpenIVM, serial, 100/1/0.01, profiles, validation OFF (performance only)"
+    }
+  ]
+}
