@@ -119,36 +119,41 @@ def _check_spark(bin_dir: str, info: Dict[str, Any], evidence: Dict[str, Any], p
         return
     evidence["pins_env_sha256"] = hashlib.sha256(pins_text.encode("utf-8")).hexdigest()
     pins = paired.parse_env_text(pins_text)
-    raw = _mapping(info.get("commits"))
-    # OPENIVM_COMMIT is mandatory: the lock pins it and the bundle requested and built exactly it.
-    # The transitive pins are optional, but a value that is present is never skipped: a malformed pin,
-    # or an explicit requested revision that is malformed or not the one built, stays unverified.
+    # The shared Spark 3.5 recipe is verified only against a complete lock: every native and toolchain
+    # revision and the DuckDB CLI release must be pinned, requested by the build and the one it built.
+    # A missing or malformed pin, or one the build did not request, leaves the bundle unverified.
     for name, key in SPARK_NATIVE_PINS.items():
         built = evidence["commits"][name]
-        pinned, want = pins.get(key, ""), _commit(pins.get(key))
-        requested = _mapping(raw.get(name)).get("requested")
-        if key == "OPENIVM_COMMIT" and not want:
+        want = _commit(pins.get(key))
+        if not want:
             problems.append(f"pins.env {key} is missing or not a commit")
-        elif pinned and not want:
-            problems.append(f"pins.env {key} is not a commit")
-        elif want and built["actual"] != want:
+        elif built["actual"] != want:
             problems.append(f"{name} in the bundle is not pins.env {key}")
-        if key == "OPENIVM_COMMIT" and (not built["requested"] or built["requested"] != built["actual"]):
-            problems.append(f"{name} was not built at a valid requested revision")
-        elif requested is not None and (not built["requested"] or built["requested"] != built["actual"]):
+        if not built["requested"] or built["requested"] != built["actual"]:
             problems.append(f"{name} was not built at its requested revision")
     if not evidence["commits"]["duckdb"]["actual"]:
         problems.append("duckdb revision is not recorded")
     cli = _mapping(info.get("duckdb_cli"))
-    actual_version = cli.get("actual_version")
+
+    def release(value: Any) -> Optional[str]:
+        return value if isinstance(value, str) and _CLI_VERSION.match(value) else None
+
+    def digest(value: Any) -> Optional[str]:
+        return value if isinstance(value, str) and _SHA256.match(value) else None
+
     evidence["duckdb_cli"] = {
-        "actual_version": actual_version if isinstance(actual_version, str) and _CLI_VERSION.match(actual_version) else None,
-        "requested_sha256": cli.get("requested_sha256") if isinstance(cli.get("requested_sha256"), str)
-        and _SHA256.match(cli["requested_sha256"]) else None,
+        "requested_version": release(cli.get("requested_version")),
+        "actual_version": release(cli.get("actual_version")),
+        "requested_sha256": digest(cli.get("requested_sha256")),
     }
-    if pins.get("DUCKDB_CLI_VERSION") and evidence["duckdb_cli"]["actual_version"] != pins["DUCKDB_CLI_VERSION"]:
+    pinned_version, pinned_sha256 = release(pins.get("DUCKDB_CLI_VERSION")), digest(pins.get("DUCKDB_CLI_SHA256"))
+    if not pinned_version:
+        problems.append("pins.env DUCKDB_CLI_VERSION is missing or not a release")
+    elif not (evidence["duckdb_cli"]["requested_version"] == evidence["duckdb_cli"]["actual_version"] == pinned_version):
         problems.append("DuckDB CLI version is not pins.env DUCKDB_CLI_VERSION")
-    if pins.get("DUCKDB_CLI_SHA256") and evidence["duckdb_cli"]["requested_sha256"] != pins["DUCKDB_CLI_SHA256"]:
+    if not pinned_sha256:
+        problems.append("pins.env DUCKDB_CLI_SHA256 is missing or not a sha256")
+    elif evidence["duckdb_cli"]["requested_sha256"] != pinned_sha256:
         problems.append("DuckDB CLI archive is not pins.env DUCKDB_CLI_SHA256")
 
 

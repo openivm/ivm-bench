@@ -33,6 +33,21 @@
 
 ARG JDK_VERSION=17
 
+# Revision pins, declared once: the stages that build from them and the final
+# stage that records them in BUILD-INFO.json read the same default, so an
+# ordinary build without overrides records exactly what it compiled.
+ARG SPARK_OPENIVM_COMMIT=20740977297ff0061548a6d4cc502e7851403655
+ARG OPENIVM_COMMIT=f29deffa730772d053b97f9edeb617e7e16de16e
+ARG EXTENSION_CI_TOOLS_COMMIT=
+ARG LPTS_REPO=
+ARG LPTS_COMMIT=
+ARG LPTS_DUCKLAKE_COMMIT=
+ARG DUCKDB_REF=
+ARG DUCKDB_COMMIT=
+ARG VCPKG_COMMIT=
+ARG DUCKDB_CLI_VERSION=
+ARG DUCKDB_CLI_SHA256=
+
 # -----------------------------------------------------------------------------
 # Stage 1: openivm-builder
 # -----------------------------------------------------------------------------
@@ -48,8 +63,8 @@ ARG JDK_VERSION=17
 FROM duckdb-openivm-toolchain:ubuntu22.04-gcc13 AS openivm-builder
 
 ARG UBUNTU_MIRROR=http://archive.ubuntu.com/ubuntu
-ARG VCPKG_COMMIT=
-ARG DUCKDB_CLI_SHA256=
+ARG VCPKG_COMMIT
+ARG DUCKDB_CLI_SHA256
 
 # vcpkg and the official DuckDB CLI download need these; the unpinned legacy
 # recipe does not.
@@ -66,14 +81,14 @@ WORKDIR /src
 
 ARG OPENIVM_REPO=https://github.com/openivm/openivm.git
 ARG OPENIVM_BRANCH=main
-ARG OPENIVM_COMMIT=f29deffa730772d053b97f9edeb617e7e16de16e
-ARG EXTENSION_CI_TOOLS_COMMIT=
-ARG LPTS_REPO=
+ARG OPENIVM_COMMIT
+ARG EXTENSION_CI_TOOLS_COMMIT
+ARG LPTS_REPO
 ARG LPTS_BRANCH=main
-ARG LPTS_COMMIT=
-ARG LPTS_DUCKLAKE_COMMIT=
-ARG DUCKDB_REF=
-ARG DUCKDB_COMMIT=
+ARG LPTS_COMMIT
+ARG LPTS_DUCKLAKE_COMMIT
+ARG DUCKDB_REF
+ARG DUCKDB_COMMIT
 ARG VCPKG_REPO=https://github.com/microsoft/vcpkg.git
 
 # Without LPTS_COMMIT / DUCKDB_COMMIT the OpenIVM revision pins DuckDB and LPTS
@@ -161,7 +176,7 @@ RUN set -eu; \
 
 # Collect deliverables. A pinned DUCKDB_CLI_SHA256 replaces the CLI built from
 # source with the official release binary, as openivm-spark CI does.
-ARG DUCKDB_CLI_VERSION=
+ARG DUCKDB_CLI_VERSION
 RUN set -eu; \
     cp build/release/extension/openivm/openivm.duckdb_extension /artifacts/; \
     if [ -n "${DUCKDB_CLI_SHA256}" ]; then \
@@ -220,7 +235,7 @@ COPY --from=openivm-builder /artifacts/libstdc++.so.6 /native/libstdc++.so.6
 COPY --from=openivm-builder /artifacts/libgcc_s.so.1 /native/libgcc_s.so.1
 
 ARG SPARK_OPENIVM_REPO=https://github.com/openivm/openivm-spark.git
-ARG SPARK_OPENIVM_COMMIT=20740977297ff0061548a6d4cc502e7851403655
+ARG SPARK_OPENIVM_COMMIT
 ARG SPARK_OPENIVM_TARGET=spark-3.5
 ARG SCALA_BINARY_VERSION=2.12
 
@@ -274,15 +289,15 @@ ARG JDK_VERSION
 ARG SBT_VERSION=1.9.7
 ARG SCALA_BINARY_VERSION=2.12
 ARG SPARK_OPENIVM_TARGET=spark-3.5
-ARG SPARK_OPENIVM_COMMIT=20740977297ff0061548a6d4cc502e7851403655
-ARG OPENIVM_COMMIT=f29deffa730772d053b97f9edeb617e7e16de16e
-ARG EXTENSION_CI_TOOLS_COMMIT=
-ARG LPTS_COMMIT=
-ARG LPTS_DUCKLAKE_COMMIT=
-ARG DUCKDB_COMMIT=
-ARG VCPKG_COMMIT=
-ARG DUCKDB_CLI_VERSION=
-ARG DUCKDB_CLI_SHA256=
+ARG SPARK_OPENIVM_COMMIT
+ARG OPENIVM_COMMIT
+ARG EXTENSION_CI_TOOLS_COMMIT
+ARG LPTS_COMMIT
+ARG LPTS_DUCKLAKE_COMMIT
+ARG DUCKDB_COMMIT
+ARG VCPKG_COMMIT
+ARG DUCKDB_CLI_VERSION
+ARG DUCKDB_CLI_SHA256
 LABEL org.openivm.spark.commit="${SPARK_OPENIVM_COMMIT}" \
       org.openivm.spark.target="${SPARK_OPENIVM_TARGET}" \
       org.openivm.openivm.commit="${OPENIVM_COMMIT}"

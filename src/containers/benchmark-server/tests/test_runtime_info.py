@@ -37,7 +37,9 @@ class RuntimeInfoTest(unittest.TestCase):
 GOOD = {"duckdb": "1" * 40, "extension-ci-tools": "2" * 40, "third_party/lpts": "3" * 40}
 LOCK = {"spark_openivm": "a" * 40, "openivm": "b" * 40, "duckdb": "c" * 40, "lpts": "d" * 40,
         "lpts_ducklake": "e" * 40, "extension_ci_tools": "f" * 40, "vcpkg": "0" * 40}
-PINS = "".join(f"{key}={LOCK[name]}\n" for name, key in runtime_info.SPARK_NATIVE_PINS.items()) + "DUCKDB_CLI_VERSION=v1.4.1\n"
+CLI_SHA256 = "5" * 64
+PINS = ("".join(f"{key}={LOCK[name]}\n" for name, key in runtime_info.SPARK_NATIVE_PINS.items())
+        + f"DUCKDB_CLI_VERSION=v1.4.1\nDUCKDB_CLI_SHA256={CLI_SHA256}\n")
 
 
 def write_bundle(root: str, files, target: str, commits: dict, **extra) -> None:
@@ -53,9 +55,11 @@ def write_duckdb(root: str, deps=None, **extra) -> None:
     write_bundle(root, runtime_info.DUCKDB_FILES, "duckdb-cli", {"openivm": "a" * 40}, dependencies=deps, **extra)
 
 
-def write_spark(root: str, target="spark-3.5", commits=LOCK, pins=PINS, cli="v1.4.1") -> None:
+def write_spark(root: str, target="spark-3.5", commits=LOCK, pins=PINS, cli="v1.4.1", cli_requested=None,
+                cli_sha256=CLI_SHA256) -> None:
     write_bundle(root, (paired.JAR_FILE, *paired.NATIVE_FILES), target, commits,
-                 duckdb_cli={"requested_version": cli, "actual_version": cli, "requested_sha256": None})
+                 duckdb_cli={"requested_version": cli if cli_requested is None else cli_requested,
+                             "actual_version": cli, "requested_sha256": cli_sha256})
     if pins is not None:
         Path(root, runtime_info.SPARK_PINS_FILE).write_text(pins)
 
@@ -113,10 +117,23 @@ class BuildEvidenceTest(unittest.TestCase):
             write_spark(bundle, cli="v1.3.0")
             self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
                              ["DuckDB CLI version is not pins.env DUCKDB_CLI_VERSION"])
-            write_spark(bundle, pins=PINS.replace(f"VCPKG_COMMIT={'0' * 40}\n", "")
-                        .replace(f"LPTS_DUCKLAKE_COMMIT={'e' * 40}", "LPTS_DUCKLAKE_COMMIT=not-a-commit"))
+            write_spark(bundle, cli_requested="")
             self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
-                             ["pins.env LPTS_DUCKLAKE_COMMIT is not a commit"])
+                             ["DuckDB CLI version is not pins.env DUCKDB_CLI_VERSION"])
+            write_spark(bundle, cli_sha256=None)
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["DuckDB CLI archive is not pins.env DUCKDB_CLI_SHA256"])
+            # An incomplete lock never verifies, even when the bundle requested nothing for the missing pins.
+            write_spark(bundle, pins=PINS.replace(f"VCPKG_COMMIT={'0' * 40}\n", "")
+                        .replace(f"LPTS_DUCKLAKE_COMMIT={'e' * 40}", "LPTS_DUCKLAKE_COMMIT=not-a-commit")
+                        .replace(f"DUCKDB_CLI_SHA256={CLI_SHA256}\n", ""))
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["pins.env LPTS_DUCKLAKE_COMMIT is missing or not a commit",
+                              "pins.env VCPKG_COMMIT is missing or not a commit",
+                              "pins.env DUCKDB_CLI_SHA256 is missing or not a sha256"])
+            write_spark(bundle, pins=PINS.replace("DUCKDB_CLI_VERSION=v1.4.1\n", ""))
+            self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
+                             ["pins.env DUCKDB_CLI_VERSION is missing or not a release"])
             write_spark(bundle, pins=PINS.replace(f"OPENIVM_COMMIT={'b' * 40}\n", ""))
             self.assertEqual(runtime_info.build_evidence("databricks-openivm", bundle)["problems"],
                              ["pins.env OPENIVM_COMMIT is missing or not a commit"])
@@ -129,10 +146,12 @@ class BuildEvidenceTest(unittest.TestCase):
                 Path(bundle, "BUILD-INFO.json").write_text(json.dumps(info))
                 return runtime_info.build_evidence("databricks-openivm", bundle)
 
-            self.assertEqual(edit_commits(vcpkg=None, lpts_ducklake=None)["status"], "verified")
+            self.assertEqual(edit_commits(vcpkg=None, lpts_ducklake=None)["problems"],
+                             ["lpts_ducklake was not built at its requested revision",
+                              "vcpkg was not built at its requested revision"])
             for value in (None, "9" * 40):
                 self.assertEqual(edit_commits(openivm=value)["problems"],
-                                 ["openivm was not built at a valid requested revision"])
+                                 ["openivm was not built at its requested revision"])
             for value in ("9" * 40, "not-a-commit"):
                 self.assertEqual(edit_commits(extension_ci_tools=value)["problems"],
                                  ["extension_ci_tools was not built at its requested revision"])

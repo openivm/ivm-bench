@@ -36,6 +36,13 @@ from services.resource_calc import compute_engine_configs
 
 logger = logging.getLogger(__name__)
 OPENIVM_TOOLCHAIN_IMAGE = "duckdb-openivm-toolchain:ubuntu22.04-gcc13"
+# Build args docker/docker-compose.spark-openivm-build.yml takes from the environment.
+SPARK_BUILD_ARGS = (
+    "OPENIVM_REPO", "OPENIVM_BRANCH", "OPENIVM_COMMIT", "EXTENSION_CI_TOOLS_COMMIT", "LPTS_REPO", "LPTS_BRANCH",
+    "LPTS_COMMIT", "LPTS_DUCKLAKE_COMMIT", "DUCKDB_REF", "DUCKDB_COMMIT", "VCPKG_REPO", "VCPKG_COMMIT",
+    "DUCKDB_CLI_VERSION", "DUCKDB_CLI_SHA256", "NATIVE_BUILD_JOBS", "SPARK_OPENIVM_REPO", "SPARK_OPENIVM_COMMIT",
+    "SPARK_OPENIVM_TARGET", "JDK_VERSION", "SCALA_BINARY_VERSION", "SBT_VERSION", "SBT_SHA256",
+)
 
 
 def _spark_builder_source_hash(
@@ -988,7 +995,10 @@ class Orchestrator(PairedRunMixin):
         )
         with self._heartbeat(f"{label}/toolchain"):
             toolchain_id = self._openivm_toolchain_id()
-        dockerfile_hash = _spark_builder_source_hash(dockerfile, toolchain_id, build_env)
+        # Compose forwards these from the environment whenever they are set, even to an empty value,
+        # so an inherited override must key the image just like an explicit one.
+        ambient = {key: os.environ[key] for key in SPARK_BUILD_ARGS if key in os.environ}
+        dockerfile_hash = _spark_builder_source_hash(dockerfile, toolchain_id, {**ambient, **(build_env or {})})
         tag = dockerfile_hash[:16] if build_env else "latest"
         image = f"spark-openivm-build-spark-openivm-builder:{tag}"
         if image_log:

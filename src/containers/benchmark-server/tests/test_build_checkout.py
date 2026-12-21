@@ -40,6 +40,41 @@ class BuildCheckoutTest(unittest.TestCase):
             dockerfile.write_text("FROM busybox\n")
             self.assertNotEqual(first, _spark_builder_source_hash(str(dockerfile), toolchain_id))
 
+    def test_default_spark_builder_is_keyed_on_build_args_inherited_from_the_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dockerfile = Path(tmp, "src/containers/spark-openivm-build/Dockerfile")
+            dockerfile.parent.mkdir(parents=True)
+            dockerfile.write_text("FROM scratch\n")
+            bin_dir = Path(tmp, "mount/bin/spark-openivm")
+            bin_dir.mkdir(parents=True)
+            for name in ("openivm-extension.jar", "openivm.duckdb_extension", "duckdb"):
+                (bin_dir / name).write_bytes(b"x")
+            config = BenchmarkConfig()
+            config.repo_dir = tmp
+            orchestrator = Orchestrator(config)
+            cold = subprocess.CompletedProcess([], 0, "\n", "")
+
+            def built_hash(environ):
+                with patch.dict(os.environ, environ), patch.object(orchestrator, "_openivm_toolchain_id",
+                                                                   return_value="sha256:toolchain"), \
+                        patch("services.orchestrator.DockerManager") as manager, \
+                        patch("services.orchestrator.subprocess.run", return_value=cold):
+                    for key in ("VCPKG_COMMIT", "DUCKDB_CLI_SHA256"):
+                        if key not in environ:
+                            os.environ.pop(key, None)
+                    orchestrator._run_spark_openivm_build()
+                manager.return_value.build.assert_called_once()
+                env = manager.call_args.kwargs["env"]
+                self.assertEqual(env["SPARK_OPENIVM_BUILDER_TAG"], "latest")
+                return env["SPARK_OPENIVM_DOCKERFILE_HASH"]
+
+            default = built_hash({})
+            self.assertEqual(default, _spark_builder_source_hash(str(dockerfile), "sha256:toolchain"))
+            pinned = built_hash({"VCPKG_COMMIT": "1" * 40})
+            emptied = built_hash({"DUCKDB_CLI_SHA256": ""})
+            self.assertEqual(len({default, pinned, emptied}), 3)
+            self.assertEqual(pinned, built_hash({"VCPKG_COMMIT": "1" * 40, "UNRELATED_SETTING": "x"}))
+
     def test_openivm_toolchain_is_built_only_when_the_image_is_missing(self):
         existing = subprocess.CompletedProcess([], 0, "sha256:compiler\n", "")
         missing = subprocess.CompletedProcess([], 1, "", "No such image")
