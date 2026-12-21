@@ -1,6 +1,6 @@
 {
   "_design_notes": [
-    "Bench-only SF100 recipe. Harness 12e9545ab95bab4ce591bcf718b7a63782e5ff8b (#84 8d7bc03 + #135 temp-view patch + Fabric instrumentation); builder pinned to openivm-spark #182 fd7abb7d8a56ef18bd4ae1f8e8e974e7bc30d7d7 and its spark-ext/dev/pins.env (native 25f0758369c9e7ead1a18e36fad6fa0aa358349f)."
+    "Bench-only SF100 recipe. Harness 12e9545ab95bab4ce591bcf718b7a63782e5ff8b (#84 8d7bc03 + #135 temp-view patch + Fabric instrumentation); builder pinned to openivm-spark #182 629e03d259e61504ba442af6cac7f5024afb4a94 and its spark-ext/dev/pins.env (native 25f0758369c9e7ead1a18e36fad6fa0aa358349f)."
   ],
   "baseline": {
     "workload": "ivm-ds",
