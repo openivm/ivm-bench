@@ -4,12 +4,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { ContainerClient } from '@azure/storage-blob';
 import { openDataset } from './dashboard-data.ts';
 import { convert } from './dashboard-convert.mjs';
 import { canonical, digest, host } from './dashboard-metadata.mjs';
 import { convertPaired, writePairedSnapshot } from './dashboard-paired-convert.mjs';
 import { buildFixture, writeFixtureTree } from './dashboard-paired-fixture.mjs';
-import { canonicalName, cleanupPaired, parseCleanupArgs, producer, storageSettings, uploadPaired } from './dashboard-paired-publish.mjs';
+import { canonicalName, cleanupPaired, pairedCli, parseCleanupArgs, producer, storageSettings, uploadPaired } from './dashboard-paired-publish.mjs';
+import { dashboardStorage, PublishError } from './dashboard-storage.mjs';
 
 const temp = t => {
   const dir = mkdtempSync(join(tmpdir(), 'dashboard-paired-'));
@@ -131,7 +133,7 @@ function fakeContainer(initial = {}) {
     } };
 }
 
-test('shared-key publisher only writes owned, newer-or-equal runs under canonical names', async t => {
+test('paired publisher only writes owned, newer-or-equal runs under canonical names', async t => {
   const dir = temp(t);
   const synthetic = buildFixture(join(dir, 'synthetic'));
   const run = { run_id: '1234567890', run_attempt: '1' };
@@ -257,12 +259,70 @@ test('cleanup removes only expired blobs this producer owns under canonical name
   }
 });
 
-test('storage settings accept BASE64_ENV or plain variables but only for the paired container', () => {
-  const values = { BENCHMARK_STORAGE_ACCOUNT_NAME: 'ivmbench', BENCHMARK_STORAGE_ACCOUNT_KEY: 'k', BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC: 'parquet-openivm-spark' };
+function grant(container, overrides = {}) {
+  const query = new URLSearchParams({
+    sv: '2023-11-03', sr: 'c', spr: 'https', sp: 'rwdl', se: new Date(Date.now() + 3600000).toISOString(),
+    sig: Buffer.alloc(32, 251).toString('base64'), ...overrides,
+  });
+  return {
+    BENCHMARK_STORAGE_ACCOUNT_NAME: 'ivmbench', BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC: container,
+    BENCHMARK_STORAGE_CONTAINER_SAS_URL: `https://ivmbench.blob.core.windows.net/${container}?${query}`,
+  };
+}
+
+test('publishers preserve encoded signatures and reject cross-container grants, even through BASE64_ENV', () => {
+  const bench = grant('parquet-ivm-bench'), spark = grant('parquet-openivm-spark');
   const ids = { PAIRED_RUN_ID: '9', PAIRED_RUN_ATTEMPT: '2' };
-  const encoded = Buffer.from(Object.entries(values).map(([k, v]) => `${k}=${v}`).join('\n')).toString('base64');
-  assert.equal(storageSettings({ BASE64_ENV: encoded, ...ids }).container, 'parquet-openivm-spark');
-  assert.equal(storageSettings({ ...values, ...ids }).account, 'ivmbench');
-  assert.throws(() => storageSettings({ ...values, BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC: 'parquet', ...ids }), /container must be/);
-  assert.throws(() => storageSettings({ ...values, PAIRED_RUN_ID: 'x', PAIRED_RUN_ATTEMPT: '1' }), /decimal/);
+  const encoded = env => Buffer.from(Object.entries(env).map(([k, v]) => `export ${k}='${v}'`).join('\r\n')).toString('base64');
+  const check = (storage, env, name) => {
+    const [url, query] = env.BENCHMARK_STORAGE_CONTAINER_SAS_URL.split('?');
+    assert.equal(storage.client().getBlobClient(name).url, `${url}/${name}?${query}`);
+    assert.equal(storage.publicUrl, url);
+    assert.ok(!JSON.stringify(storage).includes('?'));
+  };
+  check(dashboardStorage(bench), bench, 'sf100/_server.parquet');
+  check(dashboardStorage({ BASE64_ENV: encoded(bench) }), bench, '_server.parquet');
+  check(storageSettings({ ...ids, BASE64_ENV: encoded(spark) }), spark, `${'a'.repeat(40)}.parquet`);
+  assert.throws(() => dashboardStorage(spark), PublishError);
+  assert.throws(() => storageSettings({ ...spark, ...ids, BASE64_ENV: encoded(bench) }), PublishError);
+  assert.throws(() => storageSettings({ ...spark, ...ids, PAIRED_RUN_ID: 'x' }), /decimal/);
+});
+
+test('rejects wrong endpoints, ambiguous or over-privileged grants, and invalid SAS lifetimes before Azure', () => {
+  const container = 'parquet-ivm-bench';
+  const env = grant(container), url = env.BENCHMARK_STORAGE_CONTAINER_SAS_URL;
+  const reject = value => assert.throws(() => dashboardStorage(value),
+    error => error instanceof PublishError && !error.message.includes('?'));
+  reject({ ...env, BENCHMARK_STORAGE_ACCOUNT_NAME: 'other' });
+  reject({ ...env, BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC: 'parquet' });
+  for (const invalid of [undefined, url.replace('https:', 'http:'), url.replace('ivmbench.', 'other.'),
+    url.replace(container, 'parquet-openivm-spark'), url.replace(container, `${container}/nested`),
+    url.replace(container, `other/../${container}`), `${url}#fragment`, `${url}&sp=rwdl`]) {
+    reject({ ...env, BENCHMARK_STORAGE_CONTAINER_SAS_URL: invalid });
+  }
+  const time = days => new Date(Date.now() + days * 86400000).toISOString();
+  for (const invalid of [{ sr: 'b' }, { spr: 'https,http' }, { sp: 'rwd' }, { sp: 'racwdl' },
+    { ss: 'b', srt: 'co' }, { skoid: 'other' }, { sv: '' }, { sig: '' }, { se: 'invalid' },
+    { se: time(-1) }, { st: time(1), se: time(2) }, { se: time(367) }, { st: time(-364), se: time(10) }]) {
+    reject(grant(container, invalid));
+  }
+});
+
+test('paired CLI returns an unsigned upload receipt and never echoes a failed signed request', async t => {
+  const env = { ...grant('parquet-openivm-spark'), PAIRED_RUN_ID: '1234567890', PAIRED_RUN_ATTEMPT: '1' };
+  const dir = temp(t);
+  writeFixtureTree(dir);
+  const { parquet } = writePairedSnapshot(dir, { dataset: 'ci' });
+  const stdout = t.mock.method(console, 'log', () => {});
+  const stderr = t.mock.method(console, 'error', () => {});
+  t.mock.method(ContainerClient.prototype, 'getBlockBlobClient', fakeContainer().getBlockBlobClient);
+  assert.equal(await pairedCli(['paired', join(dir, parquet), parquet], env), 0);
+  assert.deepEqual(JSON.parse(stdout.mock.calls[0].arguments[0]), {
+    status: 'uploaded', blob: parquet, etag: '1', url: `https://ivmbench.blob.core.windows.net/parquet-openivm-spark/${parquet}`,
+  });
+  t.mock.method(ContainerClient.prototype, 'listBlobsFlat', async function* () { throw new Error(this.url); });
+  assert.equal(await pairedCli(['paired-cleanup', '--dry-run'], env), 1);
+  assert.equal(stdout.mock.callCount(), 1);
+  assert.match(stderr.mock.calls[0].arguments[0], /Paired publish failed/);
+  assert.doesNotMatch(JSON.stringify(stderr.mock.calls.map(call => call.arguments)), /https:|sig=|%2B/);
 });
