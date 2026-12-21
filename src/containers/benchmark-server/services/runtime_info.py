@@ -65,6 +65,14 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 EVIDENCE_ENGINES = (*DUCKDB_ENGINES, "databricks-openivm")
 
 
+def executes_bundle(engine: str, workload: str, compiler_bench: bool) -> bool:
+    """Whether the engine's timed work runs the mounted bundle. Plain DuckDB runs the CLI only for IVM-DS and
+    compiler-bench; TPC-DI drives it through the Python module, so the bundle is not its engine."""
+    if engine == "duckdb":
+        return compiler_bench or workload == "extended-tpcds"
+    return True
+
+
 def bundle_dir(engine: str, repo_dir: str) -> Optional[str]:
     """The exported bundle the engine's stack mounts, as its compose file resolves it."""
     bin_root = os.path.join(repo_dir, "mount", "bin")

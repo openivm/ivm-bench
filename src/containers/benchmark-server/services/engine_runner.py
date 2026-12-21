@@ -353,8 +353,10 @@ class EngineRunner:
         the per-engine runtime file."""
         name = self._engine.name
         try:
-            bin_dir = runtime_info.bundle_dir(name, self._config.repo_dir)
-            evidence = runtime_info.build_evidence(name, bin_dir)
+            bin_dir = evidence = None
+            if runtime_info.executes_bundle(name, self._config.workload, self._compiler_bench_enabled()):
+                bin_dir = runtime_info.bundle_dir(name, self._config.repo_dir)
+                evidence = runtime_info.build_evidence(name, bin_dir)
             if evidence is not None:
                 self._result.extra["build_evidence"] = evidence
             record = runtime_info.collect(name, self._engine_mgr.runtime_images(), bin_dir, evidence)

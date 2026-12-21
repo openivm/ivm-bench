@@ -64,6 +64,42 @@ def write_spark(root: str, target="spark-3.5", commits=LOCK, pins=PINS, cli="v1.
         Path(root, runtime_info.SPARK_PINS_FILE).write_text(pins)
 
 
+class RecordRuntimeTest(unittest.TestCase):
+    def record(self, engine, workload, compiler_bench=False):
+        from models.config import BenchmarkConfig
+        from models.result import EngineResult
+        from services.engine_runner import EngineRunner
+
+        with tempfile.TemporaryDirectory() as repo:
+            bundle = runtime_info.bundle_dir(engine, repo)
+            os.makedirs(bundle)
+            write_duckdb(bundle)
+            runner = EngineRunner.__new__(EngineRunner)
+            runner._engine = mock.Mock()
+            runner._engine.name = engine
+            runner._config = BenchmarkConfig(engines=[engine], workload=workload, scale_factor=1)
+            runner._config.repo_dir = repo
+            runner._result = EngineResult(engine=engine)
+            runner._engine_mgr = mock.Mock(runtime_images=mock.Mock(return_value=["sha256:1"]))
+            runner._compiler_bench_enabled = mock.Mock(return_value=compiler_bench)
+            with mock.patch("subprocess.run", return_value=inspect_output()):
+                runner._record_runtime()
+            with open(os.path.join(repo, "mount", "results", str(runner._config.scale_factor), "dbt-server",
+                                   f"runtime-{engine}.json")) as handle:
+                return runner._result.extra.get("build_evidence"), json.load(handle)
+
+    def test_the_cli_bundle_is_evidence_only_for_arms_that_execute_it(self):
+        for engine, workload, bench in (("duckdb", "extended-tpcds", False), ("duckdb", "standard", True),
+                                        ("duckdb-openivm", "standard", False)):
+            evidence, record = self.record(engine, workload, bench)
+            self.assertEqual(evidence["status"], "verified", (engine, workload, bench))
+            self.assertEqual(record["build_evidence"], evidence)
+        evidence, record = self.record("duckdb", "standard")
+        self.assertIsNone(evidence)
+        self.assertNotIn("build_evidence", record)
+        self.assertEqual(record["artifact_hashes"], {"runtime_image": record["artifact_hashes"]["runtime_image"]})
+
+
 class BuildEvidenceTest(unittest.TestCase):
     def test_both_duckdb_arms_verify_the_shared_cli_and_its_checked_out_dependencies(self):
         with tempfile.TemporaryDirectory() as repo:
