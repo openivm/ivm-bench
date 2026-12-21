@@ -1,0 +1,49 @@
+{
+  "_design_notes": [
+    "Native-only bench tag on harness a307ac08f4737be9c12d8e13e995d5f53f2e367b (drafts #84 + #135 + main ccac0971). duckdb and duckdb-openivm share one CLI bundle (mount/bin/duckdb-openivm) built from src/containers/duckdb-openivm/Dockerfile at OPENIVM_COMMIT 85a7a3e6d5f4694aaf69091f67267e7478c59fe4 (openivm main, merge of #385; gitlinks lpts c4f42bf9, duckdb 8d78114e, extension-ci-tools c286b12c). Same-run control: plain DuckDB full recompute vs DuckDB OpenIVM, serial, identical threads/memory defaults and DuckDB default checkpoints, strict fallback, SF100 validation off. Native-only timing, not final integrated qualification; neither arm invokes the Spark builder."
+  ],
+  "baseline": {
+    "workload": "ivm-ds",
+    "scale_factor": 100,
+    "schedule": "serial",
+    "parallel": false,
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "batch_2_update_pct": "0",
+    "batch_2_delete_pct": "0",
+    "batch_3_update_pct": "0",
+    "batch_3_delete_pct": "0",
+    "engines": [
+      "duckdb",
+      "duckdb-openivm"
+    ],
+    "ivm_ds": {
+      "mode": "insertion",
+      "report_date": "2002-12-31",
+      "history_months": 12,
+      "batches": 3,
+      "statement_timeout_s": 3600,
+      "fallback_policy": "strict",
+      "validation_timeout_s": 14400
+    },
+    "feature_flags": {
+      "allow_engine_failures": false,
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": false,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true,
+      "extended_spark_profile": false,
+      "storage_metrics": false,
+      "spark_metrics_capture": false,
+      "preserve_raw": true
+    }
+  },
+  "experiments": [
+    {
+      "label": "Native IVM-DS SF100: DuckDB full recompute vs DuckDB OpenIVM, serial, insertion 100/1/0.01, profiles, validation OFF (performance only)"
+    }
+  ]
+}

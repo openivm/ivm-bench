@@ -23,7 +23,7 @@ FROM toolchain AS builder
 
 WORKDIR /src
 ARG OPENIVM_REPO=https://github.com/openivm/openivm.git
-ARG OPENIVM_COMMIT=f29deffa730772d053b97f9edeb617e7e16de16e
+ARG OPENIVM_COMMIT=85a7a3e6d5f4694aaf69091f67267e7478c59fe4
 RUN git clone "${OPENIVM_REPO}" . && \
     git checkout "${OPENIVM_COMMIT}" && \
     git submodule update --init --recursive
@@ -54,7 +54,7 @@ RUN set -eu; \
 
 FROM debian:bookworm-slim
 
-ARG OPENIVM_COMMIT=f29deffa730772d053b97f9edeb617e7e16de16e
+ARG OPENIVM_COMMIT=85a7a3e6d5f4694aaf69091f67267e7478c59fe4
 LABEL org.openivm.commit="${OPENIVM_COMMIT}"
 
 ARG DUCKDB_OPENIVM_DOCKERFILE_HASH=""
