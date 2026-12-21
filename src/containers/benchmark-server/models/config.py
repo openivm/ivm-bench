@@ -49,7 +49,7 @@ class EngineConfig:
 
     def env_dict(self) -> Dict[str, str]:
         """Return env vars to inject into docker compose."""
-        prefix = self.name.upper().replace("-", "_")
+        prefix = "CEDARDB" if self.name == "cedardb-mv" else self.name.upper().replace("-", "_")
         env = {
             f"{prefix}_CPUS": str(self.main_resources.cpus),
             f"{prefix}_MEM": self.main_resources.mem_str,
@@ -112,6 +112,10 @@ class EngineConfig:
         return env
 
 
+CEDARDB_ENGINES = {"cedardb", "cedardb-mv"}
+DIRECT_PARQUET_ENGINES = {"duckdb", "duckdb-openivm"} | CEDARDB_ENGINES
+
+
 ENGINE_PORTS = {
     "spark": 5001,
     "duckdb": 5002,
@@ -125,6 +129,8 @@ ENGINE_PORTS = {
     "dbspnet": 5009,
     "risingwave": 5011,
     "materialize-emulator": 5012,
+    "cedardb": 5013,
+    "cedardb-mv": 5014,
 }
 
 ENGINE_COMPOSE_FILES = {
@@ -140,6 +146,8 @@ ENGINE_COMPOSE_FILES = {
     "dbspnet": "docker/docker-compose.benchmark.dbspnet.yml",
     "risingwave": "docker/docker-compose.benchmark.risingwave.yml",
     "materialize-emulator": "docker/docker-compose.benchmark.materialize-emulator.yml",
+    "cedardb": "docker/docker-compose.benchmark.cedardb.yml",
+    "cedardb-mv": "docker/docker-compose.benchmark.cedardb.yml",
 }
 
 # Engine's primary service (None if dbt-server IS the engine).
@@ -159,6 +167,8 @@ ENGINE_MAIN_SERVICES = {
     "dbspnet": "dbspnet-server",
     "risingwave": "risingwave",
     "materialize-emulator": "materialize-emulator",
+    "cedardb": "cedardb",
+    "cedardb-mv": "cedardb",
 }
 
 # Containers whose CPU contributes to the controlled local-system metric.
@@ -173,6 +183,8 @@ ENGINE_COMPUTE_SERVICES = {
     "dbspnet": ("dbspnet-server",),
     "risingwave": ("risingwave",),
     "materialize-emulator": ("materialize-emulator",),
+    "cedardb": ("cedardb", "dbt-server"),
+    "cedardb-mv": ("cedardb", "dbt-server"),
 }
 
 # Cloud-consuming engines: the heavy query compute is offloaded to a remote

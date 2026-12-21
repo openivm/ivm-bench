@@ -5,6 +5,7 @@ import os
 from typing import Dict, List
 
 from models.config import (
+    DIRECT_PARQUET_ENGINES,
     ENGINE_COMPOSE_FILES,
     ENGINE_MAIN_SERVICES,
     ENGINE_PORTS,
@@ -92,7 +93,7 @@ def compute_engine_configs(config: BenchmarkConfig) -> Dict[str, EngineConfig]:
             main_mem -= RISINGWAVE_AUX_MEM_GB
 
         staging = "staging"
-        if config.parallel and engine not in ("duckdb", "duckdb-openivm"):
+        if config.parallel and engine not in DIRECT_PARQUET_ENGINES:
             staging = f"staging-{engine}"
 
         result[engine] = EngineConfig(

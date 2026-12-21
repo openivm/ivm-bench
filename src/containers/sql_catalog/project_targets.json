@@ -10,6 +10,7 @@
         "feldera",
         "risingwave",
         "materialize-emulator",
+        "cedardb",
         "spark",
         "spark-openivm"
       ],
@@ -74,6 +75,7 @@
         "fabric-openivm-jvm-35",
         "risingwave",
         "materialize-emulator",
+        "cedardb",
         "spark",
         "spark-openivm"
       ],
@@ -120,6 +122,10 @@
   ],
   "macros": [
     {
+      "engines": ["cedardb"],
+      "paths": ["materializations/materialized_view", "materializations/table"]
+    },
+    {
       "engines": [
         "materialize-emulator"
       ],
@@ -139,6 +145,7 @@
         "feldera",
         "risingwave",
         "materialize-emulator",
+        "cedardb",
         "spark",
         "spark-openivm"
       ],

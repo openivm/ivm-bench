@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 _BASE_TABLE_PAIRS = {
     "spark-openivm": "spark",
     "duckdb-openivm": "duckdb",
+    "cedardb-mv": "cedardb",
     "fabric-openivm-jvm-35": "fabric-jvm-35",
 }
 _RAW_REFERENCE_BASELINES = {"databricks-enzyme", "databricks-openivm"}

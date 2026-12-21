@@ -1,0 +1,14 @@
+tpcdi:
+  target: cedardb
+  outputs:
+    cedardb: &cedardb
+      type: postgres
+      host: "{{ env_var('CEDAR_HOST', 'localhost') }}"
+      port: "{{ env_var('CEDAR_PORT', '5432') | int }}"
+      dbname: postgres
+      user: postgres
+      password: "{{ env_var('CEDAR_PASSWORD', 'ivm-bench-Cedar2026') }}"
+      schema: public
+      threads: 1
+      sslmode: disable
+    cedardb-mv: *cedardb

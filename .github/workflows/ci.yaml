@@ -3,7 +3,7 @@
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 # - Runs ad hoc with a temporary Relay HTTPS sender URL in manual-run:
 #     gh workflow run ci.yaml --ref <branch> -f experiments_file=<path>
-# - Main pushes run two independent dashboard benchmarks: SF10 (eight local
+# - Main pushes run two independent dashboard benchmarks: SF10 (all local
 #   engines, OpenIVM validation on) and SF100 (five engines, validation off).
 # - Other dispatches can select local and cloud engines using the inputs below.
 # - Active main runs are not cancelled.
@@ -118,7 +118,7 @@ on:
         type: string
       engines:
         description: "Comma-separated engine list"
-        default: "databricks-enzyme,databricks-openivm,spark,spark-openivm,duckdb,duckdb-openivm,feldera,fabric-jvm-35,fabric-openivm-jvm-35,dbspnet,risingwave,materialize-emulator"
+        default: "databricks-enzyme,databricks-openivm,spark,spark-openivm,duckdb,duckdb-openivm,feldera,fabric-jvm-35,fabric-openivm-jvm-35,dbspnet,risingwave,materialize-emulator,cedardb,cedardb-mv"
         type: string
       preserve_raw:
         description: "Reuse mount/raw/ and mount/bin/ across runs (0 or 1)"
@@ -208,7 +208,7 @@ jobs:
       BATCH_3_UPDATE_PCT: ${{ matrix.config.batch_3_update_pct || '0' }}
       BATCH_3_DELETE_PCT: ${{ matrix.config.batch_3_delete_pct || '0' }}
       SCHEDULE: ${{ matrix.config.schedule || 'serial-host-parallel-cloud' }}
-      ENGINES: ${{ matrix.config.engines || 'databricks-enzyme,databricks-openivm,spark,spark-openivm,duckdb,duckdb-openivm,feldera,fabric-jvm-35,fabric-openivm-jvm-35,dbspnet,risingwave,materialize-emulator' }}
+      ENGINES: ${{ matrix.config.engines || 'databricks-enzyme,databricks-openivm,spark,spark-openivm,duckdb,duckdb-openivm,feldera,fabric-jvm-35,fabric-openivm-jvm-35,dbspnet,risingwave,materialize-emulator,cedardb,cedardb-mv' }}
       PRESERVE_RAW: ${{ matrix.config.preserve_raw || '1' }}
       OPENIVM_VALIDATE: ${{ matrix.config.openivm_validate || '0' }}
       OPENIVM_PROFILE_REFRESH: ${{ matrix.config.openivm_profile_refresh || '1' }}

@@ -14,6 +14,8 @@
     "dbspnet": {"kind": "local", "depends_on": []},
     "risingwave": {"kind": "local", "depends_on": []},
     "materialize-emulator": {"kind": "local", "depends_on": []},
+    "cedardb": {"kind": "local", "depends_on": ["cedardb-mv"]},
+    "cedardb-mv": {"kind": "local", "depends_on": ["cedardb"]},
     "databricks-enzyme": {"kind": "cloud", "depends_on": []},
     "databricks-openivm": {"kind": "cloud", "depends_on": []},
     "fabric-jvm-35": {"kind": "cloud", "depends_on": []},
@@ -35,6 +37,18 @@
     "src/containers/sql_catalog/skips.json"
   ],
   "rules": [
+    {
+      "engines": ["cedardb", "cedardb-mv"],
+      "paths": ["docker/docker-compose.benchmark.cedardb.yml"]
+    },
+    {
+      "engines": ["cedardb"],
+      "paths": [
+        "src/containers/dbt-server/dbt-projects/cedardb/**",
+        "src/containers/dbt-server/services/cedardb_sources.py",
+        "src/containers/benchmark-server/experiments/cedardb-smoke.json"
+      ]
+    },
     {
       "engines": ["spark"],
       "paths": [
