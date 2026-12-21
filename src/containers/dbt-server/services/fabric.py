@@ -758,6 +758,18 @@ def _in_window(ms, window_start_ms: int, window_end_ms: int) -> bool:
     return isinstance(ms, int) and window_start_ms <= ms <= window_end_ms
 
 
+def _window_suffix(parsed: dict, window_end_ms: int) -> str:
+    """What shows the log holds everything up to the window end: the application's end,
+    or a readable event past the caller's end plus clock slack. A log cut inside the
+    window would otherwise hide a later DROP or failed write there."""
+    if parsed["ended"]:
+        return "application_end"
+    last = parsed["last_ms"]
+    if isinstance(last, int) and last > window_end_ms + EVENTLOG_SPAN_SLACK_MS:
+        return "later_events"
+    return "unproven"
+
+
 def eventlog_gaps(parsed: dict, window_start_ms: Optional[int], window_end_ms: Optional[int],
                   rest_ids: Optional[Dict[str, list]] = None, application: Optional[str] = None,
                   attempt: Optional[str] = None) -> List[dict]:
@@ -808,6 +820,8 @@ def eventlog_gaps(parsed: dict, window_start_ms: Optional[int], window_end_ms: O
         unfinished = sum(1 for j in jobs if not isinstance(j.get("end_ms"), int))
         if unfinished:
             gaps.append({"reason": "jobs_unfinished_in_window", "count": unfinished})
+        if _window_suffix(parsed, window_end_ms) == "unproven":
+            gaps.append({"reason": "eventlog_window_suffix_unproven"})
     return gaps
 
 
@@ -979,6 +993,7 @@ def _eventlog_coverage(apps: List[str], parsed: Dict[str, dict], unavailable: Di
             problems.append({"reason": "no_sql_in_window"})
         summary["started_in_window"] = [app for app in in_window if (parsed[app]["application"] or {}).get(
             "start_ms", window_start_ms) > window_start_ms]
+        summary["window_suffix"] = {app: _window_suffix(parsed[app], window_end_ms) for app in in_window}
         models = _normalise_models(models)
         if models is None:
             problems.append({"reason": "window_models_unavailable"})

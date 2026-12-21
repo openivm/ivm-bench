@@ -27,10 +27,11 @@ PLAN = {"nodeName": "SortMergeJoin", "children": [
     {"nodeName": "Exchange hashpartitioning(private_col#1, 200)", "children": []}]}
 
 
-def statement_log(statements, *, first_ms=T0 - 60_000):
+def statement_log(statements, *, first_ms=T0 - 60_000, ended=True, trailing_bad=False):
     """An event log of Livy statements ``(number, text, executions)``; an execution is a
     dict with ``at=(start, end)`` and optional ``nested``, ``error``, ``job`` (a job
-    result, or None for no job) and ``ended``."""
+    result, or None for no job) and ``ended``. ``ended`` closes it with the
+    application's end; otherwise it is cut after its last event."""
     events = [{"Event": "SparkListenerLogStart", "Spark Version": "3.5.1"},
               {"Event": "SparkListenerApplicationStart", "App ID": "app", "App Attempt ID": "1",
                "Timestamp": first_ms}]
@@ -58,7 +59,13 @@ def statement_log(statements, *, first_ms=T0 - 60_000):
                 events.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd",
                                "executionId": sql_id, "time": end, "errorMessage": execution.get("error")})
             sql_id += 1
-    return {"eventlog_v2_app/events_1_app": "\n".join(json.dumps(event) for event in events) + "\n"}
+    if ended:
+        last = max(e.get("time", e.get("Completion Time", first_ms)) for e in events[1:])
+        events.append({"Event": "SparkListenerApplicationEnd", "Timestamp": last + 1000})
+    text = [json.dumps(event) for event in events]
+    if trailing_bad:
+        text.append('{"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionSt')
+    return {"eventlog_v2_app/events_1_app": "\n".join(text) + "\n"}
 
 
 # r2 run 50249464888, openivm batch 1: the window's last two models, at their real
@@ -73,7 +80,7 @@ def ex(start, duration, **options):
     return {"at": (S + start, S + start + duration), **options}
 
 
-def r2_last_models(*, create_313=None, extra=()):
+def r2_last_models(*, create_313=None, extra=(), **log):
     statements = [
         (310, CREATE.format(PREV), [ex(-3100, 7100), ex(2244, 82, nested=True), ex(6477, 2, job=None)]),
         (311, "EXPLAIN " + CREATE.format(LAST), [ex(8704, 3071, job=None), ex(9755, 93), ex(11788, 4, job=None)]),
@@ -82,7 +89,7 @@ def r2_last_models(*, create_313=None, extra=()):
             ex(14229, 9340, job=None), ex(19631, 87, nested=True), ex(20038, 1426), ex(21597, 220),
             ex(23578, 2, job=None)] if create_313 is None else create_313),
         *extra]
-    return statement_log(statements)
+    return statement_log(statements, **log)
 
 
 def r2_callers(last_sql=None, last_span=(1797595093692, 11.53)):
@@ -94,9 +101,10 @@ def r2_callers(last_sql=None, last_span=(1797595093692, 11.53)):
 
 
 def event_log(sql_ids, *, first_ms=T0 - 60_000, step_ms=1000, start_event=True, end_open=(), parts=1,
-              app="app", attempt="1", drop=lambda event: False, bad_after=None, trailing_bad=False):
+              app="app", attempt="1", drop=lambda event: False, bad_after=None, trailing_bad=False, ended=True):
     """A Spark event log: per ID one Livy statement refreshing model ``m<ID>`` with one SQL
-    execution, job and stage, ``step_ms`` apart. ``drop`` removes chosen events."""
+    execution, job and stage, ``step_ms`` apart. ``drop`` removes chosen events;
+    ``ended`` closes it with the application's end."""
     events = [{"Event": "SparkListenerLogStart", "Spark Version": "3.5.1"}]
     if start_event:
         events.append({"Event": "SparkListenerApplicationStart", "App ID": app, "App Attempt ID": attempt,
@@ -121,6 +129,9 @@ def event_log(sql_ids, *, first_ms=T0 - 60_000, step_ms=1000, start_event=True, 
         if i not in end_open:
             events.append({"Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd",
                            "executionId": i, "time": at + 500})
+    if ended:
+        events.append({"Event": "SparkListenerApplicationEnd",
+                       "Timestamp": first_ms + (len(sql_ids) + 1) * step_ms + 1000})
     text = [json.dumps(event) for event in events if not drop(event)]
     if bad_after is not None:
         text.insert(bad_after, '{"Event": "SparkListenerJobSt')
@@ -257,7 +268,7 @@ class FabricSparkHistoryTest(unittest.TestCase):
         ids = list(range(2037))
         summary, rows, urls, calls = self._export(
             [{"id": i} for i in range(1037, 2037)],
-            event_log(ids, step_ms=1200, parts=3, trailing_bad=True), models=timed_spans(ids, step_ms=1200))
+            event_log(ids, step_ms=1200, parts=3), models=timed_spans(ids, step_ms=1200))
         self.assertEqual(summary["status"], "ok", summary)
         self.assertTrue(summary["closed_session"])
         self.assertEqual(sum(1 for r in rows if r["kind"] == "eventlog_sql"), 2037)
@@ -344,6 +355,39 @@ class FabricSparkHistoryTest(unittest.TestCase):
                                    models=timed_models(ids, first_ms=T0 + 30_000))
         self.assertEqual(summary["eventlog"]["status"], "ok", summary["eventlog"])
         self.assertEqual(summary["eventlog"]["started_in_window"], ["app"])
+
+    def test_log_cut_inside_the_window_never_proves_it(self):
+        # All timed writes are present; the archive stops before a later in-window DROP.
+        drop = (314, f"DROP TABLE IF EXISTS `{LAST}`", [ex(23800, 50, job=None)])
+        end = R2_WINDOW[1]
+
+        def after_end(ms):
+            # Its job ends 10 ms later: the log's newest event is ``end + ms + 10``.
+            return (315, "SELECT count(*) FROM `stg_private`", [{"at": (end + ms, end + ms + 10)}])
+
+        cases = {
+            "complete": (r2_last_models(), "application_end", True),
+            "complete_with_later_drop": (r2_last_models(extra=[drop]), "application_end", False),
+            "clean_cut": (r2_last_models(ended=False), "unproven", False),
+            "trailing_partial_record": (r2_last_models(ended=False, trailing_bad=True), "unproven", False),
+            "later_event_within_clock_slack": (r2_last_models(
+                extra=[after_end(fabric.EVENTLOG_SPAN_SLACK_MS - 10)], ended=False, trailing_bad=True),
+                "unproven", False),
+            "later_event_beyond_clock_slack": (r2_last_models(
+                extra=[after_end(fabric.EVENTLOG_SPAN_SLACK_MS - 9)], ended=False, trailing_bad=True),
+                "later_events", True),
+        }
+        for label, (files, suffix, proven) in cases.items():
+            for callers in (r2_callers(), [PREV, LAST]):
+                with self.subTest(case=label, caller_spans=not isinstance(callers[0], str)):
+                    summary, _ = self._r2(files, callers)
+                    coverage = summary["eventlog"]
+                    self.assertEqual(coverage["window_suffix"], {"app": suffix})
+                    self.assertEqual(coverage["status"] == "ok", proven, coverage)
+                    self.assertEqual(summary["status"] == "ok", proven)
+                    self.assertEqual("eventlog_window_suffix_unproven" in [g["reason"] for g in coverage["gaps"]],
+                                     suffix == "unproven")
+                    self.assertTrue(summary["closed_session"])
 
     def test_false_complete_histories_stay_partial(self):
         ids = range(300)
