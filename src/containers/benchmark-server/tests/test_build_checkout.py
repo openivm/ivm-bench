@@ -15,7 +15,7 @@ sys.path.insert(0, str(BENCHMARK_SERVER))
 
 from models.config import BenchmarkConfig
 from services.docker_manager import DockerManager
-from services.orchestrator import Orchestrator, _spark_builder_source_hash
+from services.orchestrator import SPARK_BUILD_ARGS, Orchestrator, _spark_builder_source_hash
 
 
 class BuildCheckoutTest(unittest.TestCase):
@@ -59,7 +59,7 @@ class BuildCheckoutTest(unittest.TestCase):
                                                                    return_value="sha256:toolchain"), \
                         patch("services.orchestrator.DockerManager") as manager, \
                         patch("services.orchestrator.subprocess.run", return_value=cold):
-                    for key in ("VCPKG_COMMIT", "DUCKDB_CLI_SHA256"):
+                    for key in (*SPARK_BUILD_ARGS, "SPARK_OPENIVM_BUILDER_TAG", "SPARK_OPENIVM_DOCKERFILE_HASH"):
                         if key not in environ:
                             os.environ.pop(key, None)
                     orchestrator._run_spark_openivm_build()
