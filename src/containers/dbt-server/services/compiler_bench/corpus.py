@@ -30,12 +30,15 @@ ENGINE_DIALECTS: Dict[str, str] = {
     "spark": "spark",
     "spark-openivm": "spark",
     "databricks-enzyme": "spark",
+    "databricks-openivm": "spark",
     "fabric-jvm-35": "spark",
     "fabric-openivm-jvm-35": "spark",
     "feldera": "feldera",
     # RisingWave speaks PostgreSQL; the adapter strips the
     # length/precision type parameters its parser rejects.
     "risingwave": "postgres",
+    "materialize-emulator": "postgres",
+    "dbspnet": "postgres",
 }
 
 
@@ -50,6 +53,11 @@ class Query:
     #: True when every dialect could express this query — the only subset over
     #: which cross-engine percentages are comparable.
     in_common: bool = False
+    pair_id: str = ""
+    pair_variant: str = ""
+    query_family: str = ""
+    submitted_sql_sha256: str = ""
+    source_sql: str = ""
 
 
 @dataclass
@@ -131,6 +139,10 @@ def load(engine: str, *, limit: int = 0, root: Optional[Path] = None) -> Corpus:
                     # as a translation failure rather than running empty SQL.
                     translated = False
                     row["error"] = f"translated SQL missing at {sql_path}"
+            source_path = dialect_dir / "reference_queries" / f"{name}.sql"
+            source_sql = ""
+            if dialect == "feldera" and translated and source_path.is_file():
+                source_sql = source_path.read_text(encoding="utf-8").strip()
             raw_meta = (row.get("meta_is_incremental") or "").strip()
             queries.append(
                 Query(
@@ -140,6 +152,11 @@ def load(engine: str, *, limit: int = 0, root: Optional[Path] = None) -> Corpus:
                     translation_error="" if translated else (row.get("error") or ""),
                     meta_is_incremental=bool(int(raw_meta)) if raw_meta else None,
                     in_common=name in common,
+                    pair_id=row.get("pair_id") or "",
+                    pair_variant=row.get("pair_variant") or "",
+                    query_family=row.get("query_family") or "",
+                    submitted_sql_sha256=row.get("submitted_sql_sha256") or "",
+                    source_sql=source_sql,
                 )
             )
 

@@ -347,7 +347,8 @@ def _mask_tokens(sql):
     tokens = []
 
     def replace(match):
-        token = f"SQLCATALOGTOKEN{len(tokens)}"
+        # Delimit the index so restoring token 1 cannot consume token 10.
+        token = f"SQLCATALOGTOKEN{len(tokens)}X"
         while token in sql:
             token += "X"
         tokens.append((token, match.group(0)))

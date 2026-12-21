@@ -280,7 +280,7 @@ class FabricBatchCacheTest(unittest.TestCase):
                 patch.object(fabric, "RAW_DELTA_DIR", raw),
                 patch.object(fabric, "resolve_cache_lakehouse", return_value="cache"),
                 patch.object(fabric, "_dfs_exists", return_value=False),
-                patch.object(fabric, "_azcopy", upload),
+                patch.object(fabric, "stage_directory", upload),
                 patch.object(fabric, "_dfs_put_marker"),
             ):
                 result = fabric.seed_cache_batch(10, 2)

@@ -3,11 +3,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 from flask import Flask
 from handlers.materialize_emulator import bp
 from services.materialize_fence import expected_models, fence_outputs
+from services.compiler_bench.engines import get_adapter
 
 
 class MaterializeReplicaTests(unittest.TestCase):
@@ -30,6 +32,33 @@ class MaterializeReplicaTests(unittest.TestCase):
             response = app.test_client().post("/status/materialize-emulator")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["workers"], 1)
+
+
+class MaterializeCompilerTests(unittest.TestCase):
+    def test_paired_plans_and_bag_probes_use_each_views_output_types(self):
+        adapter = get_adapter("materialize-emulator")
+        adapter._paired = True
+        float_result = SimpleNamespace(name="value", type_code=701)
+        numeric_result = SimpleNamespace(name="value", type_code=1700)
+        adapter._execute = Mock(side_effect=[
+            ([], [float_result]), ([], ()), ([], ()), ([('float plan',)], ()),
+            ([], [numeric_result]), ([], ()), ([], ()), ([('numeric plan',)], ()),
+            ([(0,)], ()), ([(0,)], ()),
+        ])
+        float_sql, numeric_sql = "SELECT avg(a) FROM t", "SELECT avg(b) FROM t"
+        for name, query in (("cb_mv_1", float_sql), ("cb_mv_2", numeric_sql)):
+            adapter.run_base_query(query, timeout_s=10)
+            adapter.create_mv(name, query, timeout_s=10)
+            self.assertEqual(adapter.classify(name, query, timeout_s=10), "incremental")
+            self.assertEqual(adapter._execute.call_args.args[0], f"EXPLAIN PHYSICAL PLAN FOR MATERIALIZED VIEW {name}")
+        self.assertEqual(adapter.planner_output(), "numeric plan")
+
+        self.assertTrue(adapter.verify("cb_mv_1", float_sql, timeout_s=10))
+        float_probe = adapter._execute.call_args.args[0]
+        self.assertIn("ROUND(CAST(c0 AS NUMERIC), 10)", float_probe)
+        self.assertEqual(float_probe.upper().count("EXCEPT ALL"), 2)
+        self.assertTrue(adapter.verify("cb_mv_2", numeric_sql, timeout_s=10))
+        self.assertNotIn("ROUND", adapter._execute.call_args.args[0])
 
 
 class MaterializeManifestTests(unittest.TestCase):

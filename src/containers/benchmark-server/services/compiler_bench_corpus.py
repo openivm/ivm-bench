@@ -9,7 +9,8 @@ The corpus is native DuckDB/OpenIVM SQL over a TPC-C schema.  DuckDB-family
 engines receive that source SQL directly; routing their own benchmark through a
 SQL translator would change what is being measured and can reject valid native
 constructs.  Only engines with a different SQL dialect receive an LPTS-rendered
-equivalent, planned through DuckDB's optimizer first.
+equivalent for the coverage survey. The paired survey translates syntax without
+optimizing the input, so distinct formulations reach the target engine.
 
 Two properties make the artifact cacheable and engine-agnostic:
 
@@ -17,11 +18,10 @@ Two properties make the artifact cacheable and engine-agnostic:
     per-dialect corpus works for every engine sharing that dialect regardless of
     its catalog/schema layout — each engine sets its own session default before
     running. (Without it the *local* planning catalog would leak into the SQL.)
-  * target rendering depends only on (corpus revision, lpts revision, dialect,
-    schema), none of which vary per experiment.  The native DuckDB corpus does
-    not depend on LPTS.
+  * target rendering depends on the corpus, translator revision, dialect, and
+    schema. The native DuckDB corpus does not depend on a translator.
 
-For cross-engine targets, queries LPTS cannot express in that target dialect are
+For cross-engine targets, queries the translator cannot express in that dialect are
 recorded as ``translation_failed`` and reported as their own bucket. They are
 NOT silently dropped: a query missing from an engine's corpus would otherwise
 inflate that engine's success rate.  Native DuckDB/OpenIVM queries never enter
@@ -35,6 +35,7 @@ Outputs, under ``mount/compiler-bench/corpus/``:
     <dialect>/translation.csv     per-query status + error for the whole corpus
     <dialect>/schema.sql          base-table DDL in that dialect
     <dialect>/deltas.sql          delta-pool DML in that dialect
+    feldera/reference_queries/    source SQL for independent validation
 """
 
 from __future__ import annotations
@@ -48,15 +49,21 @@ import os
 import random
 import re
 import subprocess
+import tarfile
+from urllib.request import urlopen
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+import sqlglot
+from sqlglot.errors import ErrorLevel, SqlglotError
 
 from sql_catalog import load_sql
 
 logger = logging.getLogger(__name__)
 
 CORPUS_SUBDIR = "tpcc"
+PAIR_CORPUS_PIN = "e92e5f15cec798d49a0259643ad5b99a8670f22c"
 
 
 def _sql(engine: str, name: str, **params) -> str:
@@ -74,10 +81,13 @@ ENGINE_DIALECTS: Dict[str, str] = {
     "spark": "spark",
     "spark-openivm": "spark",
     "databricks-enzyme": "spark",
+    "databricks-openivm": "spark",
     "fabric-jvm-35": "spark",
     "fabric-openivm-jvm-35": "spark",
     "feldera": "feldera",
     "risingwave": "postgres",
+    "materialize-emulator": "postgres",
+    "dbspnet": "postgres",
 }
 
 
@@ -270,7 +280,7 @@ def tpcc_delta_pool(scale_factor: int, engine: str) -> List[str]:
         elif kind < 85:
             deltas.append(
                 _sql(
-                    engine, "tpcc_delta_insert_history", c=c, d=d,
+                    engine, "tpcc_delta_insert_history", c=c, d=d, w=w,
                     date="2026-01-01 00:00:00", amt=amt,
                 )
             )
@@ -315,29 +325,60 @@ def read_corpus(queries_dir: Path) -> List[CorpusQuery]:
     no other benchmark engine has that catalog. The query itself remains useful
     cross-engine coverage.
     """
-    queries: List[CorpusQuery] = []
+    queries = []
     for path in sorted(queries_dir.glob("*.sql")):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        meta: dict = {}
-        body_lines: List[str] = []
-        for line in text.splitlines():
-            match = _META_RE.match(line)
-            if match and not meta:
-                try:
-                    meta = json.loads(match.group(1))
-                except json.JSONDecodeError:
-                    meta = {}
-                continue
-            if line.strip().startswith("--"):
-                continue
-            body_lines.append(line)
-        sql = "\n".join(body_lines).strip().rstrip(";").strip()
-        if path.name.startswith("ducklake"):
-            sql = re.sub(r"\bdl\.", "", sql, flags=re.IGNORECASE)
-        if not sql:
-            continue
-        queries.append(CorpusQuery(name=path.stem, sql=sql, meta=meta))
+        query = _parse_query(path.name, path.read_text(encoding="utf-8", errors="replace"))
+        if query is not None:
+            queries.append(query)
     return queries
+
+
+def _parse_query(filename: str, text: str) -> Optional[CorpusQuery]:
+    meta = {}
+    body_lines = []
+    for line in text.splitlines():
+        match = _META_RE.match(line)
+        if match and not meta:
+            try:
+                meta = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                meta = {}
+            continue
+        if not line.strip().startswith("--"):
+            body_lines.append(line)
+    sql = "\n".join(body_lines).strip().rstrip(";").strip()
+    if filename.startswith("ducklake"):
+        sql = re.sub(r"\bdl\.", "", sql, flags=re.IGNORECASE)
+    return CorpusQuery(name=Path(filename).stem, sql=sql, meta=meta) if sql else None
+
+
+def _read_pairs(queries: Sequence[CorpusQuery]) -> List[CorpusQuery]:
+    pairs = [query for query in queries if query.meta.get("suite") == "stress"]
+    if not pairs:
+        url = f"https://codeload.github.com/openivm/openivm/tar.gz/{PAIR_CORPUS_PIN}"
+        with urlopen(url, timeout=120) as response:
+            with tarfile.open(fileobj=response, mode="r|gz") as archive:
+                for member in archive:
+                    match = re.fullmatch(r"[^/]+/benchmark/queries/tpcc/(stress_\d+_(?:challenge|control)\.sql)", member.name)
+                    if match and member.isfile():
+                        query = _parse_query(match[1], archive.extractfile(member).read().decode())
+                        if query is not None:
+                            pairs.append(query)
+    by_pair = {}
+    for query in pairs:
+        pair_id = query.meta.get("pair")
+        family = query.meta.get("family")
+        variant = query.meta.get("variant")
+        if not pair_id or not family or variant not in ("challenge", "control"):
+            raise ValueError(f"invalid paired query metadata in {query.name}")
+        by_pair.setdefault(pair_id, []).append((variant, family))
+    if len(by_pair) != 250 or any(
+        sorted(v for v, _ in pair) != ["challenge", "control"]
+        or len({family for _, family in pair}) != 1
+        for pair in by_pair.values()
+    ):
+        raise ValueError("the stress suite must contain 250 complete pairs")
+    return sorted(pairs, key=lambda query: (query.meta["pair"], query.meta["variant"]))
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +386,29 @@ def read_corpus(queries_dir: Path) -> List[CorpusQuery]:
 # ---------------------------------------------------------------------------
 
 _TRANSLATE_MARKER = "__lpts_q__"
-_CORPUS_FORMAT_VERSION = 4
+_CORPUS_FORMAT_VERSION = 8
+
+
+def _translate_pair_queries(
+    queries: Sequence[CorpusQuery], dialect: str,
+) -> Dict[str, Tuple[bool, str]]:
+    # SQLGlot has no Feldera dialect. PostgreSQL rendering preserves the
+    # standard SQL formulations used in the paired corpus.
+    target = "postgres" if dialect == "feldera" else dialect
+    results = {}
+    for query in queries:
+        try:
+            rendered = sqlglot.transpile(
+                query.sql, read="duckdb", write=target,
+                error_level=ErrorLevel.RAISE, unsupported_level=ErrorLevel.RAISE,
+            )
+            if len(rendered) != 1 or not rendered[0].strip():
+                results[query.name] = (False, "expected one nonempty query")
+                continue
+            results[query.name] = (True, rendered[0])
+        except SqlglotError as exc:
+            results[query.name] = (False, str(exc))
+    return results
 
 
 class Translator:
@@ -535,15 +598,18 @@ class CorpusPaths:
 
 
 def _cache_key(
-    dialects: Sequence[str], queries: Sequence[CorpusQuery], lpts_sha: str
+    dialects: Sequence[str], queries: Sequence[CorpusQuery], lpts_sha: str,
+    scale_factor: int = 3,
 ) -> str:
     digest = hashlib.sha256()
     digest.update(str(_CORPUS_FORMAT_VERSION).encode())
     digest.update(b"\0".join(d.encode() for d in sorted(dialects)))
     digest.update(lpts_sha.encode())
+    digest.update(str(scale_factor).encode())
     for query in queries:
         digest.update(query.name.encode())
         digest.update(query.sql.encode())
+        digest.update(json.dumps(query.meta, sort_keys=True).encode())
     return digest.hexdigest()
 
 
@@ -573,6 +639,7 @@ def prepare(
     scale_factor: int = 3,
     limit: int = 0,
     force: bool = False,
+    query_suite: str = "coverage",
 ) -> dict:
     """Translate the TPC-C corpus for every dialect ``engines`` need.
 
@@ -590,7 +657,7 @@ def prepare(
             f"duckdb-openivm binary not found at {paths.duckdb_bin} — "
             "the duckdb-openivm build must run before compiler-bench prep"
         )
-    needs_lpts = any(dialect != "duckdb" for dialect in dialects)
+    needs_lpts = query_suite == "coverage" and any(dialect != "duckdb" for dialect in dialects)
     if needs_lpts and not paths.lpts_extension.exists():
         raise RuntimeError(
             f"LPTS extension not found at {paths.lpts_extension} — "
@@ -603,13 +670,21 @@ def prepare(
         )
 
     queries = read_corpus(paths.corpus_src)
+    if query_suite == "pairs":
+        if limit % 2:
+            raise ValueError("paired compiler-bench limit must be even")
+        queries = _read_pairs(queries)
+    elif query_suite == "coverage":
+        queries = [query for query in queries if query.meta.get("suite") != "stress"]
+    else:
+        raise ValueError(f"unknown compiler-bench query suite {query_suite!r}")
     if limit:
         queries = queries[:limit]
     if not queries:
         raise RuntimeError(f"no queries found in {paths.corpus_src}")
 
     lpts_sha = _lpts_sha(paths.lpts_extension) if needs_lpts else "not-used"
-    key = _cache_key(dialects, queries, lpts_sha)
+    key = _cache_key(dialects, queries, lpts_sha, scale_factor)
     meta_path = paths.root / "meta.json"
     if not force and meta_path.exists():
         try:
@@ -649,15 +724,23 @@ def prepare(
             # LPTS can only lose coverage (and previously made one extreme
             # query crash the translator, falsely excluding its whole batch).
             results = {query.name: (True, query.sql) for query in queries}
+            translation = "native"
+        elif query_suite == "pairs":
+            results = _translate_pair_queries(queries, dialect)
+            translation = f"sqlglot {sqlglot.__version__}"
         else:
             assert translator is not None
             results = translator.translate(queries, dialect)
+            translation = "lpts"
         dialect_dir = paths.root / dialect
         queries_dir = dialect_dir / "queries"
         if queries_dir.exists():
             for stale in queries_dir.glob("*.sql"):
                 stale.unlink()
         queries_dir.mkdir(parents=True, exist_ok=True)
+        if dialect == "feldera":
+            reference_dir = dialect_dir / "reference_queries"
+            reference_dir.mkdir(exist_ok=True)
 
         rows = []
         ok = 0
@@ -665,6 +748,8 @@ def prepare(
             success, payload = results.get(query.name, (False, "no result"))
             if success:
                 (queries_dir / f"{query.name}.sql").write_text(payload + "\n", encoding="utf-8")
+                if dialect == "feldera":
+                    (reference_dir / f"{query.name}.sql").write_text(query.sql + "\n", encoding="utf-8")
                 ok += 1
             rows.append(
                 {
@@ -675,13 +760,20 @@ def prepare(
                         else int(query.meta_is_incremental)
                     ),
                     "error": "" if success else payload,
+                    "pair_id": query.meta.get("pair", ""),
+                    "pair_variant": query.meta.get("variant", ""),
+                    "query_family": query.meta.get("family", ""),
+                    "submitted_sql_sha256": hashlib.sha256(payload.encode()).hexdigest() if success else "",
                 }
             )
         translatable[dialect] = {r["query_name"] for r in rows if r["status"] == "translated"}
 
         buf = io.StringIO()
         writer = csv.DictWriter(
-            buf, fieldnames=["query_name", "status", "meta_is_incremental", "error"]
+            buf, fieldnames=[
+                "query_name", "status", "meta_is_incremental", "error",
+                "pair_id", "pair_variant", "query_family", "submitted_sql_sha256",
+            ]
         )
         writer.writeheader()
         writer.writerows(rows)
@@ -695,6 +787,7 @@ def prepare(
         )
 
         per_dialect[dialect] = {
+            "translation": translation,
             "translated": ok,
             "translation_failed": len(queries) - ok,
             "pct_translated": round(100.0 * ok / len(queries), 2),
@@ -737,6 +830,7 @@ def prepare(
         "cache_key": key,
         "scale_factor": scale_factor,
         "query_count": len(queries),
+        "query_suite": query_suite,
         "common_count": len(common),
         "dialects": per_dialect,
         "engines": {e: ENGINE_DIALECTS[e] for e in engines if e in ENGINE_DIALECTS},

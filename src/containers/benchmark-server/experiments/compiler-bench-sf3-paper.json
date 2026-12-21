@@ -1,0 +1,84 @@
+{
+  "_comment": [
+    "Paper SQL coverage at TPC-C SF3, in one CI job. Experiments and engines run serially.",
+    "Run paired maintenance on supported engines. Use Enzyme's planner-only probe for the broad corpus.",
+    "The paired corpus is imported independently of the OpenIVM execution pin."
+  ],
+  "baseline": {
+    "scale_factor": 3,
+    "engines": ["duckdb-openivm", "spark-openivm", "feldera"],
+    "parallel": false,
+    "schedule": "serial",
+    "feature_flags": {
+      "compiler_bench": true,
+      "openivm_validate": false,
+      "openivm_profile_refresh": false,
+      "openivm_query_log": true,
+      "storage_metrics": false,
+      "spark_metrics_capture": false
+    },
+    "compiler_bench": {
+      "scale_factor": 3,
+      "timeout_s": 90,
+      "verify": true,
+      "delta_batch_size": 10
+    }
+  },
+  "experiments": [
+    {
+      "label": "compiler-sf3-pairs-duckdb",
+      "engines": ["duckdb-openivm"],
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {
+      "label": "compiler-sf3-pairs-spark-feldera",
+      "engines": ["spark-openivm", "feldera"],
+      "feature_flags": {"spark_metrics_capture": true},
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {
+      "label": "compiler-sf3-pairs-enzyme",
+      "engines": ["databricks-enzyme"],
+      "compiler_bench": {"query_suite": "pairs", "timeout_s": 900}
+    },
+    {
+      "label": "compiler-sf3-pairs-risingwave",
+      "engines": ["risingwave"],
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {
+      "label": "compiler-sf3-pairs-materialize",
+      "engines": ["materialize-emulator"],
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {
+      "label": "compiler-sf3-pairs-fabric",
+      "engines": ["fabric-openivm-jvm-35"],
+      "feature_flags": {"extended_spark_profile": true},
+      "compiler_bench": {"query_suite": "pairs", "timeout_s": 180}
+    },
+    {
+      "label": "compiler-sf3-pairs-databricks-openivm",
+      "engines": ["databricks-openivm"],
+      "compiler_bench": {"query_suite": "pairs", "timeout_s": 180}
+    },
+    {
+      "label": "compiler-sf3-pairs-dbspnet",
+      "engines": ["dbspnet"],
+      "compiler_bench": {"query_suite": "pairs"}
+    },
+    {"label": "compiler-sf3-coverage-duckdb", "engines": ["duckdb-openivm"]},
+    {"label": "compiler-sf3-coverage-spark", "engines": ["spark-openivm"]},
+    {"label": "compiler-sf3-coverage-feldera", "engines": ["feldera"]},
+    {"label": "compiler-sf3-coverage-risingwave", "engines": ["risingwave"]},
+    {"label": "compiler-sf3-coverage-materialize", "engines": ["materialize-emulator"]},
+    {"label": "compiler-sf3-coverage-fabric", "engines": ["fabric-openivm-jvm-35"]},
+    {"label": "compiler-sf3-coverage-databricks-openivm", "engines": ["databricks-openivm"]},
+    {"label": "compiler-sf3-coverage-dbspnet", "engines": ["dbspnet"]},
+    {
+      "label": "compiler-sf3-coverage-enzyme",
+      "engines": ["databricks-enzyme"],
+      "compiler_bench": {"classify_only": true, "verify": false}
+    }
+  ]
+}

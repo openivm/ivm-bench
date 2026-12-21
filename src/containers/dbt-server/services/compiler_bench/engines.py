@@ -97,6 +97,15 @@ class EngineAdapter:
     def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return UNKNOWN
 
+    def maintenance_statements(self) -> Sequence[dict]:
+        return ()
+
+    def planner_output(self) -> str:
+        return ""
+
+    def plan_artifacts(self) -> dict:
+        return {}
+
     def apply_deltas(self, statements: Sequence[str], *, timeout_s: float) -> None:
         raise NotImplementedError
 
@@ -536,6 +545,27 @@ def _tpcc_data_dir(corpus: Corpus) -> str:
 class DuckDBOpenIVMAdapter(_DuckDBCliAdapter):
     name = "duckdb-openivm"
 
+    def _preamble(self) -> List[str]:
+        statements = super()._preamble()
+        if self._corpus and self._corpus.meta.get("query_suite") == "pairs":
+            statements.append(_sql(self.name, "duckdb_openivm_archive_plans"))
+        return statements
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
+        self._maintenance_statements = []
+        if not self._corpus or self._corpus.meta.get("query_suite") != "pairs":
+            return UNKNOWN
+        out = self._run(
+            [_sql(self.name, "duckdb_openivm_read_plan", mv_name=mv_name)],
+            timeout_s=timeout_s, json_out=True,
+        )
+        rows = json.loads(out) if out.strip() else []
+        self._maintenance_statements = [{"stmt_order": row["stmt_order"], "sql": row["sql"]} for row in rows]
+        return (rows[0]["observed_refresh"] or UNKNOWN) if rows else UNKNOWN
+
+    def maintenance_statements(self) -> Sequence[dict]:
+        return getattr(self, "_maintenance_statements", ())
+
     def create_mv(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
         try:
             self._run(
@@ -597,6 +627,9 @@ class DuckDBAdapter(_DuckDBCliAdapter):
 
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
         # A fact about the engine, not a failure to interrogate it.
+        return FULL
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return FULL
 
     def refresh(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
@@ -701,10 +734,12 @@ class _LivyAdapter(EngineAdapter):
             return [list(r) for r in (payload.get("data") or [])]
         return []
 
+    def _parquet_path(self, corpus: Corpus, table: str) -> str:
+        return f"{_tpcc_data_dir(corpus)}/{table}.parquet"
+
     def setup(self, corpus: Corpus) -> None:
         self._corpus = corpus
         self._ensure_client()
-        data_dir = _tpcc_data_dir(corpus)
         for stmt in corpus.schema_ddl:
             table = _tpcc_table_names([stmt])[0]
             self._execute(_sql(self.name, "spark_drop_table", table=table), timeout_s=300)
@@ -714,17 +749,26 @@ class _LivyAdapter(EngineAdapter):
             # it every CREATE MATERIALIZED VIEW fails. Vanilla Spark does not need
             # it, but both engines get the same table properties so the two are
             # comparing views, not storage configurations.
-            self._execute(
-_sql(self.name, "spark_create_delta_table", stmt=stmt),
-                timeout_s=300,
-            )
-            self._execute(
-_sql(self.name, "spark_insert_parquet", table=table, path=f"{data_dir}/{table}.parquet"),
-                timeout_s=1800,
-            )
+            self._execute(_sql(self.name, "spark_create_delta_table", stmt=stmt), timeout_s=300)
+            path = self._parquet_path(corpus, table)
+            self._execute(_sql(self.name, "spark_insert_parquet", table=table, path=path), timeout_s=1800)
 
     def run_base_query(self, sql: str, *, timeout_s: float) -> None:
-        self._execute(_sql(self.name, "run_base_query", sql=sql), timeout_s=timeout_s)
+        # LIMIT 0 lets Spark discard the query before optimization. EXPLAIN
+        # plans the full SELECT without running it, and can render errors as rows.
+        statement = _sql(self.name, "spark_explain_base_query", sql=sql)
+        rows = self._rows(self._execute(statement, timeout_s=timeout_s))
+        plan = "\n".join(str(row[0]) for row in rows if row and row[0]).strip()
+        header, _, body = plan.partition("\n")
+        first_line = body.strip().split("\n", 1)[0]
+        if (
+            header != "== Physical Plan =="
+            or not first_line
+            or first_line.startswith("Error occurred during query planning")
+            or re.match(r"[\w.]+(?:Exception|Error):", first_line)
+        ):
+            message = first_line or header or "EXPLAIN returned no plan"
+            raise QueryFailed(f"{self.name}: {message[:750]}")
 
     def apply_deltas(self, statements: Sequence[str], *, timeout_s: float) -> None:
         for stmt in statements:
@@ -799,20 +843,34 @@ class SparkOpenIVMAdapter(_LivyAdapter):
         self._execute(_sql(self.name, "spark_openivm_refresh_mv", mv_name=mv_name), timeout_s=timeout_s)
 
     def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
-        # SHOW OPENIVM QUERY LOG carries a `mode` per view per refresh;
-        # FULL_REFRESH means the extension gave up on incremental maintenance
-        # (including when per-view compilation failed).
+        self._maintenance_statements = []
+        # Query-log mode distinguishes CREATE from REFRESH. The executed
+        # statement categories distinguish full recomputation from IVM.
         try:
             rows = self._rows(self._execute(_sql(self.name, "spark_openivm_query_log"), timeout_s=timeout_s))
         except (QueryFailed, EngineTimeout):
             return UNKNOWN
-        mode = None
-        for row in rows:
-            if len(row) > 5 and str(row[1]).lower().endswith(mv_name.lower()):
-                mode = str(row[5])
-        if mode is None:
+        matching = [row for row in rows
+                    if len(row) > 5
+                    and str(row[1]).replace("`", "").split(".")[-1].lower() == mv_name.lower()
+                    and str(row[5]).lower() != "create"]
+        if not matching:
             return UNKNOWN
-        return FULL if "full" in mode.lower() else INCREMENTAL
+        refresh_id = matching[-1][0]
+        self._maintenance_statements = [
+            {"order": row[3], "attempt": row[4], "mode": row[5],
+             "category": row[6], "kind": row[7], "sql": row[9]}
+            for row in matching if row[0] == refresh_id and len(row) > 9 and row[9]
+        ]
+        categories = {row[6] for row in matching if row[0] == refresh_id and len(row) > 6}
+        if "full_refresh_stmt" in categories:
+            return FULL
+        if categories & {"rewritten_stmt", "fused_view_delta_select"}:
+            return INCREMENTAL
+        return UNKNOWN
+
+    def maintenance_statements(self) -> Sequence[dict]:
+        return getattr(self, "_maintenance_statements", ())
 
     def drop_mv(self, mv_name: str) -> None:
         try:
@@ -835,6 +893,9 @@ class SparkAdapter(_LivyAdapter):
         )
 
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
+        return FULL
+
+    def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return FULL
 
     def refresh(self, mv_name: str, sql: str, *, timeout_s: float) -> None:
@@ -866,6 +927,14 @@ def get_adapter(engine: str) -> EngineAdapter:
         from services.compiler_bench.engines_risingwave import RisingWaveAdapter
 
         return RisingWaveAdapter()
+    if engine == "materialize-emulator":
+        from services.compiler_bench.engines_materialize import MaterializeAdapter
+
+        return MaterializeAdapter()
+    if engine == "dbspnet":
+        from services.compiler_bench.engines_dbspnet import DbspNetAdapter
+
+        return DbspNetAdapter()
     from services.compiler_bench import engines_cloud
 
     adapter = engines_cloud.get_adapter(engine)

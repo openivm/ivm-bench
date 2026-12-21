@@ -802,8 +802,8 @@ def _run_azcopy(args: List[str], what: str, attempts: int = 5, backoff_s: float 
     raise RuntimeError(f"azcopy {what} failed: {last[-500:]}")
 
 
-def _azcopy(local_dir: Path, dest_rel: str, lakehouse_id: Optional[str] = None) -> int:
-    """Copy a local Delta dir into the lakehouse so it lands exactly at
+def stage_directory(local_dir: Path, dest_rel: str, lakehouse_id: Optional[str] = None) -> int:
+    """Copy a local directory into the lakehouse so it lands exactly at
     ``dest_rel`` (whose last segment must equal ``local_dir.name``). Returns
     file count.
 
@@ -842,7 +842,7 @@ def seed_cache_init(sf: int) -> dict:
         local = Path(RAW_DELTA_DIR) / subdir
         if not local.is_dir():
             continue
-        total += _azcopy(
+        total += stage_directory(
             local, f"{root}/{section}", lakehouse_id=cache_lh
         )
     _dfs_put_marker(marker, lakehouse_id=cache_lh)
@@ -861,7 +861,7 @@ def seed_cache_batch(sf: int, batch_num: int) -> dict:
         return {"status": "ok", "files_uploaded": 0, "already_seeded": True}
     total = 0
     for t, local_batch in generated_batch_dirs(RAW_DELTA_DIR, batch_num):
-        total += _azcopy(
+        total += stage_directory(
             local_batch,
             f"{root}/staging_batch{batch_num}/{t}",
             lakehouse_id=cache_lh,

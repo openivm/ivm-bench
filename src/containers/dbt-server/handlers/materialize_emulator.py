@@ -4,29 +4,17 @@ import logging
 import os
 from pathlib import Path
 
-import psycopg2
 from flask import Blueprint, Flask, jsonify
 
 from handlers.base import BaseHandler
 from services.materialize_fence import fence_outputs
-from services.materialize_sources import append_source_tables, init_source_tables
+from services.materialize_sources import append_source_tables, connect as _connection, init_source_tables
 from services.materialize_validation import validate_outputs
 from sql_catalog import load_sql
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("materialize_emulator", __name__)
 
-
-def _connection():
-    connection = psycopg2.connect(
-        host=os.environ.get("MATERIALIZE_HOST", "materialize-emulator"),
-        port=int(os.environ.get("MATERIALIZE_PORT", "6875")),
-        user=os.environ.get("MATERIALIZE_USER", "materialize"),
-        dbname=os.environ.get("MATERIALIZE_DATABASE", "materialize"),
-        connect_timeout=10,
-    )
-    connection.autocommit = True
-    return connection
 
 
 def _execute(action, batch_num=None):

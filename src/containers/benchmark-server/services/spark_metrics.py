@@ -915,6 +915,11 @@ def _write_extended_profile(processed_dir, engine, events_root, executions, time
                 phase = "setup" if start < start_timed else "post_batch"
             out.write(json.dumps({**row, "profile_batch": batch, "phase": phase}) + "\n")
 
+    write_plan_events(prefix + "plan-events.jsonl.gz", events_root)
+
+
+def write_plan_events(path: str, events_root: str, *, sql_only: bool = False) -> None:
+    """Export execution-plan events without configuration or environment data."""
     # Avoid persisting Spark environment/configuration events or JobStart properties.
     fields = {
         "SparkListenerSQLExecutionStart": ("executionId", "rootExecutionId", "time", "physicalPlanDescription", "sparkPlanInfo"),
@@ -926,10 +931,13 @@ def _write_extended_profile(processed_dir, engine, events_root, executions, time
         "SparkListenerJobStart": ("Job ID", "Submission Time", "Stage IDs"),
         "SparkListenerJobEnd": ("Job ID", "Completion Time"),
     }
-    with gzip.open(prefix + "plan-events.jsonl.gz", "wt", encoding="utf-8") as out:
+    if sql_only:
+        fields = {kind: cols for kind, cols in fields.items()
+                  if kind.startswith("SparkListenerSQL")}
+    with gzip.open(path, "wt", encoding="utf-8") as out:
         for app_id, files in _iter_app_groups(events_root):
-            for path in files:
-                with open(path, encoding="utf-8", errors="replace") as source:
+            for event_path in files:
+                with open(event_path, encoding="utf-8", errors="replace") as source:
                     for line in source:
                         try:
                             event = json.loads(line)

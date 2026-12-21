@@ -66,6 +66,7 @@ def _execute(run_id: str, engine: str, options: dict) -> None:
             summary_row=summary_to_row(summary),
             columns=CSV_COLUMNS,
             rows=[result_to_row(r) for r in runner.results],
+            plan_artifacts=runner.plan_artifacts,
         )
         logger.info(
             "[compiler-bench] %s completed: %s", engine, summary.get("totals")
@@ -105,6 +106,7 @@ def get_run(run_id: str):
     # explicitly so status polling stays cheap.
     if request.args.get("include_rows", "0") not in ("1", "true", "yes"):
         payload.pop("rows", None)
+        payload.pop("plan_artifacts", None)
     return jsonify(payload), 200
 
 

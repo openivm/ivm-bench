@@ -145,6 +145,8 @@ class RisingWaveAdapter(EngineAdapter):
         self._conn = None
         self._corpus: Optional[Corpus] = None
         self._last_verification_error = ""
+        self._mv_ddl = ""
+        self._planner_output = ""
 
     # ----- connection -----
 
@@ -273,17 +275,30 @@ class RisingWaveAdapter(EngineAdapter):
         cur.fetchall()
         ncols = len(cur.description or ())
         columns = f" ({','.join(f'c{i}' for i in range(ncols))})" if ncols else ""
-        self._execute(
-            load_sql(
-                "risingwave", "inline", "compiler_bench/engines_risingwave/create_materialized_view",
-                mv_name=mv_name, columns=columns, query=sql,
-            ), timeout_s=timeout_s
+        self._mv_ddl = load_sql(
+            self.name, "inline", "compiler_bench/engines_risingwave/create_materialized_view",
+            mv_name=mv_name, columns=columns, query=sql,
         )
+        self._execute(self._mv_ddl, timeout_s=timeout_s)
 
     def classify(self, mv_name: str, sql: str, *, timeout_s: float) -> str:
+        self._planner_output = ""
+        if self._corpus and self._corpus.meta.get("query_suite") == "pairs":
+            explain = load_sql(
+                self.name, "inline", "compiler_bench/engines_risingwave/explain_materialized_view",
+                ddl=self._mv_ddl,
+            )
+            try:
+                rows = self._execute(explain, timeout_s=timeout_s).fetchall()
+                self._planner_output = "\n".join(str(row[0]) for row in rows)
+            except QueryFailed as exc:
+                logger.warning("[%s] could not explain %s: %s", self.name, mv_name, exc)
         # An accepted MV is a streaming dataflow; there is no full-recompute mode
         # to fall back to, so acceptance IS the verdict.
         return INCREMENTAL
+
+    def planner_output(self) -> str:
+        return self._planner_output
 
     def observed_classification(self, mv_name: str, *, timeout_s: float) -> str:
         return UNKNOWN

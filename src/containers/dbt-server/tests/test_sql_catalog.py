@@ -224,6 +224,19 @@ class SqlCatalogTests(unittest.TestCase):
         self.assertIn("{{ ref('source') }}", rendered)
         self.assertFalse(rendered.endswith("\n"))
 
+    def test_inline_placeholders_keep_distinct_two_digit_tokens(self):
+        parameters = {f"arg{i}": i for i in range(12)}
+        for engine in ("databricks-openivm", "materialize-emulator"):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "inline.sql"
+                path.write_text("SELECT " + ", ".join(f"{{{name}}}" for name in parameters))
+                with (
+                    patch("sql_catalog.generator._catalog_path", return_value=path),
+                    patch("sql_catalog.generator._override_path", return_value=path.with_suffix(".missing")),
+                ):
+                    rendered = load_sql(engine, "inline", "scripts/example", **parameters)
+                self.assertEqual("SELECT " + ", ".join(map(str, parameters.values())), " ".join(rendered.split()))
+
     def test_duckdb_read_parquet_placeholder_survives_transpilation(self):
         rendered = load_sql(
             "duckdb",
