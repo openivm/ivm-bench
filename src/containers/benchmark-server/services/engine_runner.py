@@ -2008,7 +2008,8 @@ class EngineRunner:
                 f"strategy={data.get('strategy')} "
                 f"uploaded={data.get('files_uploaded')} "
                 f"skipped={data.get('files_skipped')} "
-                f"appended={data.get('tables_appended')}"
+                f"appended={data.get('tables_appended')} "
+                f"mutation_statements={data.get('mutation_statements')}"
             )
 
         # Standard dbt build through the dbt-databricks adapter — the

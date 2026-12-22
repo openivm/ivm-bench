@@ -1,0 +1,31 @@
+{
+  "baseline": {
+    "scale_factor": 100,
+    "workload": "standard",
+    "engines": [
+      "databricks-enzyme"
+    ],
+    "schedule": "serial",
+    "databricks_refresh_policy": "FULL",
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "2",
+    "batch_2_update_pct": "1",
+    "batch_3_update_pct": "1",
+    "batch_2_delete_pct": "0.01",
+    "batch_3_delete_pct": "0.01",
+    "feature_flags": {
+      "preserve_raw": false,
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "storage_metrics": true,
+      "spark_metrics_capture": true
+    }
+  },
+  "experiments": [
+    {
+      "label": "paper-sf100-tpcdi-mixed-databricks-full"
+    }
+  ]
+}
