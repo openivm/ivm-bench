@@ -724,13 +724,13 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                             self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], expected)
 
     def test_source_input_rows_use_history_remotely_and_the_delta_log_locally(self):
-        c = Mock(engine='databricks-enzyme')
+        c = Mock(engine='databricks-enzyme', namespace='cat.ns')
         c.execute.side_effect = [[[7, 'ts']], [[8, 't', None, None, 'WRITE', {}, None, None, None, 7, 'S', True,
                                                 {'numOutputRows': '4', 'numFiles': '1'}], [7] + [None] * 12]]
         self.assertEqual(module._source_version(c, 'src'), 7)
         self.assertEqual(module._source_input_rows(c, 'src', 7)['rows_added'], 4)
         self.assertEqual([call.args[0] for call in c.execute.call_args_list],
-                         ['DESCRIBE HISTORY `src` LIMIT 1', 'DESCRIBE HISTORY `src`'])
+                         ['DESCRIBE HISTORY `cat`.`ns`.`src` LIMIT 1', 'DESCRIBE HISTORY `cat`.`ns`.`src`'])
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder)/'_delta_log').mkdir()
             (Path(folder)/'_delta_log'/f'{0:020d}.json').write_text(json.dumps(

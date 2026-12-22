@@ -615,13 +615,19 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
 def _source_version(connection, table):
     if connection.engine in LOCAL_DELTA_ENGINES:
         return source_input_rows.log_version(_delta_location(connection, identifier(table)))
-    return connection.execute('DESCRIBE HISTORY '+identifier(table)+' LIMIT 1')[0][0]
+    return connection.execute('DESCRIBE HISTORY '+_qualified(connection, table)+' LIMIT 1')[0][0]
 
 
 def _source_input_rows(connection, table, version):
     if connection.engine in LOCAL_DELTA_ENGINES:
         return source_input_rows.delta_log_rows(_delta_location(connection, identifier(table)), version)
-    return source_input_rows.history_rows(connection.execute('DESCRIBE HISTORY '+identifier(table)), version)
+    return source_input_rows.history_rows(connection.execute('DESCRIBE HISTORY '+_qualified(connection, table)), version)
+
+
+def _qualified(connection, table):
+    # Fabric's Livy session resolves DESCRIBE HISTORY against the lakehouse
+    # default schema, not the session's USE, so name the run's schema.
+    return identifier(connection.namespace + '.' + table)
 
 
 def _delta_location(connection, relation):
