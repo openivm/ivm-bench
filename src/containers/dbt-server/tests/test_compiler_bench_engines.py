@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -589,6 +589,76 @@ class FelderaChunkedProbeTest(unittest.TestCase):
     @staticmethod
     def _views(n):
         return [(f"cb_mv_{i}", f"SELECT {i}") for i in range(1, n + 1)]
+
+    def test_recovery_waits_for_stop_and_clear_before_deleting(self):
+        adapter = self._adapter(set())
+        adapter._pipeline = "test"
+        adapter._COMPILE_POLL_S = 0
+        states = iter([("Running", "InUse"), ("Stopping", "InUse"),
+                       ("Stopped", "InUse"), ("Stopped", "Clearing"), ("Stopped", "Cleared")])
+        calls = []
+
+        def request(method, path, **kwargs):
+            calls.append((method, path))
+            response = Mock()
+            if method == "GET":
+                deployment, storage = next(states)
+                response.json.return_value = {"deployment_status": deployment, "storage_status": storage}
+            return response
+
+        adapter._request = request
+        adapter._discard_program()
+        path = "/v0/pipelines/test"
+        self.assertEqual(calls, [
+            ("GET", path), ("POST", path + "/stop"), ("GET", path), ("GET", path),
+            ("POST", path + "/clear"), ("GET", path), ("GET", path), ("DELETE", path),
+        ])
+
+    def test_recovery_does_not_delete_on_storage_error(self):
+        adapter = self._adapter(set())
+        adapter._pipeline = "test"
+        stopped = Mock()
+        stopped.json.return_value = {"deployment_status": "Stopped", "storage_status": "InUse"}
+        refused = Mock()
+        refused.raise_for_status.side_effect = RuntimeError("clear failed")
+        adapter._request = Mock(side_effect=[stopped, refused])
+        with self.assertRaisesRegex(RuntimeError, "clear failed"):
+            adapter._discard_program()
+        self.assertEqual(adapter._request.call_args.args, ("POST", "/v0/pipelines/test/clear"))
+
+    def test_recovery_times_out_without_deleting_while_clearing(self):
+        from services.compiler_bench.engines import EngineTimeout
+        adapter = self._adapter(set())
+        adapter._pipeline = "test"
+        adapter._request = Mock()
+        adapter._request.return_value.json.return_value = {
+            "deployment_status": "Stopped", "storage_status": "Clearing"
+        }
+        with patch("time.monotonic", side_effect=[0, 121]), self.assertRaisesRegex(EngineTimeout, "storage_status"):
+            adapter._discard_program()
+        self.assertTrue(all(call.args[0] == "GET" for call in adapter._request.call_args_list))
+
+    def test_ingest_panics_are_isolated_before_rebuilding_survivors(self):
+        adapter = self._adapter(set())
+        adapter._discard_program = Mock()
+        adapter._pipeline = "test"
+        def load(views, timeout_s):
+            if {"cb_mv_2", "cb_mv_4"}.intersection(dict(views)):
+                raise EngineCrashed("DBSP error: worker panicked")
+        adapter._deploy_views = Mock(side_effect=load)
+        adapter.build_batch(self._views(5), timeout_s=60)
+        self.assertEqual(adapter._deploy_views.call_args.args[0], self._views(5)[::2])
+        for name in ("cb_mv_2", "cb_mv_4"):
+            with self.assertRaisesRegex(EngineCrashed, "panicked"):
+                adapter.create_mv(name, "", timeout_s=1)
+        adapter.create_mv("cb_mv_1", "", timeout_s=1)
+
+    def test_infrastructure_failure_does_not_blame_views(self):
+        adapter = self._adapter(set())
+        adapter._deploy_views = Mock(side_effect=EngineCrashed("connection refused"))
+        with self.assertRaisesRegex(EngineCrashed, "connection refused"):
+            adapter.build_batch(self._views(4), timeout_s=60)
+        adapter._deploy_views.assert_called_once()
 
     def test_all_good_chunk_costs_one_compile(self):
         adapter = self._adapter(bad_names=set())

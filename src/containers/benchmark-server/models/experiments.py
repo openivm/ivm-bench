@@ -218,6 +218,7 @@ class CompilerBenchOptions:
     scale_factor: int = 3
     timeout_s: float = 60.0          # per-query wall clock budget
     limit: int = 0                   # 0 = whole corpus
+    query_offset: Optional[int] = None  # zero-based offset into the sorted corpus
     verify: bool = True
     classify_only: bool = False
     delta_batch_size: int = 10
@@ -233,6 +234,7 @@ class CompilerBenchOptions:
             "COMPILER_BENCH_SCALE_FACTOR": str(self.scale_factor),
             "COMPILER_BENCH_TIMEOUT_S": str(self.timeout_s),
             "COMPILER_BENCH_LIMIT": str(self.limit),
+            "COMPILER_BENCH_QUERY_OFFSET": "" if self.query_offset is None else str(self.query_offset),
             "COMPILER_BENCH_VERIFY": "1" if self.verify else "0",
             "COMPILER_BENCH_CLASSIFY_ONLY": "1" if self.classify_only else "0",
             "COMPILER_BENCH_DELTA_BATCH_SIZE": str(self.delta_batch_size),
@@ -262,6 +264,7 @@ class CompilerBenchOptions:
             scale_factor=_num("COMPILER_BENCH_SCALE_FACTOR", defaults.scale_factor, int),
             timeout_s=_num("COMPILER_BENCH_TIMEOUT_S", defaults.timeout_s, float),
             limit=_num("COMPILER_BENCH_LIMIT", defaults.limit, int),
+            query_offset=_num("COMPILER_BENCH_QUERY_OFFSET", defaults.query_offset, int),
             verify=_flag("COMPILER_BENCH_VERIFY", defaults.verify),
             classify_only=_flag(
                 "COMPILER_BENCH_CLASSIFY_ONLY", defaults.classify_only
@@ -530,10 +533,12 @@ class ExperimentInputs:
 
         cb_d = d.get("compiler_bench") or {}
         cb_base = base.compiler_bench
+        query_offset = cb_d.get("query_offset", cb_base.query_offset)
         rb = CompilerBenchOptions(
             scale_factor=int(cb_d.get("scale_factor", cb_base.scale_factor)),
             timeout_s=float(cb_d.get("timeout_s", cb_base.timeout_s)),
             limit=int(cb_d.get("limit", cb_base.limit)),
+            query_offset=int(query_offset) if query_offset is not None else None,
             verify=_flag(cb_d.get("verify"), cb_base.verify),
             classify_only=_flag(
                 cb_d.get("classify_only"), cb_base.classify_only

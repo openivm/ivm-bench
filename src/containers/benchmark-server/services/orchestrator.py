@@ -952,6 +952,7 @@ class Orchestrator(PairedRunMixin):
                 engines=self._config.engines,
                 scale_factor=options.scale_factor,
                 limit=options.limit,
+                query_offset=options.query_offset or 0,
             )
         self.emit(
             f"  [compiler-bench] corpus {'(cached)' if meta.get('cached') else 'translated'}: "

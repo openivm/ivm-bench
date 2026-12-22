@@ -572,6 +572,7 @@ def prepare(
     engines: Sequence[str],
     scale_factor: int = 3,
     limit: int = 0,
+    query_offset: int = 0,
     force: bool = False,
 ) -> dict:
     """Translate the TPC-C corpus for every dialect ``engines`` need.
@@ -603,8 +604,10 @@ def prepare(
         )
 
     queries = read_corpus(paths.corpus_src)
-    if limit:
-        queries = queries[:limit]
+    if limit < 0 or query_offset < 0:
+        raise ValueError("compiler-bench limit and query offset must be nonnegative")
+    stop = query_offset + limit if limit else None
+    queries = queries[query_offset:stop]
     if not queries:
         raise RuntimeError(f"no queries found in {paths.corpus_src}")
 
