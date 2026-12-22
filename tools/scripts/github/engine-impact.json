@@ -25,7 +25,8 @@
     "docs/**",
     "imgs/**",
     "LICENSE",
-    "src/containers/sql_catalog/exceptions/*.json"
+    "src/containers/sql_catalog/exceptions/*.json",
+    "src/workloads/delta-propagation/**"
   ],
   "sql_catalog": [
     "src/containers/sql_catalog/sql/**",
