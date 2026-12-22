@@ -39,7 +39,7 @@ def source_storage(connection, directory, manifest):
 
 def preparation_recipe(scale_factor, options, initial_pct, steps):
     options = {key:value for key,value in options.items() if key != 'databricks_require_serverless'}
-    return {"preparation_version": 11, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
+    return {"preparation_version": 12, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
             "steps": steps, "duckdb_generator_version": duckdb.__version__}
 
 

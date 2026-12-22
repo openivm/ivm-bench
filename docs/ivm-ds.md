@@ -24,10 +24,14 @@ generated event timeline. Every source with arrivals is cut at the same instants
 event feeds append, registry entries are born, and attribute histories receive
 new versions. The cutoffs are cumulative-share quantiles of the arrival times of
 in-window, benchmark-region events, so `100/1/0.01` gives batch 2 about 1% and
-batch 3 about 0.01% of that event volume. A new history version retires its
-predecessor with an `is_current=FALSE` update and is inserted with its original
-physical ID. Most new versions are re-stamps of unchanged attributes, as in
-production.
+batch 3 about 0.01% of that event volume. Arrivals only insert: a new history
+version is inserted current (`is_current=TRUE`) with its original physical ID,
+and its predecessor is not updated. The nine history staging models keep the
+latest current version of each key (`ROW_NUMBER()` by `effective_start`, then
+`_source_row_id`), as dbt-insights derives current state from append-only feeds.
+Most new versions are re-stamps of unchanged attributes, as in production.
+Updates and deletes stay in place: an update changes a key's latest current
+version, and a delete removes every version of the key.
 
 **Timing.** `duration_s` is maintenance time only:
 
@@ -701,8 +705,9 @@ and insertion `100/1/0.01`. Times are single laptop observations: generation
 345 s, planning and Parquet export 257 s. The first cutoff fell 2.6 days and the
 second 33 minutes before the end of the timeline. The table shows raw rows,
 rows that pass the staging predicate, and the rows that batches 2 and 3 add.
-Updates retire superseded versions (`is_current=FALSE`); batch counts are raw,
-with the benchmark-region share in parentheses.
+Batch counts are raw, with the benchmark-region share in parentheses. This run
+predates append-only histories: the retire counts were `is_current=FALSE`
+updates that batches no longer issue; the insert counts are unchanged.
 
 | Source | Raw b1 | Staged b1 | Selectivity | Batch 2 insert / retire | Batch 3 insert / retire |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -853,12 +858,12 @@ source-size target.
 
 | Mode | Changes after initial construction |
 | --- | --- |
-| `insertion` | The next arrival-time slice of every timeline source arrives with its original physical IDs; superseded history versions are retired |
+| `insertion` | The next arrival-time slice of every timeline source arrives with its original physical IDs; batches only insert |
 | `updates` | Existing rows change quantity, assessment, parent state, capacity, channel status or offer attributes |
-| `deletes` | Existing event rows and current metadata rows are removed, exercising retraction and fallback joins |
+| `deletes` | Existing event rows and every version of selected metadata keys are removed, exercising retraction and fallback joins |
 | `days` | Withheld arrivals are released one calendar day per batch (midnight cutoffs), preserving their original IDs and timestamps |
 | `repeated_insertions` | The same selected payloads are inserted each round with new physical IDs; business keys and timestamps repeat |
-| `mixed` | Disjoint updates and deletes affect existing rows, then superseded versions are retired and the next arrival slice is inserted |
+| `mixed` | Disjoint updates and deletes affect existing rows, then the next arrival slice is inserted |
 
 Construct a three-batch mixed-DML run and check all 96 models after each batch:
 
@@ -895,14 +900,16 @@ insertion and mixed plans the cutoffs are the quantiles, at cumulative share
 (initial + inserted so far) / (initial + all inserts), of the arrival times of
 the in-window, benchmark-region rows of the five event feeds. Every timeline
 source is cut at those instants. The initial image holds every row that arrived
-by the first cutoff, with `is_current` as of that cutoff. Each batch first retires
-the versions superseded within its window (UPDATE `is_current=FALSE` with before
-and after images and `"assignment": "is_current=FALSE"`), then inserts the
-arrivals with their as-of-window `is_current`. Replaying every batch reproduces
-the generated final state exactly. With a mutation cohort, only that cohort's
+by the first cutoff, with `is_current` as of that cutoff: one current version per
+key. Each batch then inserts its arrivals with `is_current=TRUE` and does not
+update their predecessors. Replaying every batch reproduces the generated final
+rows exactly, except that superseded versions stay current; the latest current
+version of each key is the generated current row, so staging sees the generated
+final state. With a mutation cohort, only that cohort's
 rows arrive later; other households load their final state initially. Repeated
-insertions instead take a hash-bucket fraction of the frozen event-feed pool. Update/delete percentages sample existing rows in nine mutable sources,
-using only current rows for metadata histories. Actual affected row counts are
+insertions instead take a hash-bucket fraction of the frozen event-feed pool. Update/delete percentages sample existing rows in nine mutable sources.
+Metadata histories are sampled by the latest current version of each key: an
+update changes that version, and a delete removes every version of the key. Actual affected row counts are
 recorded per source and operation. The two mutation buckets are disjoint and their
 percentages must sum to at most 100. Fractional percentages are supported.
 

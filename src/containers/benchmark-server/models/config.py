@@ -266,7 +266,9 @@ def workload_cache_key(config):
     # Validation policy does not change the immutable source/mutation plan.
     options.pop('validation_timeout_s')
     options.pop('databricks_require_serverless')
-    payload = {"workload": config.workload, "scale_factor": config.scale_factor,
+    # The preparation version (prepare_experiment.py) keeps preserved raw caches
+    # from serving plans built with older batch semantics.
+    payload = {"workload": config.workload, "preparation_version": 12, "scale_factor": config.scale_factor,
                "options": options, "initial_pct": config.batch_1_pct,
                "steps": config.extended_tpcds.steps(config)}
     if config.extended_tpcds.mode == "updates":

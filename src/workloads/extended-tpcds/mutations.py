@@ -46,8 +46,9 @@ ARRIVALS = {
     "ext_customer_profile_history": "effective_start",
     "ext_customer_preference_history": "effective_start",
 }
-# Attribute histories: a new version retires the previous current version of
-# the same key (UPDATE is_current=FALSE), then inserts its successor.
+# Attribute histories are append-only: a new version is inserted current and
+# its predecessor is left unchanged. Staging keeps the latest current version
+# of each key in arrival order (VERSION_ORDER), as dbt-insights derives SCD state.
 VERSION_KEYS = {
     "ext_account_profile": "account_id",
     "ext_customer_policy_history": "coalesce(customer_path, _source_row_id)",
@@ -59,7 +60,7 @@ VERSION_KEYS = {
     "ext_customer_profile_history": "customer_path",
     "ext_customer_preference_history": "customer_path",
 }
-SCD_RETIREMENT = "is_current=FALSE"
+VERSION_ORDER = "effective_start DESC, _source_row_id DESC"
 # Generator tables the planner reads besides the sources.
 COHORT_TABLES = ("xt_run", "xt_engagements", "xt_customers", "xt_accounts")
 UPDATES = {
@@ -253,6 +254,8 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                 "repeat_selection": "same_source_selection_each_round" if mode == "repeated_insertions" else "seeded_per_batch"}
     if mode == "updates":
         settings["update_selection"] = "consecutive_seeded_buckets"
+    # Updates change a key's latest current version; deletes remove every version.
+    settings["history_mutations"] = {"update": "latest_current_version", "delete": "all_versions_of_key"}
     timeline = list(ARRIVALS) if arrival else []
     pools = {}
     for table in sources():
@@ -274,7 +277,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                                "shares": "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals"
                                          if mode != "days" else "midnight of each released arrival day",
                                "expressions": ARRIVALS, "version_keys": VERSION_KEYS,
-                               "version_retirement": SCD_RETIREMENT}
+                               "versions": "insert_only_latest_current_per_key", "version_order": VERSION_ORDER}
     identity = {"mutation_version": 2, "source_configuration": configuration, "settings": settings,
                 "update_assignments": UPDATES}
     manifest = {**identity, "workload": "extended-tpcds",
@@ -294,7 +297,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         return f"CASE WHEN coalesce(({cohort}), FALSE) THEN {expression} END"
 
     # Versions of keys that change after the initial cutoff, with the arrival
-    # of their successor (the time they stop being current).
+    # of their successor (when the initial image no longer marks them current).
     for table in timeline:
         if table in VERSION_KEYS:
             key, pool = VERSION_KEYS[table], pools[table]
@@ -305,14 +308,17 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                       WHERE {key} IN (SELECT {key} FROM {pool} WHERE NOT {arrived(arrival_of(table), bounds[0])}))""")
 
     def snapshot(table, lower, upper):
-        """Rows arriving in (lower, upper], with is_current as of ``upper``."""
+        """Rows arriving in (lower, upper]. The initial image marks only each
+        key's latest arrived version current; later versions arrive current."""
         pool = pools[table]
         selected = arrived(arrival_of(table), upper)
+        current = current_at("l._retired", upper)
         if lower is not False:
             selected += f" AND NOT {arrived(arrival_of(table), lower)}"
+            current = "TRUE"
         if table not in VERSION_KEYS:
             return f"SELECT * FROM {pool} p WHERE {selected}"
-        return (f"SELECT p.* REPLACE (CASE WHEN l._source_row_id IS NULL THEN p.is_current ELSE {current_at('l._retired', upper)} END AS is_current) "
+        return (f"SELECT p.* REPLACE (CASE WHEN l._source_row_id IS NULL THEN p.is_current ELSE {current} END AS is_current) "
                 f"FROM {pool} p LEFT JOIN late_{table} l ON l._source_row_id = p._source_row_id WHERE {selected}")
 
     # A full initial selection needs only the score's NULL behavior, not hashing.
@@ -370,14 +376,20 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         delete_width = min(bucket_width(step["delete_pct"]), SCORE_MODULUS - update_width)
         for table, assignments in UPDATES.items():
             predicate = cohort_predicate(table, mutation_cohort)
-            if table in VERSION_KEYS:
-                predicate += " AND is_current"
+            key = VERSION_KEYS.get(table)
+            if key:
+                # Select keys by their latest current version.
+                predicate += (f" AND _source_row_id IN (SELECT _source_row_id FROM (SELECT _source_row_id, row_number() OVER "
+                              f"(PARTITION BY {key} ORDER BY {VERSION_ORDER}) AS rn FROM {table} WHERE is_current) WHERE rn = 1)")
             for operation, lower_bucket, upper_bucket in [("update", 0, update_width), ("delete", update_width, update_width + delete_width)]:
                 if lower_bucket == upper_bucket:
                     continue
                 # Plan both disjoint buckets against existing physical keys.
                 selected = f"({predicate}) AND {update_score} >= {lower_bucket} AND {update_score} < {upper_bucket}"
                 connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS SELECT * FROM {table} WHERE {selected}")
+                if key and operation == "delete":
+                    # Deleting a key removes every version of it.
+                    connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS SELECT * FROM {table} WHERE {key} IN (SELECT {key} FROM changes)")
                 before = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.{operation}.before.parquet", directory)
                 if operation == "delete":
                     connection.execute(f"DELETE FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
@@ -387,25 +399,8 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                     after = export_rows(connection, f"SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)", batch_path / f"{table}.{operation}.after.parquet", directory)
                 summary["operations"].append({"table": table, "kind": operation, "before": before, "after": after})
         if arrival:
-            # Retire the versions whose successor arrives in this slice, then
-            # insert every arrival with its original physical ID.
-            for table in timeline:
-                if table not in VERSION_KEYS:
-                    continue
-                retiring = (f"SELECT _source_row_id FROM late_{table} WHERE {arrived('_arrival', lower)} "
-                            f"AND _retired IS NOT NULL AND NOT {current_at('_retired', upper)} AND {current_at('_retired', lower)}")
-                current = (f"SELECT * FROM {table} WHERE is_current AND _source_row_id IN ({retiring})" if mutate_source else
-                           f"SELECT * REPLACE (TRUE AS is_current) FROM {pools[table]} WHERE _source_row_id IN ({retiring})")
-                connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS {current}")
-                if not connection.execute("SELECT count(*) FROM changes").fetchone()[0]:
-                    continue
-                before = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.version.before.parquet", directory)
-                after = export_rows(connection, "SELECT * REPLACE (FALSE AS is_current) FROM changes",
-                                    batch_path / f"{table}.version.after.parquet", directory)
-                if mutate_source:
-                    connection.execute(f"UPDATE {table} SET {SCD_RETIREMENT} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
-                summary["operations"].append({"table": table, "kind": "update", "before": before, "after": after,
-                                              "assignment": SCD_RETIREMENT})
+            # Insert every arrival with its original physical ID; existing
+            # versions are not touched.
             for table in timeline:
                 connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS {snapshot(table, lower, upper)}")
                 if not connection.execute("SELECT count(*) FROM changes").fetchone()[0]:
