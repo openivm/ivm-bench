@@ -369,15 +369,7 @@
       },
       "skewed": {
         "largest_owner_share": 0.7474,
-        "container": "explicit",
-        "container_top_shares": [
-          0.2427,
-          0.22,
-          0.2,
-          0.16,
-          0.1,
-          0.05
-        ]
+        "container": "same_as_normal"
       }
     }
   }

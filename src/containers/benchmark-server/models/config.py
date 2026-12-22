@@ -4,6 +4,7 @@ import os
 import hashlib
 import json
 import math
+import re
 from decimal import Decimal, InvalidOperation
 from datetime import date
 from dataclasses import asdict, dataclass, field
@@ -223,6 +224,9 @@ class ExtendedTPCDSOptions:
     days: int = 3
     query_cohort: str = "all"
     mutation_cohort: str = "all"
+    # default, or hot|cold|pNN: one ext_account_profile version of one account
+    # (chosen by customer fanout) replaces the single maintenance batch.
+    change_target: str = "default"
     fallback_policy: str = "table"  # rejected CREATE MV may use an explicit table fallback
     statement_timeout_s: float = 300.0
     validation_timeout_s: float = 14400.0
@@ -242,6 +246,11 @@ class ExtendedTPCDSOptions:
         date.fromisoformat(self.report_date)
         if self.query_cohort not in ("all", "hot", "cold") or self.mutation_cohort not in ("all", "hot", "cold"):
             raise ValueError("cohort must be all, hot or cold")
+        if not (self.change_target in ("default", "hot", "cold") or re.fullmatch(r"p(\d+(\.\d+)?)", str(self.change_target))
+                and 0 < float(self.change_target[1:]) <= 100):
+            raise ValueError("change target must be default, hot, cold or pNN with 0 < NN <= 100")
+        if self.change_target != "default" and self.batch_count != 2:
+            raise ValueError("a change target probe needs exactly two batches")
         if self.fallback_policy not in ("table", "strict"):
             raise ValueError("fallback policy must be table or strict")
         if not math.isfinite(self.statement_timeout_s) or self.statement_timeout_s <= 0:
@@ -266,6 +275,9 @@ def workload_cache_key(config):
     # Validation policy does not change the immutable source/mutation plan.
     options.pop('validation_timeout_s')
     options.pop('databricks_require_serverless')
+    # Default runs keep the cache keys they had before change targets existed.
+    if options['change_target'] == 'default':
+        options.pop('change_target')
     # The preparation version (prepare_experiment.py) keeps preserved raw caches
     # from serving plans built with older batch semantics.
     payload = {"workload": config.workload, "preparation_version": 12, "scale_factor": config.scale_factor,
@@ -273,6 +285,9 @@ def workload_cache_key(config):
                "steps": config.extended_tpcds.steps(config)}
     if config.extended_tpcds.mode == "updates":
         payload["update_selection"] = "consecutive_seeded_buckets"
+    if config.extended_tpcds.skew != "normal":
+        # Skewed datasets no longer change containers or the orphan account.
+        payload["skew_scope"] = "owner_assignment_only"
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 

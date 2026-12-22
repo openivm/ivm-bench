@@ -7,6 +7,7 @@ The source pool and selection work are outside measured engine execution.
 import argparse
 import hashlib
 import json
+import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -19,6 +20,9 @@ else:
     from generate import HERE, quote, key_counts
 
 SCORE_MODULUS = 1_000_000
+# A non-default change target replaces the maintenance batch with one new
+# version of one account in this table (see change_probe).
+PROBE_TABLE = "ext_account_profile"
 MODES = ("insertion", "updates", "deletes", "days", "repeated_insertions", "mixed")
 # Inserts in these modes are the next arrival-time slice of the generated
 # timeline: the planner withholds later arrivals and replays them in order.
@@ -186,6 +190,113 @@ def cohort_predicate(table, cohort):
     return f"{key} IN ({lookup} WHERE household_cohort={quote(cohort)})"
 
 
+def change_target_percentile(target):
+    """Validate a change target; return its fanout percentile, or None.
+
+    ``default`` keeps the schedule's batches. ``hot``, ``cold`` and ``pNN``
+    (0 < NN <= 100) replace the single maintenance batch with one new
+    ext_account_profile version of the selected account."""
+    if target in ("default", "hot", "cold"):
+        return None
+    match = re.fullmatch(r"p(\d+(?:\.\d+)?)", str(target))
+    if not match or not 0 < float(match.group(1)) <= 100:
+        raise ValueError("change target must be default, hot, cold or pNN with 0 < NN <= 100")
+    return float(match.group(1))
+
+
+def initial_snapshot_id(connection, directory, manifest):
+    """Order-independent digest of the initial images' contents."""
+    digest = hashlib.sha256()
+    for table in sorted(manifest["initial"]):
+        path = Path(directory) / manifest["initial"][table]["path"]
+        rows, content = connection.execute(f"SELECT count(*), bit_xor(md5_number(to_json(t)))::VARCHAR FROM read_parquet({quote(path)}) t").fetchone()
+        digest.update(f"{table}:{rows}:{content};".encode())
+    return digest.hexdigest()[:16]
+
+
+def change_probe(connection, directory, manifest, configuration, target, seed):
+    """Choose the probed account and return (manifest record, row SQL).
+
+    Fanout is the number of benchmark-region customers the entity registry
+    (latest version per registry key) assigns to an account. Every target
+    applies the same usage_type transition at the same time: from the usage
+    category of the largest-fanout account (among categories with at least two
+    accounts, so no category disappears) to the most common other category.
+    Only accounts in the source category with nonzero fanout are eligible;
+    ties break by account_id."""
+    image = lambda table: f"read_parquet({quote(Path(directory) / manifest['initial'][table]['path'])})"
+    region = quote(configuration["benchmark_region"])
+    connection.execute(f"""CREATE OR REPLACE TEMP TABLE probe_registry AS
+        SELECT account_id, registry_key, lower(trim(entity_type)) AS entity_type, lower(trim(entity_path)) AS entity_path
+        FROM (SELECT *, row_number() OVER (PARTITION BY registry_key ORDER BY effective_start DESC, _source_row_id DESC) AS rn
+              FROM {image('ext_entity_registry')} WHERE region_partition = {region}) WHERE rn = 1""")
+    connection.execute(f"""CREATE OR REPLACE TEMP TABLE probe_accounts AS
+        WITH latest AS (SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY account_id ORDER BY {VERSION_ORDER}) AS rn
+                                       FROM {image(PROBE_TABLE)} WHERE is_current) WHERE rn = 1),
+        fanout AS (SELECT account_id, count(DISTINCT entity_path) FILTER (WHERE entity_type = 'customers') AS customers,
+                          count(DISTINCT entity_path) FILTER (WHERE entity_type = 'engagements') AS engagements
+                   FROM probe_registry GROUP BY account_id)
+        SELECT l.account_id, l._source_row_id, l.usage_type,
+               coalesce(nullif(CASE WHEN l.usage_type IN ('Blank', 'None') THEN 'Unknown' ELSE l.usage_type END, ''), 'Unknown') AS category,
+               coalesce(f.customers, 0) AS customers, coalesce(f.engagements, 0) AS engagements
+        FROM latest l LEFT JOIN fanout f USING (account_id)""")
+    hot = connection.execute("""SELECT category FROM probe_accounts WHERE customers > 0
+        AND category IN (SELECT category FROM probe_accounts GROUP BY category HAVING count(*) >= 2)
+        ORDER BY customers DESC, account_id LIMIT 1""").fetchone()
+    if hot is None:
+        raise ValueError("no account with customer fanout in a usage category shared by two accounts")
+    source_category = hot[0]
+    other = connection.execute("""SELECT category FROM probe_accounts WHERE category <> ?
+        GROUP BY category ORDER BY count(*) DESC, category LIMIT 1""", [source_category]).fetchone()
+    if other is None:
+        raise ValueError("the change probe needs a second existing usage category")
+    target_category = other[0]
+    target_usage = connection.execute("""SELECT usage_type FROM probe_accounts WHERE category = ?
+        GROUP BY usage_type ORDER BY usage_type IS NULL, count(*) DESC, usage_type LIMIT 1""", [target_category]).fetchone()[0]
+    active = connection.execute("""SELECT count(*), min(customers), quantile_disc(customers, [0.5, 0.9, 0.99]), max(customers)
+        FROM probe_accounts WHERE customers > 0""").fetchone()
+    percentile = change_target_percentile(target)
+    eligible = "FROM probe_accounts WHERE customers > 0 AND category = ?"
+    if target == "hot":
+        order, wanted = "customers DESC, account_id", None
+    elif target == "cold":
+        order, wanted = "customers, account_id", None
+    else:
+        wanted = connection.execute("SELECT quantile_disc(customers, ?) FROM probe_accounts WHERE customers > 0",
+                                    [percentile / 100]).fetchone()[0]
+        order = f"abs(customers - {int(wanted)}), account_id"
+    account, row_id, usage, customers, engagements = connection.execute(
+        f"SELECT account_id, _source_row_id, usage_type, customers, engagements {eligible} ORDER BY {order} LIMIT 1",
+        [source_category]).fetchone()
+    rank = connection.execute("SELECT 100.0 * count(*) FILTER (WHERE customers <= ?) / count(*) FROM probe_accounts WHERE customers > 0",
+                              [customers]).fetchone()[0]
+    keys = "SELECT registry_key FROM probe_registry WHERE account_id = " + quote(account)
+    events = {name: connection.execute(f"SELECT count(*) FROM {image(table)} WHERE {column} IN ({keys})").fetchone()[0]
+              for name, table, column in (("customer_status_events", "ext_customer_status_events", "customer_registry_key"),
+                                          ("engagement_status_events", "ext_engagement_status_events", "engagement_registry_key"),
+                                          ("purchase_usage_events", "ext_purchase_usage_events", "registry_key"))}
+    probe_time = connection.execute(f"SELECT max(effective_start) + INTERVAL 1 SECOND FROM {image(PROBE_TABLE)}").fetchone()[0]
+    new_id = hashlib.md5(f"change-probe:{configuration['dataset_id']}:{seed}:{account}".encode()).hexdigest()
+    record = {"table": PROBE_TABLE, "rows": 1, "target": target, "percentile": percentile,
+              "percentile_fanout": wanted, "account_id": account, "fanout_customers": customers,
+              "fanout_engagements": engagements, "achieved_percentile_rank": round(rank, 6),
+              "active_accounts": active[0], "fanout_distribution": {"min": active[1], "p50": active[2][0], "p90": active[2][1],
+                                                                    "p99": active[2][2], "max": active[3]},
+              "affected_source_events": events,
+              "transition": {"column": "usage_type", "from_category": source_category, "from_value": usage,
+                             "to_category": target_category, "to_value": target_usage},
+              "effective_start": probe_time.isoformat(sep=" "), "source_row_id": new_id, "seed": seed,
+              "initial_snapshot_id": initial_snapshot_id(connection, directory, manifest)}
+    value = "NULL" if target_usage is None else quote(target_usage)
+    stamp = f"TIMESTAMP {quote(probe_time.isoformat(sep=' '))}"
+    sql = (f"SELECT {quote(new_id)} AS _source_row_id, * EXCLUDE (_source_row_id) REPLACE ({value} AS usage_type, "
+           f"{stamp} AS effective_start, {stamp} AS ingestion_time, TRUE AS is_current) "
+           f"FROM {image(PROBE_TABLE)} WHERE _source_row_id = {quote(row_id)}")
+    connection.execute("DROP TABLE probe_registry")
+    connection.execute("DROP TABLE probe_accounts")
+    return record, sql
+
+
 def file_checksum(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -202,7 +313,8 @@ def export_rows(connection, sql, path, root):
 
 
 def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=None,
-         days=3, seed=17, mutation_cohort="all", mutate_source=True, expected_initial_rows=None):
+         days=3, seed=17, mutation_cohort="all", mutate_source=True, expected_initial_rows=None,
+         change_target="default"):
     if mode not in MODES:
         raise ValueError("unknown mutation mode")
     if not mutate_source and mode not in ("insertion", "repeated_insertions"):
@@ -213,6 +325,8 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         raise ValueError("mutation seed must be an integer")
     if mutation_cohort not in ("all", "hot", "cold"):
         raise ValueError("mutation cohort must be all, hot or cold")
+    change_target_percentile(change_target)
+    probe = change_target != "default"
     initial_width = bucket_width(initial_pct)
     default = default_percentages(mode)
     steps = [dict(default) for _ in range(days if mode == "days" else 2)] if steps is None else steps
@@ -222,6 +336,8 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         raise ValueError("deferred identity validation requires a complete initial snapshot")
     if mode == "days" and len(steps) != days:
         raise ValueError("days mode requires one step per day")
+    if probe and len(steps) != 1:
+        raise ValueError("a change target probe needs exactly one maintenance batch")
     for step in steps:
         if set(step) - set(default):
             raise ValueError("unknown batch percentage field")
@@ -256,6 +372,12 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         settings["update_selection"] = "consecutive_seeded_buckets"
     # Updates change a key's latest current version; deletes remove every version.
     settings["history_mutations"] = {"update": "latest_current_version", "delete": "all_versions_of_key"}
+    if probe:
+        # The schedule still defines the initial snapshot; only batch 2 differs.
+        settings["change_target"] = change_target
+        settings["change_probe"] = {"table": PROBE_TABLE, "rows": 1, "column": "usage_type",
+                                    "fanout": "benchmark-region customers per account in the latest entity registry",
+                                    "selection": "hot: max fanout; cold: min nonzero fanout; pNN: fanout nearest the NN-th percentile of active accounts; ties by account_id"}
     timeline = list(ARRIVALS) if arrival else []
     pools = {}
     for table in sources():
@@ -284,6 +406,10 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                 "plan_id": hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:16],
                 "schemas": {name: {"_source_row_id": "VARCHAR", **columns} for name, columns in sources().items()},
                 "initial": {}, "batches": []}
+    if probe:
+        # The plan_id of the default plan with the same schedule and snapshot.
+        paired = {**identity, "settings": {key: value for key, value in settings.items() if key not in ("change_target", "change_probe")}}
+        manifest["paired_default_plan_id"] = hashlib.sha256(json.dumps(paired, sort_keys=True, default=str).encode()).hexdigest()[:16]
     directory.mkdir(parents=True)
     (directory / "initial").mkdir()
 
@@ -359,7 +485,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         summary = {"number": number, "percentages": step,
                    "arrival_date": str(start + timedelta(days=number - 2)) if mode == "days" else None,
                    "operations": []}
-        if arrival:
+        if arrival and not probe:
             lower, upper = bounds[number - 2], bounds[number - 1]
             summary["arrival_window"] = [None if b is None else "end" if b is True else b.isoformat() for b in (lower, upper)]
         update_width = bucket_width(step["update_pct"])
@@ -374,7 +500,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             offset = start_bucket % SCORE_MODULUS
             update_score = f"(({score(seed, 2)} + {SCORE_MODULUS - offset}) % {SCORE_MODULUS})"
         delete_width = min(bucket_width(step["delete_pct"]), SCORE_MODULUS - update_width)
-        for table, assignments in UPDATES.items():
+        for table, assignments in () if probe else UPDATES.items():
             predicate = cohort_predicate(table, mutation_cohort)
             key = VERSION_KEYS.get(table)
             if key:
@@ -398,7 +524,19 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                     connection.execute(f"UPDATE {table} SET {assignments} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
                     after = export_rows(connection, f"SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)", batch_path / f"{table}.{operation}.after.parquet", directory)
                 summary["operations"].append({"table": table, "kind": operation, "before": before, "after": after})
-        if arrival:
+        if probe:
+            record, sql = change_probe(connection, directory, manifest, configuration, change_target, seed)
+            record["plan_id"], record["paired_default_plan_id"] = manifest["plan_id"], manifest["paired_default_plan_id"]
+            connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS {sql}")
+            after = export_rows(connection, "SELECT * FROM changes", batch_path / f"{PROBE_TABLE}.insert.after.parquet", directory)
+            if after["rows"] != 1:
+                raise ValueError("a change probe must insert exactly one row")
+            if mutate_source:
+                connection.execute(f"INSERT INTO {PROBE_TABLE} SELECT * FROM changes")
+            row_counts[PROBE_TABLE] += 1
+            summary["operations"].append({"table": PROBE_TABLE, "kind": "insert", "before": None, "after": after})
+            summary["change_probe"] = record
+        elif arrival:
             # Insert every arrival with its original physical ID; existing
             # versions are not touched.
             for table in timeline:
@@ -517,6 +655,8 @@ def main():
     parser.add_argument("--delete-pct")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--mutation-cohort", choices=["all", "hot", "cold"], default="all")
+    parser.add_argument("--change-target", default="default",
+                        help="default, or hot|cold|pNN: replace the single maintenance batch with one account-profile version")
     parser.add_argument("--experiment", type=Path, help="one ivm-bench experiment object with batch_N percentages")
     args = parser.parse_args()
     if not args.database.is_file() or args.batches < 1:
@@ -545,7 +685,8 @@ def main():
             if config.get("base_scale_factor") is not None and float(experiment["scale_factor"]) != config["base_scale_factor"]:
                 parser.error("experiment scale factor differs from the generated input")
         manifest = plan(connection, args.output_dir, mode=args.mode, initial_pct=initial_pct,
-                        steps=steps, days=args.days, seed=args.seed, mutation_cohort=args.mutation_cohort)
+                        steps=steps, days=args.days, seed=args.seed, mutation_cohort=args.mutation_cohort,
+                        change_target=args.change_target)
     print(json.dumps({"plan_id": manifest["plan_id"], "mode": args.mode, "batches": len(manifest["batches"]) + 1,
                       "manifest": str(args.output_dir / "manifest.json")}, indent=2))
 

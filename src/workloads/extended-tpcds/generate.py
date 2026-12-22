@@ -215,12 +215,13 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     accounts = max(settings["benchmark_minimums"]["accounts"], round(reference["accounts"] * scale))
     households = min(accounts, max(settings["benchmark_minimums"]["households"], round(reference["households"] * scale)))
     owners = regions[0]["owner_accounts"]
-    orphan = min(47, owners) if skew == "skewed" else owners
+    # Skew changes only how customers draw owners. Containers, the orphan
+    # account and every other population are the same in both modes.
+    orphan = owners
 
     # Distributions: ASOF joins pick ranks from cumulative lower bounds. The
     # bounds are computed here, not with SQL window sums, so float summation
     # order cannot move a boundary between DuckDB versions.
-    top = skew_settings.get("container_top_shares", [])
     meters = connection.execute(f"""SELECT count(*) FROM (SELECT DISTINCT i_item_id FROM {base_schema}.item
         WHERE i_item_id IS NOT NULL LIMIT {reference['price_catalog']})""").fetchone()[0]
     cdf = []
@@ -232,12 +233,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
             running += weight
     for region in regions:
         bounds("owner", region["region_number"], [rank ** -region["owner_s"] for rank in range(1, region["owner_accounts"] + 1)])
-        count = region["containers"]
-        if top and count > len(top):
-            weights = top + [(1 - sum(top)) / (count - len(top))] * (count - len(top))
-        else:
-            weights = [rank ** -region["container_s"] for rank in range(1, count + 1)]
-        bounds("container", region["region_number"], weights)
+        bounds("container", region["region_number"], [rank ** -region["container_s"] for rank in range(1, region["containers"] + 1)])
     bounds("meter", -1, METER_SHARES[:max(1, min(len(METER_SHARES), meters))])
     execute("CREATE TABLE xt_cdf (dist VARCHAR, region_number BIGINT, rank BIGINT, lo DOUBLE)")
     connection.executemany("INSERT INTO xt_cdf VALUES (?, ?, ?, ?)", cdf)
@@ -680,6 +676,10 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
                                                                    "engagements", "live_engagements", "rel_purchase", "billed")}
                                      for region in regions[:1]],
                      "base_rows_transformed": False}
+    if skew != "normal":
+        # Older skewed datasets also changed containers and the orphan account;
+        # this marker keeps their cache identities apart. Normal is unchanged.
+        configuration["skew_scope"] = "owner_assignment_only"
     configuration["dataset_id"] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()[:16]
     execute("CREATE TABLE xt_run (configuration JSON)")
     connection.execute("INSERT INTO xt_run VALUES (?)", [json.dumps(configuration)])
@@ -756,12 +756,25 @@ def statistics(connection):
     # Parallel float aggregation (corr) varies in the last bits; report 9 digits.
     measured = {metric: (round(value, 9) if math.isfinite(value) else None) if isinstance(value, float) else value
                 for metric, value in measured.items()}
+    # Achieved owner concentration of benchmark-region customers: the only
+    # distribution that skew changes. Containers are reported for comparison.
+    owners = connection.execute(f"""SELECT count(*), sum(n), max(n), sum(n) FILTER (WHERE r <= 5), sum(n) FILTER (WHERE r <= 10)
+        FROM (SELECT n, row_number() OVER (ORDER BY n DESC) AS r FROM
+              (SELECT count(*) AS n FROM xt_customers WHERE region = {quote(region)} GROUP BY account_id))""").fetchone()
+    containers = connection.execute(f"""SELECT max(n)::DOUBLE / sum(n) FROM
+        (SELECT count(*) AS n FROM xt_engagements WHERE region = {quote(region)} GROUP BY container)""").fetchone()[0]
+    ownership = {"owners_with_customers": owners[0], "customers": owners[1],
+                 "top1_owner_customer_share": round(owners[2] / owners[1], 9) if owners[1] else None,
+                 "top5_owner_customer_share": round(owners[3] / owners[1], 9) if owners[1] else None,
+                 "top10_owner_customer_share": round(owners[4] / owners[1], 9) if owners[1] else None,
+                 "largest_container_engagement_share": round(containers, 9) if containers is not None else None,
+                 "orphan_account_rank": config["orphan_account_rank"]}
     references = json.loads((HERE / "profiles.json").read_text())["measured_reference_targets"]
     calibration = {entry["metric"]: {"target": entry["value"], "observed": measured.get(entry["metric"]),
                                      "reference_population": entry["population"]} for entry in references}
     return {"extension_rows": tables, "staged_rows": staged,
             "staging_selectivity": {table: staged[table] / tables[table] if tables[table] else None for table in tables},
-            "calibration": calibration, "skew": config["skew"], "scale": config["scale"],
+            "calibration": calibration, "skew": config["skew"], "ownership": ownership, "scale": config["scale"],
             "status_event_rows": status_rows, "status_registry_keys": keys,
             "status_events_per_registry_key": status_rows / keys if keys else None,
             "cohorts": [{"cohort": c, "events": n, "registry_keys": k} for c, n, k in cohorts]}

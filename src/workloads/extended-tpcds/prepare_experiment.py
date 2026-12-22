@@ -38,9 +38,14 @@ def source_storage(connection, directory, manifest):
 
 
 def preparation_recipe(scale_factor, options, initial_pct, steps):
-    options = {key:value for key,value in options.items() if key != 'databricks_require_serverless'}
-    return {"preparation_version": 12, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
-            "steps": steps, "duckdb_generator_version": duckdb.__version__}
+    options = {key:value for key,value in options.items() if key != 'databricks_require_serverless'
+               and not (key == 'change_target' and value == 'default')}
+    recipe = {"preparation_version": 12, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
+              "steps": steps, "duckdb_generator_version": duckdb.__version__}
+    if options.get("skew", "normal") != "normal":
+        # Skewed sources now vary only owner assignment (generate.py).
+        recipe["skew_scope"] = "owner_assignment_only"
+    return recipe
 
 
 def prepare(directory, scale_factor, options, initial_pct, steps):
@@ -100,6 +105,7 @@ def prepare(directory, scale_factor, options, initial_pct, steps):
             manifest = mutations.plan(connection, directory / "plan", mode=options["mode"],
                                       initial_pct=initial_pct, steps=steps, days=options["days"],
                                       seed=options["seed"], mutation_cohort=options["mutation_cohort"],
+                                      change_target=options.get("change_target", "default"),
                                       mutate_source=not insert_only,
                                       expected_initial_rows=achieved["extension_rows"] if full_initial else None)
         storage = source_storage(connection, directory / "plan", manifest)
