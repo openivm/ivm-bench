@@ -2,6 +2,7 @@ import csv
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -106,6 +107,22 @@ class NativeDuckDBCorpusTest(unittest.TestCase):
                 self.assertEqual(len(names), meta["query_count"])
                 results.extend(names)
             self.assertEqual(results, [f"query_{i:04d}" for i in range(5)])
+
+    def test_feldera_retry_keeps_native_sql_for_the_selected_shard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = CorpusPaths.from_repo(directory)
+            for binary in (paths.duckdb_bin, paths.lpts_extension):
+                binary.parent.mkdir(parents=True)
+                binary.touch()
+            paths.corpus_src.mkdir(parents=True)
+            for name in ("q1", "q2"):
+                (paths.corpus_src / f"{name}.sql").write_text(f"SELECT 1 AS {name};")
+            with patch.object(Translator, "translate", return_value={"q2": (True, "SELECT 1 AS submitted")}):
+                prepare(repo_dir=directory, engines=["feldera"], query_offset=1, limit=1)
+            folder = paths.root / "feldera"
+            self.assertEqual((folder / "queries/q2.sql").read_text().strip(), "SELECT 1 AS submitted")
+            self.assertEqual((folder / "reference_queries/q2.sql").read_text().strip(), "SELECT 1 AS q2")
+            self.assertFalse((folder / "reference_queries/q1.sql").exists())
 
     def test_duckdb_uses_source_sql_without_lpts(self):
         with tempfile.TemporaryDirectory() as directory:

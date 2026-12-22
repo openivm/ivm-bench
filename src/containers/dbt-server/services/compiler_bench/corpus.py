@@ -50,6 +50,7 @@ class Query:
     #: True when every dialect could express this query — the only subset over
     #: which cross-engine percentages are comparable.
     in_common: bool = False
+    source_sql: str = ""
 
 
 @dataclass
@@ -131,6 +132,10 @@ def load(engine: str, *, limit: int = 0, root: Optional[Path] = None) -> Corpus:
                     # as a translation failure rather than running empty SQL.
                     translated = False
                     row["error"] = f"translated SQL missing at {sql_path}"
+            source_sql = ""
+            if dialect == "feldera" and translated:
+                source_path = dialect_dir / "reference_queries" / f"{name}.sql"
+                source_sql = source_path.read_text(encoding="utf-8").strip()
             raw_meta = (row.get("meta_is_incremental") or "").strip()
             queries.append(
                 Query(
@@ -140,6 +145,7 @@ def load(engine: str, *, limit: int = 0, root: Optional[Path] = None) -> Corpus:
                     translation_error="" if translated else (row.get("error") or ""),
                     meta_is_incremental=bool(int(raw_meta)) if raw_meta else None,
                     in_common=name in common,
+                    source_sql=source_sql,
                 )
             )
 

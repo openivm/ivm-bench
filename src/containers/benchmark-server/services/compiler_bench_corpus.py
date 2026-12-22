@@ -34,6 +34,7 @@ Outputs, under ``mount/compiler-bench/corpus/``:
     <dialect>/queries/<name>.sql  native or target-rendered query, one per file
     <dialect>/translation.csv     per-query status + error for the whole corpus
     <dialect>/schema.sql          base-table DDL in that dialect
+    feldera/reference_queries/    source SQL for independent validation
     <dialect>/deltas.sql          delta-pool DML in that dialect
 """
 
@@ -345,7 +346,7 @@ def read_corpus(queries_dir: Path) -> List[CorpusQuery]:
 # ---------------------------------------------------------------------------
 
 _TRANSLATE_MARKER = "__lpts_q__"
-_CORPUS_FORMAT_VERSION = 4
+_CORPUS_FORMAT_VERSION = 5
 
 
 class Translator:
@@ -661,6 +662,9 @@ def prepare(
             for stale in queries_dir.glob("*.sql"):
                 stale.unlink()
         queries_dir.mkdir(parents=True, exist_ok=True)
+        if dialect == "feldera":
+            reference_dir = dialect_dir / "reference_queries"
+            reference_dir.mkdir(exist_ok=True)
 
         rows = []
         ok = 0
@@ -668,6 +672,8 @@ def prepare(
             success, payload = results.get(query.name, (False, "no result"))
             if success:
                 (queries_dir / f"{query.name}.sql").write_text(payload + "\n", encoding="utf-8")
+                if dialect == "feldera":
+                    (reference_dir / f"{query.name}.sql").write_text(query.sql + "\n", encoding="utf-8")
                 ok += 1
             rows.append(
                 {
