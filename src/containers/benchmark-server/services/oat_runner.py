@@ -74,6 +74,7 @@ RESULTS_CSV_FIELDS = (
     "batch_3_update_pct",
     "batch_3_delete_pct",
     "databricks_refresh_policy",
+    "feldera_change_feed",
     "source_rows",
     "generated_source_rows",
     "repeated_refresh",
@@ -777,6 +778,9 @@ def generate_results_csv(state: Dict[str, Any]) -> str:
                         "batch_3_delete_pct": inputs.get("batch_3_delete_pct", ""),
                         "databricks_refresh_policy": inputs.get(
                             "databricks_refresh_policy", ""
+                        ),
+                        "feldera_change_feed": (
+                            inputs.get("feldera_change_feed", "") if engine == "feldera" else ""
                         ),
                         "source_rows": source_batches.get(
                             str(batch_num), {}

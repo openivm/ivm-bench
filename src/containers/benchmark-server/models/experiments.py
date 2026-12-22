@@ -299,6 +299,7 @@ class ExperimentInputs:
     batch_2_delete_pct: str = "0"
     batch_3_update_pct: str = "0"
     batch_3_delete_pct: str = "0"
+    feldera_change_feed: str = "off"
     databricks_refresh_policy: str = "AUTO"
     databricks_dbt_threads: Optional[int] = None
     engines: List[str] = field(default_factory=lambda: ["spark", "spark-openivm"])
@@ -323,6 +324,14 @@ class ExperimentInputs:
         self.batch_2_days = int(self.batch_2_days)
         if self.batch_2_days < 0 or self.batch_2_days > 364:
             raise ValueError("batch_2_days must be between 0 and 364")
+        self.feldera_change_feed = self.feldera_change_feed.strip().lower()
+        if self.feldera_change_feed not in {"off", "auto", "require"}:
+            raise ValueError("feldera_change_feed must be off, auto, or require")
+        if self.feldera_change_feed != "off" and (
+            self.workload == "extended-tpcds" or self.feature_flags.compiler_bench
+            or self.feature_flags.cost_model_bench
+        ):
+            raise ValueError("feldera_change_feed applies only to TPC-DI")
         self.databricks_refresh_policy = self.databricks_refresh_policy.strip().upper()
         if self.databricks_refresh_policy not in {
             "AUTO", "INCREMENTAL", "INCREMENTAL STRICT", "FULL",
@@ -364,6 +373,7 @@ class ExperimentInputs:
             "BATCH_2_DELETE_PCT": str(self.batch_2_delete_pct),
             "BATCH_3_UPDATE_PCT": str(self.batch_3_update_pct),
             "BATCH_3_DELETE_PCT": str(self.batch_3_delete_pct),
+            "FELDERA_CHANGE_FEED": self.feldera_change_feed,
             "DATABRICKS_REFRESH_POLICY": self.databricks_refresh_policy,
             "DATABRICKS_DBT_THREADS": (
                 str(self.databricks_dbt_threads) if self.databricks_dbt_threads is not None else ""
@@ -395,6 +405,7 @@ class ExperimentInputs:
             "batch_2_delete_pct": self.batch_2_delete_pct,
             "batch_3_update_pct": self.batch_3_update_pct,
             "batch_3_delete_pct": self.batch_3_delete_pct,
+            "feldera_change_feed": self.feldera_change_feed,
             "databricks_refresh_policy": self.databricks_refresh_policy,
             "databricks_dbt_threads": self.databricks_dbt_threads,
             "engines": list(self.engines),
@@ -423,6 +434,7 @@ class ExperimentInputs:
             "batch_2_delete_pct": self.batch_2_delete_pct,
             "batch_3_update_pct": self.batch_3_update_pct,
             "batch_3_delete_pct": self.batch_3_delete_pct,
+            "feldera_change_feed": self.feldera_change_feed,
             "databricks_refresh_policy": self.databricks_refresh_policy,
             "databricks_dbt_threads": self.databricks_dbt_threads,
             "engines": ",".join(self.engines),
@@ -458,6 +470,7 @@ class ExperimentInputs:
             "batch_2_delete_pct": "b2d%",
             "batch_3_update_pct": "b3u%",
             "batch_3_delete_pct": "b3d%",
+            "feldera_change_feed": "Feldera change feed",
             "databricks_refresh_policy": "DB policy",
             "databricks_dbt_threads": "DB threads override",
             "engines": "engines",
@@ -606,6 +619,7 @@ class ExperimentInputs:
             batch_2_delete_pct=_mutation_pct("batch_2_delete_pct", "delete"),
             batch_3_update_pct=_mutation_pct("batch_3_update_pct", "update"),
             batch_3_delete_pct=_mutation_pct("batch_3_delete_pct", "delete"),
+            feldera_change_feed=str(d.get("feldera_change_feed", base.feldera_change_feed)),
             databricks_refresh_policy=str(
                 d.get("databricks_refresh_policy", base.databricks_refresh_policy)
             ),

@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -20,6 +22,29 @@ class MaterializeCopyTests(unittest.TestCase):
     def test_nested_decimal_is_not_silently_changed(self):
         with self.assertRaises(TypeError):
             materialize_sources._copy_field({"value": Decimal("12.30")})
+
+    def test_mixed_append_sets_timeout_before_claim_and_never_replays(self):
+        connection = MagicMock(autocommit=True)
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [(1, "applied")]
+
+        def execute(statement, *args):
+            if statement.startswith("UPDATE"):
+                raise RuntimeError("write status unknown")
+
+        cursor.execute.side_effect = execute
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(os.environ, {"BATCH_2_UPDATE_PCT": "1", "BATCH_2_DELETE_PCT": "0.01"}),
+            patch.object(materialize_sources.sql, "Identifier") as ident,
+        ):
+            Path(root, "batch2", "trade").mkdir(parents=True)
+            ident.return_value.as_string.return_value = '"staging"'
+            with self.assertRaisesRegex(RuntimeError, "write status unknown"):
+                materialize_sources.append_source_tables(connection, Path(root), 2)
+        statements = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertEqual(statements[0], "SET statement_timeout = '3600s'")
+        self.assertEqual([s.split()[0] for s in statements[1:]], ["SELECT", "INSERT", "UPDATE"])
 
     def test_chunk_failure_does_not_retry(self):
         batch = pa.RecordBatch.from_pylist([{"id": 1}, {"id": 1}, {"id": 2}])
