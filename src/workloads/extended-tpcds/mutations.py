@@ -30,6 +30,10 @@ ARRIVAL_MODES = ("insertion", "mixed")
 # give them new physical IDs.
 EVENT_TABLES = ("ext_purchase_usage_events", "ext_engagement_status_events", "ext_customer_status_events",
                 "ext_purchase_receipt_events", "ext_engagement_observation_events")
+# Event feeds are partitioned by month (YYYYMM). Deletes are retention: each
+# batch drops the oldest whole months of every event feed. Histories, the
+# registry and static sources are never retained away.
+RETENTION_COLUMN = "event_month"
 # When each generated row becomes visible to the source system. Every other
 # source (calendar, price catalog, account household) is static.
 ARRIVALS = {
@@ -149,6 +153,27 @@ def arrival_cutoffs(connection, relations, configuration, shares):
         values = connection.execute(f"SELECT quantile_disc(arrival, {[float(share) for share in inner]}) FROM ({union}) WHERE arrival IS NOT NULL").fetchone()[0] or []
     quantiles = dict(zip(inner, values))
     return [None if share <= 0 else True if share >= 1 else quantiles.get(share) for share in shares]
+
+
+def retention_cutoff(connection, delete_pct, dropped):
+    """Last month a retention delete drops, or None when nothing is left.
+
+    Months are taken oldest first, at least one beyond ``dropped`` (the previous
+    cutoff), and the count is the one whose cumulative rows over all event
+    feeds come closest to ``delete_pct`` of the current event rows; ties keep
+    fewer months."""
+    union = " UNION ALL ".join(f"SELECT {RETENTION_COLUMN} AS month FROM {table}" for table in EVENT_TABLES)
+    months = connection.execute(f"SELECT month, count(*) FROM ({union}) WHERE month IS NOT NULL GROUP BY month ORDER BY month").fetchall()
+    target = percentage(delete_pct) * sum(rows for _, rows in months) / 100
+    cutoff, error, cumulative = None, None, 0
+    for month, rows in months:
+        cumulative += rows
+        if dropped is not None and month <= dropped:
+            continue
+        if error is not None and abs(cumulative - target) >= error:
+            break
+        cutoff, error = month, abs(cumulative - target)
+    return cutoff
 
 
 def complete_initial(mode, initial_pct, steps):
@@ -360,8 +385,13 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                 "repeat_selection": "same_source_selection_each_round" if mode == "repeated_insertions" else "seeded_per_batch"}
     if mode == "updates":
         settings["update_selection"] = "consecutive_seeded_buckets"
-    # Updates change a key's latest current version; deletes remove every version.
-    settings["history_mutations"] = {"update": "latest_current_version", "delete": "all_versions_of_key"}
+    # Updates change a key's latest current version; retention never deletes history.
+    settings["history_mutations"] = {"update": "latest_current_version", "delete": "none"}
+    settings["deletes"] = {"semantics": "retention", "tables": list(EVENT_TABLES), "column": RETENTION_COLUMN,
+                           "unit": "whole oldest months, at least one; count closest to delete_pct of current event rows",
+                           "cohort": "all (partitions are not split by mutation cohort)"}
+    # Engines with partitioned storage (Delta) partition these sources by month.
+    settings["source_partitions"] = {table: [RETENTION_COLUMN] for table in EVENT_TABLES}
     if probe:
         # The schedule still defines the initial snapshot; only batch 2 differs.
         settings["change_target"] = change_target
@@ -385,7 +415,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                                "shares": "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals",
                                "expressions": ARRIVALS, "version_keys": VERSION_KEYS,
                                "versions": "insert_only_latest_current_per_key", "version_order": VERSION_ORDER}
-    identity = {"mutation_version": 2, "source_configuration": configuration, "settings": settings,
+    identity = {"mutation_version": 3, "source_configuration": configuration, "settings": settings,
                 "update_assignments": UPDATES}
     manifest = {**identity, "workload": "extended-tpcds",
                 "plan_id": hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:16],
@@ -447,6 +477,9 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             connection.execute(f"DELETE FROM {table}")
             connection.execute(f"INSERT INTO {table} SELECT * FROM changes")
             sql = f"SELECT * FROM {table}"
+        if table in ARRIVALS:
+            # Files follow arrival time, so month partitions hold time-ordered files.
+            sql = f"SELECT * FROM ({sql}) ORDER BY {ARRIVALS[table]}, _source_row_id"
         manifest["initial"][table] = export_rows(connection, sql, directory / "initial" / f"{table}.parquet", directory)
         if expected_initial_rows is not None:
             path = directory / manifest["initial"][table]["path"]
@@ -464,6 +497,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             pools[table] = f"pool_{table}"
     row_counts = {table: image["rows"] for table, image in manifest["initial"].items()}
     update_total = Decimal(0)
+    dropped = None
     for number, step in enumerate(steps, 2):
         batch_path = directory / f"batch{number}"
         batch_path.mkdir()
@@ -482,7 +516,16 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             update_width = bucket_boundary(update_total) - start_bucket
             offset = start_bucket % SCORE_MODULUS
             update_score = f"(({score(seed, 2)} + {SCORE_MODULUS - offset}) % {SCORE_MODULUS})"
-        delete_width = min(bucket_width(step["delete_pct"]), SCORE_MODULUS - update_width)
+        through = None if probe or not percentage(step["delete_pct"]) else retention_cutoff(connection, step["delete_pct"], dropped)
+        if through is not None:
+            # Retention runs first: drop the oldest months of every event feed.
+            dropped = summary["retention_through"] = through
+            retained = f"{RETENTION_COLUMN} <= {quote(through)}"
+            for table in EVENT_TABLES:
+                before = export_rows(connection, f"SELECT * FROM {table} WHERE {retained}", batch_path / f"{table}.delete.before.parquet", directory)
+                connection.execute(f"DELETE FROM {table} WHERE {retained}")
+                summary["operations"].append({"table": table, "kind": "delete", "before": before, "after": None,
+                                              "retention": {"column": RETENTION_COLUMN, "through": through}})
         for table, assignments in () if probe else UPDATES.items():
             predicate = cohort_predicate(table, mutation_cohort)
             key = VERSION_KEYS.get(table)
@@ -490,23 +533,15 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                 # Select keys by their latest current version.
                 predicate += (f" AND _source_row_id IN (SELECT _source_row_id FROM (SELECT _source_row_id, row_number() OVER "
                               f"(PARTITION BY {key} ORDER BY {VERSION_ORDER}) AS rn FROM {table} WHERE is_current) WHERE rn = 1)")
-            for operation, lower_bucket, upper_bucket in [("update", 0, update_width), ("delete", update_width, update_width + delete_width)]:
-                if lower_bucket == upper_bucket:
-                    continue
-                # Plan both disjoint buckets against existing physical keys.
-                selected = f"({predicate}) AND {update_score} >= {lower_bucket} AND {update_score} < {upper_bucket}"
-                connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS SELECT * FROM {table} WHERE {selected}")
-                if key and operation == "delete":
-                    # Deleting a key removes every version of it.
-                    connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS SELECT * FROM {table} WHERE {key} IN (SELECT {key} FROM changes)")
-                before = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.{operation}.before.parquet", directory)
-                if operation == "delete":
-                    connection.execute(f"DELETE FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
-                    after = None
-                else:
-                    connection.execute(f"UPDATE {table} SET {assignments} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
-                    after = export_rows(connection, f"SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)", batch_path / f"{table}.{operation}.after.parquet", directory)
-                summary["operations"].append({"table": table, "kind": operation, "before": before, "after": after})
+            if not update_width:
+                continue
+            # Plan the update bucket against existing physical keys.
+            selected = f"({predicate}) AND {update_score} >= 0 AND {update_score} < {update_width}"
+            connection.execute(f"CREATE OR REPLACE TEMP TABLE changes AS SELECT * FROM {table} WHERE {selected}")
+            before = export_rows(connection, "SELECT * FROM changes", batch_path / f"{table}.update.before.parquet", directory)
+            connection.execute(f"UPDATE {table} SET {assignments} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)")
+            after = export_rows(connection, f"SELECT * FROM {table} WHERE _source_row_id IN (SELECT _source_row_id FROM changes)", batch_path / f"{table}.update.after.parquet", directory)
+            summary["operations"].append({"table": table, "kind": "update", "before": before, "after": after})
         if probe:
             record, sql = change_probe(connection, directory, manifest, configuration, change_target, seed)
             record["plan_id"], record["paired_default_plan_id"] = manifest["plan_id"], manifest["paired_default_plan_id"]

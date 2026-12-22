@@ -280,7 +280,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         c=config()
         options={key:value for key,value in asdict(c.extended_tpcds).items()
                  if key not in ('validation_timeout_s','databricks_require_serverless','change_target')}
-        legacy={"workload":c.workload,"preparation_version":12,"scale_factor":c.scale_factor,"options":options,
+        legacy={"workload":c.workload,"preparation_version":13,"scale_factor":c.scale_factor,"options":options,
                 "initial_pct":c.batch_1_pct,"steps":c.extended_tpcds.steps(c)}
         self.assertEqual(workload_cache_key(c),hashlib.sha256(json.dumps(legacy,sort_keys=True).encode()).hexdigest()[:16])
         keys={workload_cache_key(config(batches=2,change_target=target)) for target in ('default','hot','cold','p90')}

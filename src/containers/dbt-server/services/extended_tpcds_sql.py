@@ -244,12 +244,15 @@ def replay(connection, manifest, directory, batch_num):
         if mutations.file_checksum(directory / image['path']) != image['sha256']:
             raise ValueError('source image checksum mismatch: ' + image['path'])
     guard += time.monotonic() - started
+    # Month-partitioned event feeds let retention deletes drop whole files.
+    partitions = manifest.get('settings', {}).get('source_partitions', {})
     if batch_num == 1:
         for table, image in manifest['initial'].items():
             properties = "'delta.enableChangeDataFeed'='true'"
             if connection.engine.startswith("databricks-"):
                 properties += ", 'delta.enableRowTracking'='true'"
-            connection.execute(f"CREATE TABLE {identifier(table)} USING DELTA TBLPROPERTIES ({properties}) AS SELECT * FROM {connection.parquet(image, table)}")
+            layout = f" PARTITIONED BY ({', '.join(map(identifier, partitions[table]))})" if table in partitions else ''
+            connection.execute(f"CREATE TABLE {identifier(table)} USING DELTA{layout} TBLPROPERTIES ({properties}) AS SELECT * FROM {connection.parquet(image, table)}")
         return guard
     for operation in manifest['batches'][batch_num-2]['operations']:
         table = operation['table']
@@ -257,15 +260,26 @@ def replay(connection, manifest, directory, batch_num):
             raise ValueError('unknown source: ' + table)
         target = identifier(table)
         before, after = operation['before'], operation['after']
+        retention = operation.get('retention')
+        if retention:
+            # A retention delete is a predicate on the partition column, so Delta
+            # removes whole files; the guard checks it matches the before image.
+            month = str(retention['through'])
+            if [retention['column']] != partitions.get(table) or not (len(month) == 6 and month.isdigit()):
+                raise ValueError('invalid retention delete: ' + table)
+            retained = f"{identifier(retention['column'])} <= '{month}'"
         started = time.monotonic()
         if before:
             expected = connection.parquet(before, table)
-            actual = f'SELECT * FROM {target} WHERE _source_row_id IN (SELECT _source_row_id FROM {expected})'
+            actual = (f'SELECT * FROM {target} WHERE {retained}' if retention else
+                      f'SELECT * FROM {target} WHERE _source_row_id IN (SELECT _source_row_id FROM {expected})')
             mismatch = int(connection.execute(f'SELECT count(*) FROM ((SELECT * FROM {expected} EXCEPT ALL {actual}) UNION ALL ({actual} EXCEPT ALL SELECT * FROM {expected}))')[0][0])
             if mismatch:
                 raise ValueError('before-image mismatch: ' + table)
         guard += time.monotonic() - started
-        if operation['kind'] == 'delete':
+        if operation['kind'] == 'delete' and retention:
+            connection.execute(f'DELETE FROM {target} WHERE {retained}')
+        elif operation['kind'] == 'delete':
             connection.execute(f'DELETE FROM {target} WHERE _source_row_id IN (SELECT _source_row_id FROM {connection.parquet(before, table)})')
         elif operation['kind'] == 'update':
             connection.execute(f'MERGE INTO {target} t USING {connection.parquet(after, table)} a ON t._source_row_id=a._source_row_id WHEN MATCHED THEN UPDATE SET *')

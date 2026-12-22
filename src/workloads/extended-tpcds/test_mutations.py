@@ -189,39 +189,87 @@ class MutationTests(unittest.TestCase):
                     expected = final.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall()
                     self.assertEqual(replay.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall(), expected, table)
 
-    def test_mixed_history_updates_change_the_latest_version_and_deletes_remove_the_key(self):
+    def test_mixed_updates_latest_history_versions_retains_event_months_and_inserts_arrivals(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as planner, duckdb.connect() as replay:
             generate.prepare(planner, "base", report_date=date(2002, 12, 31))
             step = {"insert_pct": "30", "update_pct": "30", "delete_pct": "20"}
             root = Path(folder) / "plan"
             manifest = mutations.plan(planner, root, mode="mixed", steps=[step, step])
             mutations.load_initial(replay, manifest, root)
-            read = lambda image, columns="_source_row_id": {row[0] for row in replay.execute(f"SELECT {columns} FROM read_parquet(?)", [str(root / image["path"])]).fetchall()}
-            seen = {"update": 0, "delete": 0}
+            read = lambda image: {row[0] for row in replay.execute("SELECT _source_row_id FROM read_parquet(?)", [str(root / image["path"])]).fetchall()}
+            seen = {"update": 0, "delete": 0, "insert": 0}
             for batch in manifest["batches"]:
                 latest = {table: {row[0] for row in replay.execute(f"""SELECT _source_row_id FROM (SELECT _source_row_id, row_number() OVER
                     (PARTITION BY {key} ORDER BY {mutations.VERSION_ORDER}) AS rn FROM {table} WHERE is_current) WHERE rn = 1""").fetchall()}
                     for table, key in mutations.VERSION_KEYS.items()}
+                kinds = [operation["kind"] for operation in batch["operations"]]
+                # Retention runs first, then in-place updates, then the arrival slice.
+                self.assertEqual(kinds, sorted(kinds, key=["delete", "update", "insert"].index))
+                deleted = {operation["table"] for operation in batch["operations"] if operation["kind"] == "delete"}
+                self.assertEqual(deleted, set(mutations.EVENT_TABLES))
                 mutations.apply_batch(replay, manifest, root, batch)
                 for operation in batch["operations"]:
                     table, kind = operation["table"], operation["kind"]
-                    if table not in mutations.VERSION_KEYS or kind == "insert":
-                        continue
-                    seen[kind] += operation["before"]["rows"]
-                    key = mutations.VERSION_KEYS[table]
-                    if kind == "update":
+                    seen[kind] += (operation["after"] or operation["before"])["rows"]
+                    if kind == "update" and table in mutations.VERSION_KEYS:
+                        # History updates change the latest current version in place.
                         self.assertTrue(read(operation["before"]) <= latest[table], table)
-                    else:
-                        keys = read(operation["before"], key)
-                        inserted = [op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert"]
-                        arrived = set().union(*(read(image) for image in inserted))
-                        # Every version of a deleted key is gone, except versions arriving later in the batch.
-                        remaining = {row[0] for row in replay.execute(f"SELECT _source_row_id FROM {table} WHERE {key} IN (SELECT {key} FROM read_parquet(?))",
-                                                                      [str(root / operation["before"]["path"])]).fetchall()}
-                        self.assertTrue(remaining <= arrived, table)
-                        self.assertTrue(keys)
-            self.assertGreater(seen["update"], 0)
-            self.assertGreater(seen["delete"], 0)
+                    if kind == "delete":
+                        self.assertEqual(operation["retention"], {"column": "event_month", "through": batch["retention_through"]})
+            self.assertGreater(min(seen.values()), 0)
+            self.assertEqual(manifest["settings"]["history_mutations"], {"update": "latest_current_version", "delete": "none"})
+
+    def test_retention_drops_the_oldest_whole_months_and_advances_each_batch(self):
+        with tempfile.TemporaryDirectory() as folder, fixture() as planner, duckdb.connect() as replay:
+            generate.prepare(planner, "base", report_date=date(2002, 12, 31))
+            union = " UNION ALL ".join(f"SELECT event_month FROM {table}" for table in mutations.EVENT_TABLES)
+            root = Path(folder) / "plan"
+            step = {"insert_pct": "0", "update_pct": "0", "delete_pct": "10"}
+            tiny = {"insert_pct": "0", "update_pct": "0", "delete_pct": "0.0001"}
+            manifest = mutations.plan(planner, root, mode="deletes", steps=[step, step, tiny])
+            self.assertEqual(manifest["settings"]["source_partitions"], {table: ["event_month"] for table in mutations.EVENT_TABLES})
+            mutations.load_initial(replay, manifest, root)
+            previous = None
+            for batch in manifest["batches"]:
+                months = replay.execute(f"SELECT event_month, count(*) FROM ({union}) GROUP BY 1 ORDER BY 1").fetchall()
+                total, through = sum(rows for _, rows in months), batch["retention_through"]
+                # The cutoff advances and always drops at least one whole month.
+                self.assertTrue(previous is None or through > previous)
+                self.assertGreaterEqual(through, months[0][0])
+                previous = through
+                cumulative, errors = 0, []
+                for month, rows in months:
+                    cumulative += rows
+                    errors.append((abs(cumulative - total * float(batch["percentages"]["delete_pct"]) / 100), month))
+                # The month count is the one closest to the requested share.
+                self.assertEqual(through, min(errors)[1])
+                self.assertEqual({operation["table"] for operation in batch["operations"]}, set(mutations.EVENT_TABLES))
+                for operation in batch["operations"]:
+                    table = operation["table"]
+                    self.assertEqual(operation["kind"], "delete")
+                    expected = replay.execute(f"SELECT count(*) FROM {table} WHERE event_month <= ?", [through]).fetchone()[0]
+                    self.assertEqual(operation["before"]["rows"], expected, table)
+                mutations.apply_batch(replay, manifest, root, batch)
+                self.assertGreater(replay.execute(f"SELECT min(event_month) FROM ({union})").fetchone()[0], through)
+            # Histories, the registry and static sources are never deleted.
+            for table in mutations.sources():
+                if table not in mutations.EVENT_TABLES:
+                    self.assertEqual(replay.execute(f"SELECT count(*) FROM {table}").fetchone()[0], manifest["initial"][table]["rows"], table)
+
+    def test_updates_only_update_and_initial_images_follow_arrival_order(self):
+        with tempfile.TemporaryDirectory() as folder, fixture() as planner:
+            generate.prepare(planner, "base", report_date=date(2002, 12, 31))
+            root = Path(folder) / "plan"
+            manifest = mutations.plan(planner, root, mode="updates")
+            for batch in manifest["batches"]:
+                self.assertEqual({operation["kind"] for operation in batch["operations"]}, {"update"})
+                self.assertNotIn("retention_through", batch)
+            for table, expression in mutations.ARRIVALS.items():
+                path = str(root / manifest["initial"][table]["path"])
+                disorder = planner.execute(f"""SELECT count(*) FROM (SELECT {expression} AS arrival,
+                    lag({expression}) OVER (ORDER BY file_row_number) AS previous FROM read_parquet(?, file_row_number=true))
+                    WHERE arrival < previous""", [path]).fetchone()[0]
+                self.assertEqual(disorder, 0, table)
 
     def test_read_only_planning_rejects_modes_requiring_source_mutations(self):
         for mode in ('mixed', 'updates', 'deletes'):

@@ -337,6 +337,37 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                     module.replay(c, manifest, root, 2)
                     self.assertTrue(c.execute.call_args_list[1].args[0].startswith('MERGE INTO'))
 
+    def test_event_feeds_are_month_partitioned_and_retention_deletes_by_partition(self):
+        from services.extended_tpcds import mutations
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root/'image.parquet'
+            path.write_bytes(b'rows')
+            image = {'path':path.name, 'sha256':mutations.file_checksum(path)}
+            retention = {'column':'event_month', 'through':'200105'}
+            manifest = {'schemas':{'events':{}, 'history':{}},
+                        'settings':{'source_partitions':{'events':['event_month']}},
+                        'initial':{'events':image, 'history':image},
+                        'batches':[{'operations':[{'kind':'delete', 'table':'events', 'before':image, 'after':None,
+                                                   'retention':retention}]}]}
+            c = Mock(engine='spark')
+            c.parquet.return_value = '(SELECT 1)'
+            c.execute.return_value = [['0']]
+            module.replay(c, manifest, root, 1)
+            created = [call.args[0] for call in c.execute.call_args_list]
+            self.assertIn('USING DELTA PARTITIONED BY (`event_month`) TBLPROPERTIES', created[0])
+            self.assertNotIn('PARTITIONED BY', created[1])
+            c.execute.reset_mock()
+            module.replay(c, manifest, root, 2)
+            guard, delete = [call.args[0] for call in c.execute.call_args_list[:2]]
+            # The guard compares the whole retained partitions with the before image.
+            self.assertIn("SELECT * FROM `events` WHERE `event_month` <= '200105'", guard)
+            self.assertEqual(delete, "DELETE FROM `events` WHERE `event_month` <= '200105'")
+            for bad in ({'column':'region', 'through':'200105'}, {'column':'event_month', 'through':"2001' OR TRUE"}):
+                manifest['batches'][0]['operations'][0]['retention'] = bad
+                with self.assertRaisesRegex(ValueError, 'invalid retention delete'):
+                    module.replay(c, manifest, root, 2)
+
     def test_validation_normalizes_numeric_strings_without_hiding_nonzero_counts(self):
         for difference in ('0', '2', 0):
             with self.subTest(difference=difference), tempfile.TemporaryDirectory() as folder:
