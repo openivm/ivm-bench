@@ -22,5 +22,9 @@
   {
     "path": "src/containers/dbt-server/services/extended_tpcds_crosscheck.py",
     "reason": "IVM-DS cross-engine validation rebuilds its standalone 96-model catalog in DuckDB and compares each engine output table by name, with statements built from dynamically discovered schemas."
+  },
+  {
+    "path": "src/workloads/delta-propagation/*",
+    "reason": "Offline delta-propagation analysis rebuilds IVM-DS and TPC-DI reference snapshots in DuckDB and computes bag differences (EXCEPT ALL) over dynamically discovered model tables. It is not engine or dbt project SQL and runs outside any benchmark."
   }
 ]
