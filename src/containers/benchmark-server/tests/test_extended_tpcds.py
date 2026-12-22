@@ -497,22 +497,18 @@ class IVMDSNameTest(unittest.TestCase):
             parse_experiments_json(json.dumps({'experiments': [{'workload': 'ivm-ds', 'ivm_ds': options, 'extended_tpcds': options}]}))
 
 
-class OatFailFastTest(unittest.TestCase):
-    def sweep(self, fail_fast):
+class OatSweepTest(unittest.TestCase):
+    def test_a_failed_experiment_does_not_stop_the_sweep(self):
         from services import orchestrator as module
         o = object.__new__(module.Orchestrator)
         o._config = Mock(repo_dir='/repo')
         o._experiments, o._experiments_file = ['first', 'second', 'third'], 'recipe.json'
         o._oat_run_id, o._oat_started_at, o._oat_per_exp_dicts = 'run', 'now', []
-        o._oat_fatal_error, o._oat_fail_fast = None, fail_fast
         ran, final = [], []
         def run(idx, inputs, min_free_pct):
             ran.append(inputs)
             o._oat_per_exp_dicts.append({'status': 'failed' if idx == 0 else 'completed'})
-            if idx == 0:
-                o._oat_fatal_error = 'engine failed'
         o._run_one_oat_experiment = run
-        o._record_skipped_remaining = lambda from_idx, reason: None
         o._finalize_oat = lambda status, t0, error=None: final.append((status, error))
         for name in ['emit', '_phase0_one_time_prep', '_phase3_oat_chart']:
             setattr(o, name, Mock())
@@ -520,14 +516,5 @@ class OatFailFastTest(unittest.TestCase):
              patch.object(module.oat_runner, 'write_inputs'), patch.object(module.oat_runner, 'write_master_outputs'), \
              patch.object(module.oat_runner, 'maintain_latest_symlink'):
             o._run_oat()
-        return ran, final
-
-    def test_failed_experiment_stops_the_sweep_by_default(self):
-        ran, final = self.sweep(True)
-        self.assertEqual(ran, ['first'])
-        self.assertEqual(final[-1][0], 'failed')
-
-    def test_fail_fast_false_runs_every_experiment_and_still_fails_the_sweep(self):
-        ran, final = self.sweep(False)
         self.assertEqual(ran, ['first', 'second', 'third'])
-        self.assertEqual(final[-1][0], 'failed')
+        self.assertEqual(final, [('failed', '1/3 experiment(s) failed')])

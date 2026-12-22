@@ -135,8 +135,6 @@ class Orchestrator(PairedRunMixin):
         self._oat_per_exp_dicts: List[dict] = []
         # Validation failures and all Extended TPC-DS failures stop the sweep.
         # A failed small acceptance experiment must never advance to SF100.
-        self._oat_fatal_error: Optional[str] = None
-        self._oat_fail_fast = True
         self._current_source_row_counts: Optional[Dict[str, Any]] = None
         self._engine_build_errors: Dict[str, str] = {}
 
@@ -225,7 +223,6 @@ class Orchestrator(PairedRunMixin):
             self._experiments = []
             self._oat_run_id = None
             self._oat_per_exp_dicts = []
-            self._oat_fatal_error = None
             self._benchmark_id = None
             self._paired_plan = None
 
@@ -233,11 +230,7 @@ class Orchestrator(PairedRunMixin):
                 self._running = False
                 raise FileNotFoundError(experiments_file)
             with open(experiments_file) as f:
-                text = f.read()
-            self._experiments = parse_experiments_json(text)
-            # "fail_fast": false keeps sweeping after a failed experiment, so a
-            # validation recipe reports every experiment instead of stopping.
-            self._oat_fail_fast = json.loads(text).get("fail_fast", True) is not False
+                self._experiments = parse_experiments_json(f.read())
             if not self._experiments:
                 self._running = False
                 raise ValueError("experiments JSON has no experiments")
@@ -1399,9 +1392,8 @@ class Orchestrator(PairedRunMixin):
     def _run_engine_wave(self, engines: List[str], engine_configs: Dict) -> None:
         """Run a wave of engines in parallel.
 
-        Note: parallel mode is NOT truly fail-fast on OpenIvmValidationError —
-        we drain the remaining futures so no compose stacks dangle, then
-        propagate. PARALLEL=0 (serial) IS truly fail-fast.
+        A validation failure drains the remaining futures so no compose
+        stacks dangle, then propagates.
         """
         if not engines:
             return
@@ -1546,52 +1538,14 @@ class Orchestrator(PairedRunMixin):
                 # at WARN level on failure regardless.
                 self._phase3_oat_chart(silent=True)
 
-                # FAIL-FAST: an OpenIVM validation diff is unrecoverable
-                # (the MV definition or refresh path is broken). Abort the
-                # sweep immediately, marking the remaining experiments as
-                # skipped so results.csv / chart-oat.png still render cleanly.
-                if self._oat_fatal_error is not None and self._oat_fail_fast:
-                    remaining = len(self._experiments) - (idx + 1)
-                    self.emit("")
-                    self.emit("=" * 78)
-                    self.emit("=== OAT SWEEP ABORTED — workload failure is FATAL ===")
-                    self.emit(f"  reason: {self._oat_fatal_error}")
-                    self.emit(f"  experiment [{idx + 1}/{len(self._experiments)}] failed")
-                    self.emit(f"  skipping remaining {remaining} experiment(s)")
-                    self.emit("=" * 78)
-                    self._record_skipped_remaining(
-                        from_idx=idx + 1,
-                        reason=f"fail-fast: experiment {idx} had a fatal workload failure",
-                    )
-                    # Refresh master outputs + per-exp chart so the on-disk
-                    # state reflects the skips immediately — if the process
-                    # dies between here and _finalize_oat, artifacts are
-                    # still consistent.
-                    oat_runner.write_master_outputs(
-                        repo_dir=repo, oat_run_id=self._oat_run_id,
-                        experiments_file=self._experiments_file or "<n/a>",
-                        status="failed", started_at=self._oat_started_at,
-                        completed_at=None,
-                        total_duration_s=time.time() - oat_t0,
-                        per_experiment_dicts=self._oat_per_exp_dicts,
-                        error=f"fatal workload failure: {self._oat_fatal_error}",
-                    )
-                    self._phase3_oat_chart(silent=True)
-                    break
-
             # Propagate per-experiment failures into the final sweep status.
-            # Skipped experiments (disk-guard OR fail-fast) don't downgrade — they
-            # are documented graceful outcomes — but a real engine/validation
-            # failure does.
+            # Every experiment runs; disk-guard skips don't downgrade, but a real
+            # engine/validation failure does.
             failed_count = sum(
                 1 for d in self._oat_per_exp_dicts if d.get("status") == "failed"
             )
             final_status = "failed" if failed_count > 0 else "completed"
-            if self._oat_fatal_error is not None:
-                final_error = (
-                    f"fatal workload failure: {self._oat_fatal_error}"
-                )
-            elif failed_count:
+            if failed_count:
                 final_error = (
                     f"{failed_count}/{len(self._experiments)} experiment(s) failed"
                 )
@@ -1602,39 +1556,6 @@ class Orchestrator(PairedRunMixin):
             self.emit(f"OAT sweep FAILED: {e}")
             logger.exception("OAT sweep failed")
             self._finalize_oat("failed", oat_t0, error=str(e))
-
-    def _record_skipped_remaining(self, from_idx: int, reason: str) -> None:
-        """Write skipped per-experiment dicts for every experiment in [from_idx, N).
-
-        Used by fail-fast: an OpenIVM validation diff aborts the sweep, but
-        we still want results.csv and chart-oat.png to render with a complete
-        row count so the observer can see exactly which experiments never ran.
-        """
-        repo = self._config.repo_dir
-        now = oat_runner.iso_now()
-        disk_pct = oat_runner.disk_check_pct_free(repo)
-        for skip_idx in range(from_idx, len(self._experiments)):
-            skip_inp = self._experiments[skip_idx]
-            skip_dict = oat_runner.build_per_experiment_dict(
-                exp_idx=skip_idx, inputs=skip_inp, result=None,
-                status="skipped", started_at=now, ended_at=now,
-                wall_clock_s=0.0, disk_free_pct=disk_pct,
-                error=None, skip_reason=reason,
-                repo_dir=repo, benchmark_id=None,
-            )
-            self._oat_per_exp_dicts.append(skip_dict)
-            try:
-                oat_runner.write_per_experiment_outputs(
-                    repo, self._oat_run_id, skip_idx, skip_dict
-                )
-            except Exception as we:
-                self.emit(f"  [oat-output] WARN: skipped-write failed for exp {skip_idx}: {we}")
-                logger.exception("OAT skipped write failed for exp %d", skip_idx)
-            self._persist_oat_experiment_row(skip_idx, skip_inp, skip_dict)
-            self.emit(
-                f"  [oat-skip] experiment [{skip_idx + 1}/{len(self._experiments)}] "
-                f"{skip_inp.label or f'exp-{skip_idx}'} → SKIPPED ({reason})"
-            )
 
     def _phase0_one_time_prep(self, experiments: List[ExperimentInputs]) -> None:
         """Run teardown, mount-clean, dir pre-create, and BUILDS once per OAT sweep.
@@ -1772,22 +1693,9 @@ class Orchestrator(PairedRunMixin):
             else:
                 self._run_benchmark_repetitions()
 
-        except OpenIvmValidationError as e:
-            # FAIL-FAST: a correctness diff means the MV definition or refresh
-            # path is broken. Remaining experiments would just reproduce the
-            # same bug at higher cost, so we abort the OAT sweep immediately
-            # after marking this experiment failed. _run_oat reads this state.
-            status = "failed"
-            error = str(e)
-            self._oat_fatal_error = str(e)
-            self.emit(f"  [oat] experiment FATALLY FAILED on OpenIVM validation: {e}")
-            self.emit(f"  [oat] FAIL-FAST — aborting OAT sweep after this experiment")
-            logger.exception("OAT experiment %d had fatal OpenIVM validation failure", exp_idx)
         except Exception as e:
             status = "failed"
             error = str(e)
-            if inputs.workload == "extended-tpcds":
-                self._oat_fatal_error = str(e)
             self.emit(f"  [oat] experiment FAILED: {e}")
             logger.exception("OAT experiment %d failed", exp_idx)
         finally:

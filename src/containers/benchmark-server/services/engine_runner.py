@@ -502,7 +502,7 @@ class EngineRunner:
             # Defensive: any exception in cleanup would otherwise REPLACE the
             # in-flight OpenIvmValidationError (Python finally semantics),
             # which would demote a fatal validation failure into a generic
-            # engine error and skip the OAT fail-fast path. Guard every step.
+            # engine error. Guard every step.
             for cleanup_step, fn in (
                 ("stop_stats", self._stop_stats),
                 ("collect_feldera_debug", self._collect_feldera_debug),
