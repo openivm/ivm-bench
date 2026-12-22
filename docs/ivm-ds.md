@@ -30,8 +30,9 @@ and its predecessor is not updated. The nine history staging models keep the
 latest current version of each key (`ROW_NUMBER()` by `effective_start`, then
 `_source_row_id`), as dbt-insights derives current state from append-only feeds.
 Most new versions are re-stamps of unchanged attributes, as in production.
-Updates and deletes stay in place: an update changes a key's latest current
-version, and a delete removes every version of the key.
+Updates stay in place: an update changes a key's latest current version.
+Deletes are retention: each delete batch drops the oldest whole months of the
+five event feeds and never touches histories, the registry or static sources.
 
 **Timing.** `duration_s` is maintenance time only:
 
@@ -844,11 +845,11 @@ Generate an immutable plan once and replay it for each engine and query binding.
 Planning reads the generated database without modifying it. Initial loading and
 each batch use typed Parquet row images, checksums and a JSON manifest. The source
 pool is prepared outside measured model execution. The report date stays fixed
-in every mode, including days mode.
+in every mode.
 
 OAT preparation represents the 18 wide sources as typed views over shared
 entity/event tables. Insert-only planning streams initial images from those
-views. Full initial images then provide immutable refresh pools; partial/daily
+views. Full initial images then provide immutable refresh pools; partial
 loads retain complete original pools. Update/delete modes retain mutable working
 tables and use the same frozen original-pool contract. After export,
 preparation removes its three scratch databases before starting an engine; the
@@ -858,10 +859,10 @@ paths in views. Engagement ranking sorts binary hashes and integer row handles;
 hash collisions use the original full-path tie-breaker. Exact identity checks
 compare adjacent sorted binary keys instead of allocating a global distinct set.
 Parquet images use Zstandard level 1 compression and retain the same typed
-columns and source values. Physical file order is unspecified: event ordering is
-defined by the original timestamps and SQL ordering columns, and refresh batches
-retain their prescribed ordering and percentage semantics. Export does not
-globally sort wide rows by physical IDs. Generator v3 changes the initial
+columns and source values. Initial images of every source with an arrival time
+are written in arrival order (then physical ID), so engine files, and the month
+partitions of the event feeds, follow time; static sources and refresh images
+have no prescribed physical order. Model results never depend on file order. Generator v3 changes the initial
 physical-ID encoding and therefore seeded refresh selections, while preserving
 initial business payloads, row counts, schemas and model SQL, as described above.
 Source size is set by the TPC-DS scale factor alone; there is no separate
@@ -870,11 +871,10 @@ source-size target.
 | Mode | Changes after initial construction |
 | --- | --- |
 | `insertion` | The next arrival-time slice of every timeline source arrives with its original physical IDs; batches only insert |
-| `updates` | Existing rows change quantity, assessment, parent state, capacity, channel status or offer attributes |
-| `deletes` | Existing event rows and every version of selected metadata keys are removed, exercising retraction and fallback joins |
-| `days` | Withheld arrivals are released one calendar day per batch (midnight cutoffs), preserving their original IDs and timestamps |
+| `updates` | Adversarial stress test: randomly selected existing rows change quantity, assessment, parent state, capacity, channel status or offer attributes in place |
+| `deletes` | Retention: the oldest whole `event_month` partitions of the five event feeds are dropped; the cutoff advances every batch |
 | `repeated_insertions` | The same selected payloads are inserted each round with new physical IDs; business keys and timestamps repeat |
-| `mixed` | Disjoint updates and deletes affect existing rows, then the next arrival slice is inserted |
+| `mixed` | Retention of the oldest event months, then in-place updates, then the next arrival slice is inserted |
 
 Construct a three-batch mixed-DML run and check all 96 models after each batch:
 
@@ -888,15 +888,41 @@ Construct a three-batch mixed-DML run and check all 96 models after each batch:
 ```
 
 Both output directories must be new. `--batches` includes initial construction and
-can exceed three. For daily arrivals, use `--mode days --days 7`: the initial state
-contains every row that arrived before the seven-day interval ending on the fixed
-report date, and the next seven batches release one day each. The last batch
-also carries arrivals after the report date (ingestion lag and receipts can land
-after midnight). Empty arrival days are retained as batches. All timeline
-sources, including registry entries and attribute histories, follow the same
-daily cutoffs; calendar, price catalog and account-household inputs are static.
-Optional update/delete percentages can accompany days; an insert percentage
-cannot override the daily partition.
+can exceed three. The former `days` mode (one arrival day per batch) was removed:
+no recipe used it, and `insertion` replays the same timeline at arrival-time
+cutoffs. Experiments that request it are rejected.
+
+**Retention deletes.** Real sources, such as the dbt-insights feeds this workload
+is calibrated to, are append-only and apply retention by deleting old time
+partitions; random in-place deletes are not realistic. A delete batch therefore
+drops the oldest months of the five event feeds, by `event_month` (`YYYYMM`;
+every feed carries it). `delete_pct` is the share of the current event rows,
+summed over the five feeds, to drop, rounded to whole months: months are taken
+oldest first and the number kept is the one whose cumulative rows come closest
+to that share, never fewer than one month when `delete_pct > 0` (ties keep fewer
+months). Rows of every month up to and including the cutoff are deleted in all
+regions and cohorts, so a partition is never split. The cutoff is recorded per
+batch (`retention_through`, and on each delete operation) and always moves
+forward. Attribute histories, the entity registry and static sources get no
+retention, so `mixed` never deletes a history version. About a third of the
+event rows predate the twelve-month staging window. Until the dropped months
+add up to that third, which takes dozens of default 1% batches, retention removes
+only rows older than the window and model results do not change, as with
+production retention; larger shares reach into the window.
+
+**Updates** remain the adversarial stress test: seeded hash buckets select
+existing rows anywhere in the timeline and rewrite them in place, which real
+append-only sources do not do. They touch every file that holds a selected row.
+
+**Partitioned Delta sources.** The Delta engines (local Spark and Spark-OpenIVM,
+Fabric and Databricks) create the five event feeds `PARTITIONED BY (event_month)`
+and apply a retention delete as `DELETE ... WHERE event_month <= 'YYYYMM'`, a
+predicate on the partition column only, so Delta removes whole files and
+rewrites none. The integrity guard compares the retained partitions with the
+plan's before image. Other sources stay unpartitioned, and DuckDB, PostgreSQL,
+RisingWave, Materialize and the streaming engines apply the same before images
+by physical ID. This deliberately differs from dbt-insights, whose loader
+requires unpartitioned sources.
 
 For repeated insertions, use `--mode repeated_insertions --batches 10 --insert-pct 1`.
 Repeated insertions are declared synthetic copies of generated feed rows. They
@@ -918,11 +944,11 @@ rows exactly, except that superseded versions stay current; the latest current
 version of each key is the generated current row, so staging sees the generated
 final state. With a mutation cohort, only that cohort's
 rows arrive later; other households load their final state initially. Repeated
-insertions instead take a hash-bucket fraction of the frozen event-feed pool. Update/delete percentages sample existing rows in nine mutable sources.
-Metadata histories are sampled by the latest current version of each key: an
-update changes that version, and a delete removes every version of the key. Actual affected row counts are
-recorded per source and operation. The two mutation buckets are disjoint and their
-percentages must sum to at most 100. Fractional percentages are supported.
+insertions instead take a hash-bucket fraction of the frozen event-feed pool. Update percentages sample existing rows in nine mutable sources.
+Metadata histories are sampled by the latest current version of each key, and an
+update changes that version. Delete percentages are retention shares (above).
+Actual affected row counts are recorded per source and operation. Update and
+delete percentages must still sum to at most 100. Fractional percentages are supported.
 
 The `ivm-ds-sf1-update-sweep.json` preset compares one 0.25% refresh,
 one 1% refresh, and four 0.25% refreshes on the same initial snapshot.
@@ -937,7 +963,7 @@ quantities increase by one; engagement assessment keys change; parent state,
 store eligibility and account offer toggle; engagement capacity increases by one;
 parent capacity/limit increase by one/two. Feeds change independently, modeling
 asynchronous observations rather than a coordinated update to an original sale.
-Deletes can leave missing current metadata and trigger existing fallback paths.
+Retention deletes remove only event rows, so current metadata is never missing because of a delete.
 
 `--experiment experiment.json` accepts one existing ivm-bench experiment object
 or a file containing one `experiments` entry. It honors `batch_1_pct`, `batch_N_pct`
@@ -966,7 +992,7 @@ Mutation binding (`mutations.py --mutation-cohort hot|cold`) and query binding
 (`benchmark.py --cohort hot|cold`) are independent. A plan records its skew,
 source configuration, schedule, seed and mutation binding. Updates carry
 before/after images, deletions carry before images, and insertions carry after
-images. Adapters must honor batch ordering and update/delete-before-insert order;
+images. Adapters must honor batch ordering and the order within a batch (retention deletes, updates, then inserts);
 DuckDB uses actual SQL `UPDATE`, `DELETE` and `INSERT`. Integrity failures roll back
 the batch. Replaying a committed batch or using another plan is rejected.
 
@@ -1018,12 +1044,11 @@ acceptance scenarios.
 
 The new `workload: "extended-tpcds"` selector keeps TPC-DI as the default. The
 `extended_tpcds` object controls profile, mode, seed, report date, history length,
-batches/days, independent query/mutation cohorts, statement timeout and fallback
+batches, independent query/mutation cohorts, statement timeout and fallback
 policy. The default timeout is 300 seconds per SQL statement, including reference
 validation. Fractional positive scale factors are accepted for Extended TPC-DS; TPC-DI
 continues to require integer scales. Batch percentages retain the existing names.
-For more than three batches, batch-three percentages repeat; days mode uses zero
-insert percentages and releases rows by event day instead. Unsupported engines
+For more than three batches, batch-three percentages repeat. Unsupported engines
 are rejected before preparation; Spark and Feldera integration remains open.
 
 A pinned DuckDB 1.2.1 preparation container generates TPC-DS at the requested scale,
