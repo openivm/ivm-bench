@@ -288,6 +288,8 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
         from services import feldera_client as feldera
         if not feldera.pause_pipeline():
             raise RuntimeError('could not pause Feldera before source mutation')
+    from services import source_input_rows as inputs
+    inputs_before=inputs.start(manifest,batch_num,lambda table: inputs.log_version(work_dir/'sources'/table))
     started=time.monotonic()
     replay(manifest,manifest_path.parent,work_dir,batch_num)
     if engine == 'dbspnet' and batch_num == 1:
@@ -322,12 +324,26 @@ def run_batch(engine,batch_num,manifest_path,work_dir,options):
         for output in spec['outputs']:
             _source(counter,Path(output['uri']))
             rows[output['view']]=counter.execute('SELECT count(*) FROM xt_source').fetchall()[0][0]
+    source_input=inputs.finish(inputs_before,lambda table,version: inputs.delta_log_rows(work_dir/'sources'/table,version),'delta_log')
+    if engine=='feldera':
+        # Connector counters are cumulative; the batch read the difference.
+        try:
+            records,previous=inputs.feldera_records(profiling.get('metrics')),state.get('feldera_input_records',{})
+            if not records or previous is None:
+                raise ValueError('Feldera input counters unavailable')
+            for table,total in records.items():
+                if total-previous.get(table,0) or table in source_input.get('tables',{}):
+                    source_input.setdefault('tables',{}).setdefault(table,{'status':'ok'})['rows_read']=total-previous.get(table,0)
+            source_input['rows_read_status']='ok'
+        except Exception as error:
+            records,source_input['rows_read_status']=None,inputs.error(error)
+        state['feldera_input_records']=records
     state.update(batch_num=batch_num,dirty=False)
     checkpoint.write_text(json.dumps(state,indent=2))
     result={'status':'completed','engine':engine,'batch_num':batch_num,'plan_id':manifest['plan_id'],
             'duration_s':elapsed,'source_replay_wall_s_including_guards':source_s,'model_wall_s_including_cli':elapsed,
             'compile':compilation,'program':spec,'drain':drain,'model_rows':rows,'model_sql_duration_s':{name:None for name in rows},
-            'profiling':profiling,
+            'profiling':profiling,'source_input_rows':source_input,
             'classification_counts':{'incremental':len(rows)},'source_storage':'delta','options':options,
             'configuration':manifest['source_configuration'],
             'timing_semantics':'duration_s is whole-pipeline resume-to-drain (the pipeline is paused while sources are written); source writes with integrity checks, compilation, output row counts and validation excluded; per-model SQL time unavailable'}

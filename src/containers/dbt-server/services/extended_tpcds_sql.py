@@ -20,6 +20,7 @@ from services.spark_compiler_dialect import CompilerSpark
 from services.spark_openivm_sources import LivyClient
 
 from services.compiler_bench.engines import _verify_probe
+from services import source_input_rows
 
 LOCAL_DELTA_ENGINES = ('spark', 'spark-openivm')
 SQL_ENGINES = ("spark", "spark-openivm", "fabric-jvm-35", "fabric-openivm-jvm-35",
@@ -545,6 +546,8 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         state['sql_identity'] = sql_identity
         state['dirty'] = True
         checkpoint.write_text(json.dumps(state))
+        connection.phase = 'observer'
+        inputs_before = source_input_rows.start(manifest, batch_num, lambda table: _source_version(connection, table))
         connection.phase = 'source'
         timed_window_start_ms = int(time.time() * 1000)
         started = time.monotonic()
@@ -568,6 +571,8 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
                               if meta['classification'] == 'incremental'} if options.get('fallback_policy') == 'strict' else set()
         profiling = profile.finish(durations, statements=connection.statements, incremental_models=incremental_models)
         counts = {name:int(connection.execute('SELECT count(*) FROM '+identifier(name))[0][0]) for name in model_queries}
+        inputs = source_input_rows.finish(inputs_before, lambda table, version: _source_input_rows(connection, table, version),
+                                          'delta_log' if engine in LOCAL_DELTA_ENGINES else 'describe_history')
         state.update(batch_num=batch_num, dirty=False, namespace=connection.namespace)
         checkpoint.write_text(json.dumps(state, indent=2))
         result = {'status':'completed', 'engine':engine, 'batch_num':batch_num, 'plan_id':manifest['plan_id'],
@@ -576,7 +581,7 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
                   'eligibility_preflight_s':eligibility_s, 'model_eligibility_preflight_s':preflight_s,
                   'wall_window_start_ms':timed_window_start_ms, 'wall_window_end_ms':timed_window_end_ms,
                   'model_wall_s_including_cli':model_s, 'model_sql_duration_s':durations, 'model_rows':counts,
-                  'profiling':profiling,
+                  'profiling':profiling, 'source_input_rows':inputs,
                   'compute':connection.compute,
                   'materializations':state['materializations'], 'classification_counts':{kind:sum(m['classification']==kind for m in state['materializations'].values()) for kind in {m['classification'] for m in state['materializations'].values()}},
                   'model_queries':model_queries, 'sql_statements':connection.statements,
@@ -591,6 +596,18 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
     finally:
         (work_dir/f'sql-batch{batch_num}.json').write_text(json.dumps(connection.statements, indent=2))
         connection.close()
+
+
+def _source_version(connection, table):
+    if connection.engine in LOCAL_DELTA_ENGINES:
+        return source_input_rows.log_version(_delta_location(connection, identifier(table)))
+    return connection.execute('DESCRIBE HISTORY '+identifier(table)+' LIMIT 1')[0][0]
+
+
+def _source_input_rows(connection, table, version):
+    if connection.engine in LOCAL_DELTA_ENGINES:
+        return source_input_rows.delta_log_rows(_delta_location(connection, identifier(table)), version)
+    return source_input_rows.history_rows(connection.execute('DESCRIBE HISTORY '+identifier(table)), version)
 
 
 def _delta_location(connection, relation):
