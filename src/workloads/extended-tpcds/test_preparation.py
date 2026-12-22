@@ -40,7 +40,7 @@ class PreparationTests(unittest.TestCase):
     def test_recipe_has_no_source_size_or_profile_knobs(self):
         recipe = prepare_experiment.preparation_recipe(1, {'skew':'skewed','databricks_require_serverless':True}, '100', [])
         self.assertEqual(recipe['options'], {'skew':'skewed'})
-        self.assertEqual(recipe['preparation_version'], 11)
+        self.assertEqual(recipe['preparation_version'], 12)
         self.assertFalse(hasattr(prepare_experiment, '_prepare'))
 
     def test_source_storage_measures_all_initial_tables_not_refreshes(self):

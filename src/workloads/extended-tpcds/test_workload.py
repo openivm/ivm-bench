@@ -324,12 +324,26 @@ class WorkloadTests(unittest.TestCase):
         with fixture() as connection:
             generate.prepare(connection, "base", report_date=date(2002, 12, 31))
             key, status = connection.execute("SELECT assessment_key,store_eligibility FROM ext_engagement_channel_history WHERE is_current AND store_eligibility IS NOT NULL LIMIT 1").fetchone()
+            pipeline.build(connection, ["int_channel_status_latest"])
+            # Staging keeps one version per key, so feed the window two staged rows directly.
+            connection.execute("""INSERT INTO stg_engagement_channel_history
+                SELECT assessment_key,NULL,catalog_eligibility,web_eligibility,ingestion_time+INTERVAL 1 DAY,effective_start+INTERVAL 1 DAY
+                FROM stg_engagement_channel_history WHERE assessment_key=?""", [key])
+            sql = pipeline.render_model("int_channel_status_latest", json.loads(connection.execute("SELECT configuration FROM xt_run").fetchone()[0]))
+            self.assertEqual(connection.execute(f"SELECT store_eligibility FROM ({sql}) WHERE assessment_key=?", [key]).fetchall(), [(status,)])
+
+    def test_staging_keeps_the_latest_current_version_of_each_key(self):
+        with fixture() as connection:
+            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            key = connection.execute("SELECT assessment_key FROM ext_engagement_channel_history WHERE is_current AND store_eligibility IS NOT NULL LIMIT 1").fetchone()[0]
+            # An appended version leaves its predecessor current; the later arrival wins.
             connection.execute("""INSERT INTO ext_engagement_channel_history
                 SELECT 'new-null',assessment_key,NULL,catalog_eligibility,web_eligibility,
                        ingestion_time+INTERVAL 1 DAY,effective_start+INTERVAL 1 DAY,is_current,region_partition
                 FROM ext_engagement_channel_history WHERE assessment_key=? AND is_current""", [key])
             pipeline.build(connection, ["int_channel_status_latest"])
-            self.assertEqual(connection.execute("SELECT store_eligibility FROM int_channel_status_latest WHERE assessment_key=?", [key]).fetchall(), [(status,)])
+            self.assertEqual(connection.execute("SELECT count(*) FROM stg_engagement_channel_history WHERE assessment_key=?", [key]).fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT store_eligibility FROM int_channel_status_latest WHERE assessment_key=?", [key]).fetchall(), [(None,)])
 
     def test_latest_observation_insertion_and_retraction(self):
         with fixture() as connection:

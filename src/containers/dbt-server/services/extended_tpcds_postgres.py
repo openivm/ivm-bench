@@ -300,7 +300,7 @@ def replay(connection, manifest, directory, batch, engine):
         for op in manifest['batches'][batch-2]['operations']:
             if op['kind']=='insert' and not op['before']:
                 images.append((op['table'],op['after']))
-            elif op['kind']=='update' and (op.get('assignment') or op['table'] in mutations.UPDATES):
+            elif op['kind']=='update' and op['table'] in mutations.UPDATES:
                 updates.append(op)
             else:
                 raise ValueError(f'{engine} IVM-DS currently requires inserts and updates')
@@ -313,7 +313,7 @@ def replay(connection, manifest, directory, batch, engine):
         for op in updates:
             table = op['table']
             apply_update(connection, cursor, directory, op, manifest['schemas'][table],
-                         op.get('assignment') or mutations.UPDATES[table], engine)
+                         mutations.UPDATES[table], engine)
         for table,image in images:
             fields=manifest['schemas'][table]
             if batch==1:

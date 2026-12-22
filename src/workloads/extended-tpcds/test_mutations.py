@@ -18,12 +18,6 @@ import mutations
 from test_workload import fixture
 
 
-def qualify(key, alias):
-    for column in ("customer_path", "_source_row_id", "account_id", "engagement_path", "assessment_key"):
-        key = key.replace(column, f"{alias}.{column}")
-    return key
-
-
 class MutationTests(unittest.TestCase):
     def test_compute_requirement_does_not_change_preparation_recipe(self):
         from prepare_experiment import preparation_recipe
@@ -162,7 +156,7 @@ class MutationTests(unittest.TestCase):
                 for later in counts[1:]:
                     self.assertAlmostEqual(later / counts[0], 10 / 120, delta=0.02)
 
-    def test_arrival_batches_retire_superseded_versions_and_replay_the_final_state(self):
+    def test_arrival_batches_only_insert_and_replay_the_final_current_versions(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as planner, fixture() as final, duckdb.connect() as replay:
             generate.prepare(planner, "base", report_date=date(2002, 12, 31))
             generate.prepare(final, "base", report_date=date(2002, 12, 31))
@@ -170,36 +164,64 @@ class MutationTests(unittest.TestCase):
             root = Path(folder) / "plan"
             manifest = mutations.plan(planner, root, mode="insertion", steps=[step, step])
             mutations.load_initial(replay, manifest, root)
-            retired_total = 0
+            for table, key in mutations.VERSION_KEYS.items():
+                # The initial image has one current version per key.
+                self.assertEqual(replay.execute(f"SELECT count(*) FROM (SELECT {key} FROM {table} WHERE is_current GROUP BY ALL HAVING count(*) > 1)").fetchone()[0], 0, table)
             for batch in manifest["batches"]:
-                current = {table: {row[0]: row[1] for row in replay.execute(
-                    f"SELECT _source_row_id, {key} FROM {table} WHERE is_current").fetchall()}
+                self.assertEqual({operation["kind"] for operation in batch["operations"]}, {"insert"})
+                # Attribute histories keep receiving new versions, all current.
+                versions = [operation for operation in batch["operations"] if operation["table"] in mutations.VERSION_KEYS]
+                self.assertTrue(versions)
+                for operation in versions:
+                    self.assertEqual(replay.execute("SELECT bool_and(is_current) FROM read_parquet(?)", [str(root / operation["after"]["path"])]).fetchone()[0], True)
+                mutations.apply_batch(replay, manifest, root, batch)
+            latest = lambda connection, table, key: connection.execute(f"""SELECT * EXCLUDE (rn) FROM (SELECT *, row_number() OVER
+                (PARTITION BY {key} ORDER BY {mutations.VERSION_ORDER}) AS rn FROM {table} WHERE is_current) WHERE rn = 1 ORDER BY _source_row_id""").fetchall()
+            for table in mutations.sources():
+                if table in mutations.VERSION_KEYS:
+                    # Predecessors stay current; the latest current version per key is the generated current row.
+                    key = mutations.VERSION_KEYS[table]
+                    self.assertEqual(latest(replay, table, key), final.execute(f"SELECT * FROM {table} WHERE is_current ORDER BY _source_row_id").fetchall(), table)
+                    expected = final.execute(f"SELECT * EXCLUDE (is_current) FROM {table} ORDER BY _source_row_id").fetchall()
+                    self.assertEqual(replay.execute(f"SELECT * EXCLUDE (is_current) FROM {table} ORDER BY _source_row_id").fetchall(), expected, table)
+                else:
+                    # Replaying every batch reproduces the generated final state exactly.
+                    expected = final.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall()
+                    self.assertEqual(replay.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall(), expected, table)
+
+    def test_mixed_history_updates_change_the_latest_version_and_deletes_remove_the_key(self):
+        with tempfile.TemporaryDirectory() as folder, fixture() as planner, duckdb.connect() as replay:
+            generate.prepare(planner, "base", report_date=date(2002, 12, 31))
+            step = {"insert_pct": "30", "update_pct": "30", "delete_pct": "20"}
+            root = Path(folder) / "plan"
+            manifest = mutations.plan(planner, root, mode="mixed", steps=[step, step])
+            mutations.load_initial(replay, manifest, root)
+            read = lambda image, columns="_source_row_id": {row[0] for row in replay.execute(f"SELECT {columns} FROM read_parquet(?)", [str(root / image["path"])]).fetchall()}
+            seen = {"update": 0, "delete": 0}
+            for batch in manifest["batches"]:
+                latest = {table: {row[0] for row in replay.execute(f"""SELECT _source_row_id FROM (SELECT _source_row_id, row_number() OVER
+                    (PARTITION BY {key} ORDER BY {mutations.VERSION_ORDER}) AS rn FROM {table} WHERE is_current) WHERE rn = 1""").fetchall()}
                     for table, key in mutations.VERSION_KEYS.items()}
                 mutations.apply_batch(replay, manifest, root, batch)
                 for operation in batch["operations"]:
-                    table = operation["table"]
-                    if operation["kind"] != "update":
+                    table, kind = operation["table"], operation["kind"]
+                    if table not in mutations.VERSION_KEYS or kind == "insert":
                         continue
-                    self.assertIn(table, mutations.VERSION_KEYS)
-                    self.assertEqual(operation["assignment"], "is_current=FALSE")
-                    retired = {row[0] for row in replay.execute("SELECT _source_row_id FROM read_parquet(?)", [str(root / operation["after"]["path"])]).fetchall()}
-                    retired_total += len(retired)
-                    # Only versions that were current are retired, each by a successor in this batch.
-                    self.assertTrue(retired <= set(current[table]), table)
-                    added = next(op for op in batch["operations"] if op["table"] == table and op["kind"] == "insert")
-                    successors = {row[0] for row in replay.execute(
-                        f"SELECT {mutations.VERSION_KEYS[table]} FROM read_parquet(?)", [str(root / added["after"]["path"])]).fetchall()}
-                    self.assertTrue({current[table][key] for key in retired} <= successors, table)
-                for table, key in mutations.VERSION_KEYS.items():
-                    # At most one current version per key, and it is the latest one.
-                    self.assertEqual(replay.execute(f"SELECT count(*) FROM (SELECT {key} FROM {table} WHERE is_current GROUP BY ALL HAVING count(*) > 1)").fetchone()[0], 0, table)
-                    self.assertEqual(replay.execute(f"""SELECT count(*) FROM {table} c WHERE is_current AND effective_start <
-                        (SELECT max(effective_start) FROM {table} h WHERE {qualify(key, 'h')} = {qualify(key, 'c')})""").fetchone()[0], 0, table)
-            self.assertGreater(retired_total, 0)
-            # Replaying every batch reproduces the generated final state exactly.
-            for table in mutations.sources():
-                expected = final.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall()
-                self.assertEqual(replay.execute(f"SELECT * FROM {table} ORDER BY _source_row_id").fetchall(), expected, table)
+                    seen[kind] += operation["before"]["rows"]
+                    key = mutations.VERSION_KEYS[table]
+                    if kind == "update":
+                        self.assertTrue(read(operation["before"]) <= latest[table], table)
+                    else:
+                        keys = read(operation["before"], key)
+                        inserted = [op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert"]
+                        arrived = set().union(*(read(image) for image in inserted))
+                        # Every version of a deleted key is gone, except versions arriving later in the batch.
+                        remaining = {row[0] for row in replay.execute(f"SELECT _source_row_id FROM {table} WHERE {key} IN (SELECT {key} FROM read_parquet(?))",
+                                                                      [str(root / operation["before"]["path"])]).fetchall()}
+                        self.assertTrue(remaining <= arrived, table)
+                        self.assertTrue(keys)
+            self.assertGreater(seen["update"], 0)
+            self.assertGreater(seen["delete"], 0)
 
     def test_read_only_planning_rejects_modes_requiring_source_mutations(self):
         for mode in ('mixed', 'updates', 'deletes', 'days'):
