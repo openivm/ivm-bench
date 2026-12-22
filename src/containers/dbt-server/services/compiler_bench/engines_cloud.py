@@ -554,13 +554,35 @@ class FelderaAdapter(EngineAdapter):
             return False
 
     def _discard_program(self):
+        """Discard the current trial before probing the next subset of views."""
         path = f"/v0/pipelines/{self._pipeline}"
-        self._request("POST", path + "/stop", params={"force": "true"}, timeout_s=60)
-        deadline = time.monotonic() + 120
-        while self._request("GET", path, timeout_s=30).json()["deployment_status"] != "Stopped":
-            if time.monotonic() >= deadline:
-                raise EngineTimeout("Feldera recovery timed out stopping benchmark program")
-            time.sleep(self._COMPILE_POLL_S)
+
+        def status():
+            response = self._request("GET", path, timeout_s=30)
+            response.raise_for_status()
+            return response.json()
+
+        def wait_for(field, target):
+            deadline = time.monotonic() + 120
+            while True:
+                state = status()
+                if state[field] == target:
+                    return state
+                if time.monotonic() >= deadline:
+                    raise EngineTimeout(f"Feldera recovery timed out waiting for {field}={target}")
+                time.sleep(self._COMPILE_POLL_S)
+
+        # Feldera stops compute and clears storage independently. Both
+        # operations are asynchronous, and DELETE requires both to finish.
+        state = status()
+        if state["deployment_status"] != "Stopped":
+            if state["deployment_status"] != "Stopping":
+                self._request("POST", path + "/stop", params={"force": "true"}, timeout_s=60).raise_for_status()
+            state = wait_for("deployment_status", "Stopped")
+        if state["storage_status"] != "Cleared":
+            if state["storage_status"] == "InUse":
+                self._request("POST", path + "/clear", timeout_s=60).raise_for_status()
+            wait_for("storage_status", "Cleared")
         self._request("DELETE", path, timeout_s=60).raise_for_status()
 
     def _deploy_views(self, views, timeout_s):
@@ -572,7 +594,7 @@ class FelderaAdapter(EngineAdapter):
                 "program_code": self._program(views),
             },
             timeout_s=timeout_s,
-        )
+        ).raise_for_status()
         # Its generated program grows with the number of views.  The old fixed
         # 30-minute ceiling was enough for 500 views (~10 minutes) but could
         # abort a healthy full-corpus compile.  Scale the allowance while
@@ -582,7 +604,7 @@ class FelderaAdapter(EngineAdapter):
             float(os.environ.get("FELDERA_COMPILER_BENCH_RUST_TIMEOUT_S", "0")),
         )
         self._await_program(self._pipeline, until=("Success",), timeout_s=compile_timeout_s)
-        self._request("POST", f"/v0/pipelines/{self._pipeline}/start", timeout_s=300)
+        self._request("POST", f"/v0/pipelines/{self._pipeline}/start", timeout_s=300).raise_for_status()
         # Feldera tracks compilation and deployment separately: program_status
         # reaching Success only means the binary is built. Ingesting before
         # deployment_status leaves Stopped/Provisioning fails with
