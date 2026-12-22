@@ -1,4 +1,6 @@
 import csv
+import hashlib
+from dataclasses import asdict
 import io
 import json
 import os
@@ -270,6 +272,24 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
             c=BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],extended_tpcds=ExtendedTPCDSOptions(**changes),batch_2_pct='0',batch_3_pct='0')
             keys.append(workload_cache_key(c))
         self.assertEqual(len(set(keys)),len(keys))
+
+    def test_change_target_keeps_default_cache_identity_and_needs_one_probe_batch(self):
+        def config(**options):
+            return BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],
+                                   extended_tpcds=ExtendedTPCDSOptions(**options),batch_2_pct='0',batch_3_pct='0')
+        c=config()
+        options={key:value for key,value in asdict(c.extended_tpcds).items()
+                 if key not in ('validation_timeout_s','databricks_require_serverless','change_target')}
+        legacy={"workload":c.workload,"preparation_version":12,"scale_factor":c.scale_factor,"options":options,
+                "initial_pct":c.batch_1_pct,"steps":c.extended_tpcds.steps(c)}
+        self.assertEqual(workload_cache_key(c),hashlib.sha256(json.dumps(legacy,sort_keys=True).encode()).hexdigest()[:16])
+        keys={workload_cache_key(config(batches=2,change_target=target)) for target in ('default','hot','cold','p90')}
+        self.assertEqual(len(keys),4)
+        for target in ('warm','p0','p101'):
+            with self.assertRaisesRegex(ValueError,'change target'):
+                config(batches=2,change_target=target)
+        with self.assertRaisesRegex(ValueError,'two batches'):
+            config(change_target='hot')
 
     def test_rejects_unsupported_engine_and_invalid_scale(self):
         with self.assertRaisesRegex(ValueError,'supports'):

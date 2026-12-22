@@ -678,10 +678,21 @@ identical across DuckDB versions and input order.
 
 **Skew.** `skew` is the only generation option:
 
-| `skew` | Largest owner-account share in the benchmark region | Containers |
-| --- | --- | --- |
-| `normal` (default) | 25% (Zipf) | Zipf, top share 24.27% |
-| `skewed` | 74.74%, as in production | Explicit top six shares, uniform tail |
+| `skew` | Largest owner-account share in the benchmark region |
+| --- | --- |
+| `normal` (default) | 25% (Zipf) |
+| `skewed` | 74.74%, as in production |
+
+Skew changes only which owner account each customer draws. With the same seed
+and scale, both modes have the same containers (Zipf, top share 24.27%), the same
+orphan account (the last owner rank), the same accounts and account profiles, and
+the same row count in every source. Engagement paths embed the owning account, so
+the registry, engagement histories and event feeds still differ in content.
+Generation records the achieved owner shares (`ownership`: top-1, top-5 and
+top-10 owner shares of benchmark-region customers) next to the calibration
+metrics. Before December 22, 2026, `skewed` also used explicit top-six container
+shares and owner rank 47 as the orphan; those datasets carry no `skew_scope` and
+have different cache identities. `normal` datasets are unchanged.
 
 **Timeline and batches.** One event timeline is generated. Event feeds arrive
 uniformly up to the end of the report day: ingestion time is the arrival and the
@@ -935,6 +946,21 @@ the base database at the desired `scale_factor` first; a known mismatch between
 that input and the experiment is rejected. Use `mixed` for a mixed-DML experiment.
 This imports batch settings for standalone replay. The OAT integration below
 uses the same settings and row-image contract directly.
+
+**Single-key change probes.** `mutations.py --change-target hot|cold|pNN` (OAT option
+`change_target`, default `default`) keeps the initial snapshot, seed, report date
+and SQL of the default plan with the same one-batch schedule
+(`paired_default_plan_id`), and replaces batch 2 with exactly one new
+`ext_account_profile` version. Fanout is the number of benchmark-region customers
+the latest entity registry assigns to an account. `hot` takes the largest fanout,
+`cold` the smallest nonzero one, and `pNN` the fanout nearest the NN-th percentile
+of active accounts; ties break by `account_id`. Every target changes `usage_type`
+from the usage category of the largest-fanout account to the most common other
+category, at one second after the latest profile version, so the new version is
+the latest and no `dim_account_usage` key is renumbered. Unlike
+`--mutation-cohort`, the target does not change which rows a query selects. The
+batch manifest records the account, fanout, achieved percentile rank, affected
+event rows, transition and initial snapshot digest. Probes need `batches: 2`.
 
 Mutation binding (`mutations.py --mutation-cohort hot|cold`) and query binding
 (`benchmark.py --cohort hot|cold`) are independent. A plan records its skew,
