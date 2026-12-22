@@ -136,6 +136,7 @@ class Orchestrator(PairedRunMixin):
         # Validation failures and all Extended TPC-DS failures stop the sweep.
         # A failed small acceptance experiment must never advance to SF100.
         self._oat_fatal_error: Optional[str] = None
+        self._oat_fail_fast = True
         self._current_source_row_counts: Optional[Dict[str, Any]] = None
         self._engine_build_errors: Dict[str, str] = {}
 
@@ -232,7 +233,11 @@ class Orchestrator(PairedRunMixin):
                 self._running = False
                 raise FileNotFoundError(experiments_file)
             with open(experiments_file) as f:
-                self._experiments = parse_experiments_json(f.read())
+                text = f.read()
+            self._experiments = parse_experiments_json(text)
+            # "fail_fast": false keeps sweeping after a failed experiment, so a
+            # validation recipe reports every experiment instead of stopping.
+            self._oat_fail_fast = json.loads(text).get("fail_fast", True) is not False
             if not self._experiments:
                 self._running = False
                 raise ValueError("experiments JSON has no experiments")
@@ -1545,7 +1550,7 @@ class Orchestrator(PairedRunMixin):
                 # (the MV definition or refresh path is broken). Abort the
                 # sweep immediately, marking the remaining experiments as
                 # skipped so results.csv / chart-oat.png still render cleanly.
-                if self._oat_fatal_error is not None:
+                if self._oat_fatal_error is not None and self._oat_fail_fast:
                     remaining = len(self._experiments) - (idx + 1)
                     self.emit("")
                     self.emit("=" * 78)
