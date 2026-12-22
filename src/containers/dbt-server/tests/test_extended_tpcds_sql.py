@@ -680,6 +680,8 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                     with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'3','SPARK_DBT_THREADS':setting}):
                         result = module.run_batch(engine, 1, manifest, root, {})
                     self.assertEqual(result['model_concurrency'], expected)
+                    # The fixture has no sources; collection reports, never fails the batch.
+                    self.assertTrue(result['source_input_rows']['status'].startswith('error:KeyError'))
                     self.assertEqual(build.call_args.kwargs['threads'], expected)
                     replay.reset_mock()
                     with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'4','SPARK_DBT_THREADS':'4'}):
@@ -689,6 +691,24 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                             replay.assert_not_called()
                         else:
                             self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], expected)
+
+    def test_source_input_rows_use_history_remotely_and_the_delta_log_locally(self):
+        c = Mock(engine='databricks-enzyme')
+        c.execute.side_effect = [[[7, 'ts']], [[8, 't', None, None, 'WRITE', {}, None, None, None, 7, 'S', True,
+                                                {'numOutputRows': '4', 'numFiles': '1'}], [7] + [None] * 12]]
+        self.assertEqual(module._source_version(c, 'src'), 7)
+        self.assertEqual(module._source_input_rows(c, 'src', 7)['rows_added'], 4)
+        self.assertEqual([call.args[0] for call in c.execute.call_args_list],
+                         ['DESCRIBE HISTORY `src` LIMIT 1', 'DESCRIBE HISTORY `src`'])
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder)/'_delta_log').mkdir()
+            (Path(folder)/'_delta_log'/f'{0:020d}.json').write_text(json.dumps(
+                {'add': {'path': 'a', 'dataChange': True, 'stats': '{"numRecords": 3}'}}))
+            with patch.object(module, '_delta_location', return_value=folder) as location:
+                c = Mock(engine='spark')
+                self.assertEqual(module._source_version(c, 'src'), 0)
+                self.assertEqual(module._source_input_rows(c, 'src', -1)['rows_added'], 3)
+                location.assert_called_with(c, '`src`')
 
     def test_all_model_queries_translate_to_spark(self):
         import sqlglot
