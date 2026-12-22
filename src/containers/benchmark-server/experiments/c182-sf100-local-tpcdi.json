@@ -1,6 +1,6 @@
 {
   "_design_notes": [
-    "Bench-only SF100 recipe. Harness 12e9545ab95bab4ce591bcf718b7a63782e5ff8b (#84 8d7bc03 + #135 temp-view patch + Fabric instrumentation); builder pinned to openivm-spark #182 9ddcc3bf082ff7c0920983dbcf0791c3a61b7a25 and its spark-ext/dev/pins.env (native 25f0758369c9e7ead1a18e36fad6fa0aa358349f)."
+    "Bench-only SF100 recipe. Harness 12e9545ab95bab4ce591bcf718b7a63782e5ff8b (#84 8d7bc03 + #135 temp-view patch + Fabric instrumentation); builder pinned to openivm-spark #182 9c426cf3c1e12c59a453162c63bdf588f2878954 and its spark-ext/dev/pins.env (native 25f0758369c9e7ead1a18e36fad6fa0aa358349f)."
   ],
   "baseline": {
     "scale_factor": 100,
@@ -38,7 +38,6 @@
       "label": "Local Spark standard TPC-DI SF100: insertion 100/1/0.01, validation ON",
       "workload": "standard",
       "engines": [
-        "spark",
         "spark-openivm"
       ],
       "spark_tunables": {
