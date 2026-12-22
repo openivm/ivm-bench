@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
@@ -96,8 +96,8 @@ class MutationTests(unittest.TestCase):
         with fixture() as connection:
             generate.prepare(connection,'base',report_date=date(2002,12,31))
             counts = generate.statistics(connection)['extension_rows']
-            for mode,initial in [('insertion','50'),('days','100')]:
-                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError,'complete initial snapshot'):
+            for mode,initial in [('insertion','50'),('insertion','100')]:
+                with self.subTest(mode=mode,initial=initial), self.assertRaisesRegex(ValueError,'complete initial snapshot'):
                     mutations.plan(connection,'unused',mode=mode,initial_pct=initial,expected_initial_rows=counts)
 
     def test_full_initial_pool_stays_frozen_after_copy_insertions(self):
@@ -224,9 +224,16 @@ class MutationTests(unittest.TestCase):
             self.assertGreater(seen["delete"], 0)
 
     def test_read_only_planning_rejects_modes_requiring_source_mutations(self):
-        for mode in ('mixed', 'updates', 'deletes', 'days'):
+        for mode in ('mixed', 'updates', 'deletes'):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'insert-only'):
                 mutations.plan(None, 'unused', mode=mode, mutate_source=False)
+
+    def test_days_mode_is_rejected(self):
+        self.assertNotIn('days', mutations.MODES)
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ValueError, 'unknown mutation mode'):
+            mutations.plan(None, Path(folder) / 'plan', mode='days')
+        with self.assertRaises(TypeError):
+            mutations.plan(None, 'unused', days=3)
 
     def test_cli_imports_existing_experiment_percentages_and_checks_scale(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as connection:
@@ -263,10 +270,10 @@ class MutationTests(unittest.TestCase):
                                    "update_pct": "30" if mode in ("updates", "mixed") else "0",
                                    "delete_pct": "20" if mode in ("deletes", "mixed") else "0"}
                     manifest = mutations.plan(planner, root / "plan", mode=mode,
-                                              steps=[dict(percentages) for _ in range(3 if mode == "days" else 2)])
+                                              steps=[dict(percentages) for _ in range(2)])
                 with contextlib.redirect_stdout(io.StringIO()):
                     results = benchmark.run(root / "plan/manifest.json", root / "run")
-                self.assertEqual(len(results["batches"]), 4 if mode == "days" else 3)
+                self.assertEqual(len(results["batches"]), 3)
                 for batch in results["batches"]:
                     self.assertEqual(batch["reference_check"]["models_checked"], 96)
                     self.assertEqual(len(batch["cardinality_checks"]), 10)
@@ -370,27 +377,6 @@ class MutationTests(unittest.TestCase):
                 count, total = replay.execute("SELECT count(*),sum(purchase_quantity) FROM ext_purchase_usage_events").fetchone()
                 self.assertEqual(count, initial_count * round_number)
                 self.assertEqual(total, initial_sum * round_number)
-
-    def test_days_release_each_arrival_once_and_do_not_move_the_clock(self):
-        with tempfile.TemporaryDirectory() as folder, fixture() as planner:
-            generate.prepare(planner, "base", report_date=date(2002, 12, 31))
-            arrivals = {table: dict(planner.execute(f"SELECT _source_row_id, {expression} FROM {table}").fetchall())
-                        for table, expression in mutations.ARRIVALS.items()}
-            manifest = mutations.plan(planner, Path(folder) / "plan", mode="days", days=3)
-            self.assertEqual([batch["arrival_date"] for batch in manifest["batches"]], ["2002-12-29", "2002-12-30", "2002-12-31"])
-            for table, arrival in arrivals.items():
-                seen = {row[0] for row in planner.execute("SELECT _source_row_id FROM read_parquet(?)", [str(Path(folder)/"plan"/manifest["initial"][table]["path"])]).fetchall()}
-                self.assertTrue(all(arrival[key] <= datetime(2002, 12, 29) for key in seen), table)
-                for batch in manifest["batches"]:
-                    images = [op["after"] for op in batch["operations"] if op["table"] == table and op["kind"] == "insert"]
-                    keys = {row[0] for row in planner.execute("SELECT _source_row_id FROM read_parquet(?)", [str(Path(folder)/"plan"/images[0]["path"])]).fetchall()} if images else set()
-                    day = datetime.fromisoformat(batch["arrival_date"])
-                    final = batch["number"] == len(manifest["batches"]) + 1
-                    self.assertTrue(all(day < arrival[key] and (final or arrival[key] <= day + timedelta(days=1)) for key in keys), table)
-                    self.assertFalse(seen & keys)
-                    seen |= keys
-                self.assertEqual(seen, set(arrival), table)
-            self.assertEqual(manifest["settings"]["clock"], "fixed_report_date")
 
     def test_percentages_are_validated_before_writing(self):
         for value in ["NaN", "Infinity", "-1", "101", "garbage"]:

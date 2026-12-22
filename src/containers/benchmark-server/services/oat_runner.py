@@ -713,8 +713,7 @@ def generate_results_csv(state: Dict[str, Any]) -> str:
             refresh_rounds = {r["batch_num"]: r for r in refresh_plan.get("rounds", [])}
             if inputs.get("workload") == "extended-tpcds":
                 options = inputs.get("extended_tpcds") or {}
-                count = int(options.get("days", 3)) + 1 if options.get("mode") == "days" else int(options.get("batches", 3))
-                batch_numbers = range(1, count + 1)
+                batch_numbers = range(1, int(options.get("batches", 3)) + 1)
             for batch_num in batch_numbers:
                 batch = _batch_dict(experiment, engine, batch_num)
                 batch_extra = batch.get("extra") or {}

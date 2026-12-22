@@ -220,7 +220,6 @@ class ExtendedTPCDSOptions:
     report_date: str = "2002-12-31"
     history_months: int = 12
     batches: int = 3
-    days: int = 3
     query_cohort: str = "all"
     mutation_cohort: str = "all"
     fallback_policy: str = "table"  # rejected CREATE MV may use an explicit table fallback
@@ -233,10 +232,12 @@ class ExtendedTPCDSOptions:
             raise ValueError('databricks_require_serverless must be a boolean')
         if self.skew not in ("normal", "skewed"):
             raise ValueError("IVM-DS skew must be normal or skewed")
-        if self.mode not in ("insertion", "updates", "deletes", "days", "repeated_insertions", "mixed"):
+        if self.mode == "days":
+            raise ValueError("IVM-DS days mode was removed; use insertion")
+        if self.mode not in ("insertion", "updates", "deletes", "repeated_insertions", "mixed"):
             raise ValueError("unknown Extended TPC-DS mode")
-        if any(type(value) is not int or value < 1 for value in (self.history_months, self.batches, self.days)):
-            raise ValueError("history, batches and days must be positive integers")
+        if any(type(value) is not int or value < 1 for value in (self.history_months, self.batches)):
+            raise ValueError("history and batches must be positive integers")
         if type(self.seed) is not int:
             raise ValueError("extension seed must be an integer")
         date.fromisoformat(self.report_date)
@@ -252,7 +253,7 @@ class ExtendedTPCDSOptions:
 
     @property
     def batch_count(self):
-        return self.days + 1 if self.mode == "days" else self.batches
+        return self.batches
 
     def steps(self, config):
         return [{"insert_pct": getattr(config, f"batch_{min(number, 3)}_pct"),
@@ -346,7 +347,7 @@ class BenchmarkConfig:
                     if any(not value.is_finite() or not 0 <= value <= 100 for value in (insert,update,delete)) or update+delete > 100:
                         raise ValueError("invalid mutation percentages")
                     mode = self.extended_tpcds.mode
-                    if (mode in ("insertion","repeated_insertions") and (update or delete)) or (mode == "updates" and (insert or delete)) or (mode == "deletes" and (insert or update)) or (mode == "days" and insert):
+                    if (mode in ("insertion","repeated_insertions") and (update or delete)) or (mode == "updates" and (insert or delete)) or (mode == "deletes" and (insert or update)):
                         raise ValueError("batch percentages conflict with the selected mutation mode")
             except InvalidOperation as error:
                 raise ValueError("mutation percentages must be numbers") from error

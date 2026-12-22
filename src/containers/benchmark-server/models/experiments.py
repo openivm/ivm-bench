@@ -483,6 +483,8 @@ class ExperimentInputs:
         retired = sorted(set(requested) & set(RETIRED_IVM_DS_OPTIONS))
         if retired:
             raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew is the only generation option")
+        # Recorded inputs from before days mode was removed still carry its unused day count.
+        requested = {key: value for key, value in requested.items() if key != "days"}
         options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **requested})
 
         # Engines accept list-of-strings, "comma,separated" string, or absent.
@@ -569,7 +571,7 @@ class ExperimentInputs:
         # batch_N_pct accepts either the new explicit name or the legacy
         # batch_N_insert_pct alias. The OAT JSON canonicalises to batch_N_pct.
         def _pct(key: str, base_v: str) -> str:
-            if workload == "extended-tpcds" and key != "batch_1_pct" and options.mode in ("updates", "deletes", "days"):
+            if workload == "extended-tpcds" and key != "batch_1_pct" and options.mode in ("updates", "deletes"):
                 base_v = "0"
             return str(d.get(key, d.get(key.replace("_pct", "_insert_pct"), base_v)))
 

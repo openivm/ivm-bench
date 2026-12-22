@@ -265,7 +265,7 @@
     "metadata_versions": 2,
     "primary_capacity_omission": "rank quota of 11 per 138,099 live engagements",
     "base_reassignment": "not_implemented",
-    "maintenance_streams": "arrival-time slices of one generated timeline (insertion, mixed, days), plus updates, deletes and repeated_insertions",
+    "maintenance_streams": "arrival-time slices of one generated timeline (insertion, mixed), plus updates, deletes and repeated_insertions",
     "required_generation_inputs": "future experiment requirements; current CLI records a subset",
     "achieved_statistics": "generation counts/calibration/cohorts and pipeline model counts; complete fanout and byte accounting remain future work",
     "maintenance_validation": "all selected models versus fresh replay/full recomputation after every batch; incremental adapters pending",

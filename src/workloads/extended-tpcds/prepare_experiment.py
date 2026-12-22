@@ -98,7 +98,7 @@ def prepare(directory, scale_factor, options, initial_pct, steps):
                 connection.execute(f"CREATE {kind} {table} AS SELECT * FROM canonical.main.{table}")
         with stage("refresh planning and exports"):
             manifest = mutations.plan(connection, directory / "plan", mode=options["mode"],
-                                      initial_pct=initial_pct, steps=steps, days=options["days"],
+                                      initial_pct=initial_pct, steps=steps,
                                       seed=options["seed"], mutation_cohort=options["mutation_cohort"],
                                       mutate_source=not insert_only,
                                       expected_initial_rows=achieved["extension_rows"] if full_initial else None)

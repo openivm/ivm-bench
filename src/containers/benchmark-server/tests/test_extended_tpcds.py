@@ -239,11 +239,17 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'integer'):
                 load_config()
 
-    def test_days_batch_count_and_zero_insert_percentage(self):
-        e = self.experiment(extended_tpcds={'mode':'days','days':6})
-        self.assertEqual(e.batch_count,7)
-        self.assertEqual(e.batch_2_pct,'0')
-        self.assertEqual(e.batch_3_pct,'0')
+    def test_days_mode_is_rejected_and_recorded_day_counts_still_parse(self):
+        with self.assertRaisesRegex(ValueError,'days mode was removed'):
+            self.experiment(extended_tpcds={'mode':'days'})
+        with self.assertRaisesRegex(ValueError,'days mode was removed'):
+            ExtendedTPCDSOptions(mode='days')
+        with self.assertRaises(TypeError):
+            ExtendedTPCDSOptions(days=3)
+        # Inputs recorded before the removal carry the unused day count.
+        e = self.experiment(extended_tpcds={'mode':'mixed','days':3,'batches':4})
+        self.assertEqual(e.batch_count,4)
+        self.assertNotIn('days',e.to_dict()['extended_tpcds'])
 
     def test_pure_update_defaults_and_invalid_mixed_percentages(self):
         e=self.experiment(extended_tpcds={'mode':'updates'})
@@ -260,7 +266,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
 
     def test_cache_identity_changes_for_every_workload_binding(self):
         keys=[]
-        for changes in [{},{'skew':'skewed'},{'mode':'days'},{'seed':31},{'query_cohort':'hot'}, {'mutation_cohort':'cold'}]:
+        for changes in [{},{'skew':'skewed'},{'mode':'deletes'},{'seed':31},{'query_cohort':'hot'}, {'mutation_cohort':'cold'}]:
             c=BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],extended_tpcds=ExtendedTPCDSOptions(**changes),batch_2_pct='0',batch_3_pct='0')
             keys.append(workload_cache_key(c))
         self.assertEqual(len(set(keys)),len(keys))
@@ -273,8 +279,8 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'integer'):
             BenchmarkConfig(scale_factor=.01)
 
-    def test_csv_includes_all_daily_batches_and_classification(self):
-        e=self.experiment(extended_tpcds={'mode':'days','days':4},engines=['duckdb-openivm'])
+    def test_csv_includes_all_batches_and_classification(self):
+        e=self.experiment(extended_tpcds={'mode':'insertion','batches':5},engines=['duckdb-openivm'])
         state={'experiments':[{'inputs':e.to_dict(),'engines':{'duckdb-openivm':{'batches':[{'batch_num':5,'status':'completed','extra':{'plan_id':'plan','classification_counts':{'incremental':18,'full':78}}}]}}}]}
         rows=list(csv.DictReader(io.StringIO(generate_results_csv(state))))
         self.assertEqual(len(rows),5)
@@ -285,7 +291,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         self.assertEqual(rows[-1]['full_refresh_models'],'78')
 
     def test_runner_sizes_batches_from_workload(self):
-        c=BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],extended_tpcds=ExtendedTPCDSOptions(mode='days',days=4),batch_2_pct='0',batch_3_pct='0')
+        c=BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],extended_tpcds=ExtendedTPCDSOptions(mode='updates',batches=5),batch_2_pct='0',batch_3_pct='0',batch_2_update_pct='1',batch_3_update_pct='1')
         resources=ResourceAllocation(2,4)
         e=EngineConfig('duckdb','docker/docker-compose.benchmark.duckdb.yml',5002,None,resources,resources)
         with patch('services.engine_runner.DockerManager'):

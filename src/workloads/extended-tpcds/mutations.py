@@ -7,7 +7,6 @@ The source pool and selection work are outside measured engine execution.
 import argparse
 import hashlib
 import json
-from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
@@ -19,7 +18,7 @@ else:
     from generate import HERE, quote, key_counts
 
 SCORE_MODULUS = 1_000_000
-MODES = ("insertion", "updates", "deletes", "days", "repeated_insertions", "mixed")
+MODES = ("insertion", "updates", "deletes", "repeated_insertions", "mixed")
 # Inserts in these modes are the next arrival-time slice of the generated
 # timeline: the planner withholds later arrivals and replays them in order.
 ARRIVAL_MODES = ("insertion", "mixed")
@@ -150,7 +149,7 @@ def arrival_cutoffs(connection, relations, configuration, shares):
 
 def complete_initial(mode, initial_pct, steps):
     """True when the initial load is the whole generated source population."""
-    if mode == "days" or bucket_width(initial_pct) != SCORE_MODULUS:
+    if bucket_width(initial_pct) != SCORE_MODULUS:
         return False
     return not (mode in ARRIVAL_MODES and any(percentage(step["insert_pct"]) for step in steps))
 
@@ -202,26 +201,22 @@ def export_rows(connection, sql, path, root):
 
 
 def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=None,
-         days=3, seed=17, mutation_cohort="all", mutate_source=True, expected_initial_rows=None):
+         seed=17, mutation_cohort="all", mutate_source=True, expected_initial_rows=None):
     if mode not in MODES:
         raise ValueError("unknown mutation mode")
     if not mutate_source and mode not in ("insertion", "repeated_insertions"):
         raise ValueError("read-only planning requires an insert-only mode")
-    if type(days) is not int or days < 1:
-        raise ValueError("days must be a positive integer")
     if type(seed) is not int:
         raise ValueError("mutation seed must be an integer")
     if mutation_cohort not in ("all", "hot", "cold"):
         raise ValueError("mutation cohort must be all, hot or cold")
     initial_width = bucket_width(initial_pct)
     default = default_percentages(mode)
-    steps = [dict(default) for _ in range(days if mode == "days" else 2)] if steps is None else steps
-    arrival = mode == "days" or (mode in ARRIVAL_MODES and any(percentage(step.get("insert_pct", 0)) for step in steps))
+    steps = [dict(default) for _ in range(2)] if steps is None else steps
+    arrival = mode in ARRIVAL_MODES and any(percentage(step.get("insert_pct", 0)) for step in steps)
     reuse_initial_pool = not arrival and initial_width == SCORE_MODULUS
     if expected_initial_rows is not None and (not reuse_initial_pool or set(expected_initial_rows) != set(sources())):
         raise ValueError("deferred identity validation requires a complete initial snapshot")
-    if mode == "days" and len(steps) != days:
-        raise ValueError("days mode requires one step per day")
     for step in steps:
         if set(step) - set(default):
             raise ValueError("unknown batch percentage field")
@@ -236,18 +231,13 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             raise ValueError("updates mode cannot insert or delete; use mixed")
         if mode == "deletes" and (insert or update):
             raise ValueError("deletes mode cannot insert or update; use mixed")
-        if mode == "days" and insert:
-            raise ValueError("daily arrival sizes follow arrival dates; insert percentage must be zero")
     directory = Path(directory)
     if directory.exists():
         raise ValueError("plan output must be a new directory")
     configuration = json.loads(connection.execute("SELECT configuration FROM xt_run").fetchone()[0])
-    report = date.fromisoformat(configuration["report_date"])
-    start = report - timedelta(days=days - 1)
-    settings = {"mode": mode, "initial_pct": str(initial_pct), "steps": steps, "days": days,
+    settings = {"mode": mode, "initial_pct": str(initial_pct), "steps": steps,
                 "seed": seed, "mutation_cohort": mutation_cohort, "clock": "fixed_report_date",
-                "insert_semantics": ("daily_arrival_slices_with_original_physical_ids" if mode == "days"
-                                     else "arrival_time_slices_with_original_physical_ids" if arrival
+                "insert_semantics": ("arrival_time_slices_with_original_physical_ids" if arrival
                                      else "source_pool_copies_with_fresh_physical_ids"),
                 "physical_insert_identity": ("original_source_row_id" if arrival else
                                              "md5(insert:source_dataset_id:mutation_seed:batch:original_source_row_id)"),
@@ -265,17 +255,12 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             pools[table] = f"pool_{table}"
     bounds = []
     if arrival:
-        if mode == "days":
-            midnight = lambda day: datetime.combine(day, datetime.min.time())
-            bounds = [midnight(start + timedelta(days=k)) for k in range(days)] + [True]
-        else:
-            cumulative = [Decimal(percentage(initial_pct))]
-            for step in steps:
-                cumulative.append(cumulative[-1] + percentage(step["insert_pct"]))
-            bounds = arrival_cutoffs(connection, pools, configuration, [value / cumulative[-1] for value in cumulative])
+        cumulative = [Decimal(percentage(initial_pct))]
+        for step in steps:
+            cumulative.append(cumulative[-1] + percentage(step["insert_pct"]))
+        bounds = arrival_cutoffs(connection, pools, configuration, [value / cumulative[-1] for value in cumulative])
         settings["arrival"] = {"cutoffs": [None if b is None else "end" if b is True else b.isoformat() for b in bounds],
-                               "shares": "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals"
-                                         if mode != "days" else "midnight of each released arrival day",
+                               "shares": "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals",
                                "expressions": ARRIVALS, "version_keys": VERSION_KEYS,
                                "versions": "insert_only_latest_current_per_key", "version_order": VERSION_ORDER}
     identity = {"mutation_version": 2, "source_configuration": configuration, "settings": settings,
@@ -356,9 +341,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     for number, step in enumerate(steps, 2):
         batch_path = directory / f"batch{number}"
         batch_path.mkdir()
-        summary = {"number": number, "percentages": step,
-                   "arrival_date": str(start + timedelta(days=number - 2)) if mode == "days" else None,
-                   "operations": []}
+        summary = {"number": number, "percentages": step, "operations": []}
         if arrival:
             lower, upper = bounds[number - 2], bounds[number - 1]
             summary["arrival_window"] = [None if b is None else "end" if b is True else b.isoformat() for b in (lower, upper)]
@@ -509,8 +492,7 @@ def main():
     parser.add_argument("--database", type=Path, required=True, help="generated extension database, read-only")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=MODES, default="insertion")
-    parser.add_argument("--batches", type=int, default=3, help="including initial construction; days mode uses --days")
-    parser.add_argument("--days", type=int, default=3)
+    parser.add_argument("--batches", type=int, default=3, help="including initial construction")
     parser.add_argument("--initial-pct", default="100")
     parser.add_argument("--insert-pct")
     parser.add_argument("--update-pct")
@@ -523,7 +505,7 @@ def main():
         parser.error("input database must exist and batches must be positive")
     defaults = default_percentages(args.mode)
     step = {key: getattr(args, key) if getattr(args, key) is not None else value for key, value in defaults.items()}
-    steps = [dict(step) for _ in range(args.days if args.mode == "days" else args.batches - 1)]
+    steps = [dict(step) for _ in range(args.batches - 1)]
     initial_pct = args.initial_pct
     if args.experiment:
         experiment = json.loads(args.experiment.read_text())
@@ -545,7 +527,7 @@ def main():
             if config.get("base_scale_factor") is not None and float(experiment["scale_factor"]) != config["base_scale_factor"]:
                 parser.error("experiment scale factor differs from the generated input")
         manifest = plan(connection, args.output_dir, mode=args.mode, initial_pct=initial_pct,
-                        steps=steps, days=args.days, seed=args.seed, mutation_cohort=args.mutation_cohort)
+                        steps=steps, seed=args.seed, mutation_cohort=args.mutation_cohort)
     print(json.dumps({"plan_id": manifest["plan_id"], "mode": args.mode, "batches": len(manifest["batches"]) + 1,
                       "manifest": str(args.output_dir / "manifest.json")}, indent=2))
 
