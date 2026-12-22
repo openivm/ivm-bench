@@ -146,6 +146,13 @@ def append_source_tables(connection, raw_delta_dir: Path, batch_num: int):
 
     relation = sql.Identifier("tpcdi", "_benchmark_batches").as_string(connection)
     with connection.cursor() as cursor:
+        # SF100 updates can scan the entire staging table. Bound each statement
+        # on this append connection before claiming a batch that cannot be replayed.
+        if any(start != end for start, end, _ in buckets.values()):
+            cursor.execute(load_sql(
+                "materialize-emulator", "inline", "dbt_server/services_materialize_fence/set_timeout",
+                seconds=3600,
+            ))
         cursor.execute(load_sql(
             "materialize-emulator", "inline", "dbt_server/services_materialize_sources/read_batch_state",
             relation=relation,
