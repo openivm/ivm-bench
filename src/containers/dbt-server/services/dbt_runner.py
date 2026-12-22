@@ -9,6 +9,7 @@ from collections import deque
 from datetime import datetime, timezone
 
 from services.db import DB_LOCK, get_db
+from services.ducklake_sources import mutation_sql
 from services.progress import cleanup_progress, init_progress, parse_log_line
 from services.source_cache import batch_cache_root, incremental_staging_tables
 
@@ -119,6 +120,11 @@ def run_dbt(run_id: str, engine: str, scale_factor: int, full_refresh: bool, bat
     _inject_fabric_resolved(
         env, claim_fresh=(engine == "fabric-openivm-jvm-35" and full_refresh and batch_num == 1)
     )
+    if engine.startswith("fabric-"):
+        statements, _ = mutation_sql(
+            batch_num, engine, lambda name: f"`{env['FABRIC_LAKEHOUSE_NAME']}`.`{name}`"
+        )
+        env["FABRIC_STAGING_MUTATIONS"] = json.dumps(statements)
     if engine.startswith("fabric-") and env.get("OPENIVM_PROFILE_REFRESH") == "1":
         cmd = ["python", "-m", "services.fabric_dbt_profile", *cmd[1:]]
         stats_path = env.get("STATS_DIR", "/data/stats")
