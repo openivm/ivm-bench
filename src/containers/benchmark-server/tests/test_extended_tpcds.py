@@ -348,6 +348,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
 
     def test_correctness_failure_is_fatal_and_keeps_classification(self):
         runner=object.__new__(EngineRunner)
+        runner._storage_barrier = Mock()
         runner._engine=Mock();runner._engine.name='duckdb-openivm'
         from models.result import EngineResult
         runner._result=EngineResult('duckdb-openivm')
@@ -363,10 +364,12 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
                                    'profiling':{'status':'ok','csv':{'profile':'refresh_id\ncurrent\n'}}}
         validate=Mock(status_code=422)
         validate.json.return_value={'status':'failed','models_checked':96,'differences':{'m':3}}
-        with patch.dict(os.environ,{'OPENIVM_VALIDATE':'1'}),patch('services.engine_runner.requests.post',side_effect=[execute,validate]):
+        with patch.dict(os.environ,{'OPENIVM_VALIDATE':'1', 'STORAGE_METRICS':'1'}),patch('services.engine_runner.requests.post',side_effect=[execute,validate]):
             with self.assertRaises(OpenIvmValidationError):runner._run_extended_tpcds_batch(1)
         batch=runner._result.batches[0]
         self.assertEqual(batch.status,'failed')
+        self.assertEqual(batch.extra['storage']['status'], 'not_supported')
+        self.assertEqual(runner._storage_barrier.wait.call_count, 2)
         self.assertEqual(batch.extra['classification_counts'],{'incremental':96})
         self.assertEqual(batch.extra['engine_result']['validation']['differences'],{'m':3})
         root=Path(directory)/'mount/results/100/dbt-server'
