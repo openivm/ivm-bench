@@ -104,6 +104,30 @@ class AugmentedTpcdiTest(unittest.TestCase):
         self.assertEqual(env["OPENIVM_COMPILE_CACHE"], "false")
         self.assertEqual(env["FABRIC_SPARK_EXECUTOR_RANGE"], "")
 
+    def test_feldera_change_feed_is_opt_in_for_followed_delta_tables(self):
+        off, auto, required = parse_experiments_json(json.dumps({
+            "baseline": {"engines": ["feldera"]},
+            "experiments": [{}, {"feldera_change_feed": "AUTO"}, {"feldera_change_feed": "require"}],
+        }))
+        for experiment, mode in zip((off, auto, required), ("off", "auto", "require")):
+            self.assertEqual(experiment.to_compose_env()["FELDERA_CHANGE_FEED"], mode)
+            self.assertEqual(experiment.to_dict()["feldera_change_feed"], mode)
+            self.assertEqual(experiment.flat_values()["feldera_change_feed"], mode)
+        with self.assertRaisesRegex(ValueError, "feldera_change_feed"):
+            parse_experiments_json('{"experiments":[{"feldera_change_feed":"enabled"}]}')
+
+        preset = BENCHMARK_SERVER / "experiments/paper-sf100-mixed-feldera-cdf.json"
+        (run,) = parse_experiments_json(preset.read_text())
+        self.assertEqual((run.engines, run.scale_factor, run.feldera_change_feed), (["feldera"], 100, "auto"))
+        compose = (REPO / "docker/docker-compose.benchmark.feldera.yml").read_text()
+        self.assertIn('FELDERA_CHANGE_FEED: "${FELDERA_CHANGE_FEED:-off}"', compose)
+        project = (DBT_PROJECTS / "feldera/dbt_project.yml").read_text()
+        follow = project.count("mode: snapshot_and_follow")
+        self.assertGreater(follow, 0)
+        self.assertEqual(project.count("change_feed:"), follow)
+        for block in project.split("mode: snapshot_and_follow")[1:]:
+            self.assertIn("env_var('FELDERA_CHANGE_FEED', 'off')", block.strip().splitlines()[0])
+
     def test_databricks_refresh_policy_works_for_standard_tpcdi(self):
         experiment = parse_experiments_json(json.dumps({
             "experiments": [{
