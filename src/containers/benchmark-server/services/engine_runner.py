@@ -1142,8 +1142,7 @@ class EngineRunner:
             self._finish_cpu_measurement(batch_num)
             batch.extra.update({"workload":"extended-tpcds", "plan_id":data["plan_id"],
                                 "classification_counts":data["classification_counts"],
-                                "engine_result":data, "source_storage":data.get("source_storage", "duckdb_native"),
-                                "storage_metrics":{"status":"not_supported", "errors":["Extended TPC-DS native storage accounting is not integrated"]}})
+                                "engine_result":data, "source_storage":data.get("source_storage", "duckdb_native")})
             for key in ("wall_window_start_ms", "wall_window_end_ms"):
                 if key in data:
                     batch.extra[key] = data[key]
@@ -1174,6 +1173,16 @@ class EngineRunner:
             if profile['status'] == 'failed' or (os.environ.get('OPENIVM_PROFILE_REFRESH','0') == '1'
                                                and profile['status'] in ('not_collected','disabled')):
                 raise RuntimeError(f"{name} profiling failed: {profile.get('error','no profiling result returned')}")
+            # Measure the live engine after the CPU/maintenance timers stop and
+            # before validation can create reference tables or temporary files.
+            if os.environ.get("STORAGE_METRICS", "0") == "0":
+                batch.extra["storage"] = {"status": "disabled"}
+            elif name in {"duckdb", "spark", "fabric-jvm-35", "databricks-enzyme", "feldera", "materialize-emulator"}:
+                self._capture_storage_metrics(batch_num, batch)
+            else:
+                # The other engines in a parallel wave still need both waits.
+                with storage_snapshot_barrier(self._storage_barrier):
+                    batch.extra["storage"] = {"status": "not_supported"}
             if os.environ.get("OPENIVM_VALIDATE", "1") != "0":
                 validation = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{name}/validate/{batch_num}", timeout=86400)
                 details = validation.json()
@@ -3454,6 +3463,8 @@ class EngineRunner:
                 ),
                 "base_tables": data.get("base_tables"),
             }
+            if "combined_bytes" in totals:
+                batch.extra["storage"]["combined_bytes"] = totals["combined_bytes"]
             if data.get("errors"):
                 batch.extra["storage"]["errors"] = list(data["errors"])
             elif data.get("error"):
@@ -3463,11 +3474,11 @@ class EngineRunner:
             physical_log = (
                 f" physical={physical_bytes}B" if physical_bytes is not None else ""
             )
-            self._emit(
-                f"[{name}] Storage metrics captured for batch {batch_num}: "
-                f"visible={totals.get('visible_output_bytes', 0)}B "
-                f"helper={totals.get('helper_data_bytes', 0)}B{physical_log}"
+            breakdown = (
+                f"combined={totals['combined_bytes']}B" if "combined_bytes" in totals else
+                f"visible={totals.get('visible_output_bytes', 0)}B helper={totals.get('helper_data_bytes', 0)}B"
             )
+            self._emit(f"[{name}] Storage metrics captured for batch {batch_num}: {breakdown}{physical_log}")
             require_complete_storage_metrics(status, name, batch_num)
         except StorageMetricsError:
             raise

@@ -1,6 +1,8 @@
 """Extended TPC-DS HTTP and CLI execution contract."""
 
+import json
 import os
+import tempfile
 import sys
 import time
 import unittest
@@ -16,6 +18,79 @@ from services.compiler_bench.engines import QueryFailed
 from services.compiler_bench.engines import EngineTimeout
 from flask import Flask
 from handlers.extended_tpcds import ExtendedTPCDSHandler
+
+
+class ExtendedStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.work = self.root / 'extended-tpcds'
+        self.work.mkdir()
+        self.schema = 'xt_plan_duckdb_local'
+        self.manifest = {'plan_id': 'plan', 'initial': {'src': {}}}
+
+    def collect(self, engine):
+        from services import storage_metrics
+        batch = dict(engine=engine, plan_id='plan', batch_num=1, status='completed', model_rows={'out': 4})
+        (self.work / 'batch1.json').write_text(json.dumps(batch))
+        state = dict(dirty=False, batch_num=1, plan_id='plan', namespace='catalog.' + self.schema)
+        (self.work / 'sql-checkpoint.json').write_text(json.dumps(state))
+        with patch.dict(os.environ, {'TPCDI_WORKLOAD': 'extended-tpcds'}), \
+             patch.dict(storage_metrics.PROCESSED_ROOTS, {engine: self.root}), \
+             patch('services.extended_tpcds.context', return_value=(None, self.manifest, self.work)):
+            return storage_metrics.collect_storage_metrics(engine, 1)
+
+    def test_native_file_is_counted_once_and_excludes_reference_data(self):
+        (self.work / 'state.duckdb').write_bytes(b'database')
+        (self.work / 'state.duckdb.wal').write_bytes(b'wal')
+        (self.work / 'reference.duckdb').write_bytes(b'unrelated')
+        snap = self.collect('duckdb')
+        self.assertEqual(snap['status'], 'ok')
+        self.assertEqual(snap['totals']['combined_bytes'], 11)
+        self.assertEqual(snap['totals']['total_bytes'], 11)
+        self.assertIsNone(snap['totals']['visible_output_bytes'])
+        (self.work / 'batch2.json').touch()
+        with self.assertRaisesRegex(ValueError, 'earlier batch'):
+            self.collect('duckdb')
+
+    def test_spark_counts_only_current_schema_and_checks_completeness(self):
+        root = self.root / (self.schema + '.db')
+        for table in ('src', 'out', 'extra'):
+            path = root / table
+            (path / '_delta_log').mkdir(parents=True)
+            (path / '_delta_log' / 'log').write_bytes(b'x')
+            (path / 'data').write_bytes(table.encode())
+        snap = self.collect('spark')
+        self.assertEqual(snap['status'], 'ok')
+        self.assertEqual(snap['totals']['source_bytes'], 3)
+        self.assertEqual(snap['totals']['visible_output_bytes'], 3)
+        self.assertEqual(snap['totals']['metadata_bytes'], 2)
+        self.assertEqual(snap['totals']['total_bytes'], 8)
+        self.manifest['initial']['missing'] = {}
+        self.assertEqual(self.collect('spark')['status'], 'partial')
+
+    def test_feldera_adds_live_state_and_excludes_harness_files(self):
+        for table in ('sources/src', 'outputs/out'):
+            (self.work / table / '_delta_log').mkdir(parents=True)
+            (self.work / table / 'data').write_bytes(b'123')
+        with patch('services.feldera_client.get_stats', return_value={'global_metrics': {'storage_bytes': 9}}):
+            snap = self.collect('feldera')
+        self.assertEqual(snap['status'], 'ok')
+        self.assertEqual(snap['totals']['helper_data_bytes'], 9)
+        self.assertEqual(snap['totals']['total_bytes'], 15)
+
+    def test_fabric_checks_namespace_and_skips_shared_cache(self):
+        paths = [{'path':'Tables/' + self.schema + '/' + name, 'bytes': 5}
+                 for name in ('src/data', 'out/data', 'out/_delta_log/log')]
+        paths.extend([{'path': 'Tables/reference/out/data', 'bytes': 90},
+                      {'path': 'Files/cache/plan', 'bytes': 80}])
+        with patch('services.fabric.list_storage_paths', return_value=paths):
+            snap = self.collect('fabric-jvm-35')
+            self.assertEqual(snap['status'], 'ok')
+            self.assertEqual(snap['totals']['total_bytes'], 15)
+            self.assertEqual(snap['totals']['source_bytes'], 5)
+            self.assertEqual(snap['totals']['metadata_bytes'], 5)
+            self.manifest['initial']['missing'] = {}
+            self.assertEqual(self.collect('fabric-jvm-35')['status'], 'partial')
 
 
 class ExtendedServiceTests(unittest.TestCase):

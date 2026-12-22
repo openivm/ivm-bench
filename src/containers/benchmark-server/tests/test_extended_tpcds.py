@@ -192,6 +192,17 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
     def experiment(self, **overrides):
         return parse_experiments_json(json.dumps({'experiments':[{'workload':'extended-tpcds','scale_factor':.01,**overrides}]}))[0]
 
+    def test_storage_presets_preserve_the_sf100_arrival_plan(self):
+        presets = Path(__file__).resolve().parents[1] / 'experiments'
+        original, = parse_experiments_json((presets / 'ivm-ds-sf100.json').read_text())
+        for suffix, policy in [('', 'AUTO'), ('-databricks-full', 'FULL')]:
+            path = presets / ('ivm-ds-sf100-storage' + suffix + '.json')
+            run, = parse_experiments_json(path.read_text())
+            self.assertEqual(run.to_compose_env()['STORAGE_METRICS'], '1')
+            self.assertEqual(run.databricks_refresh_policy, policy)
+            self.assertEqual(run.scale_factor, 100)
+            self.assertEqual(workload_cache_key(run), workload_cache_key(original))
+
     def test_fractional_scale_and_default_engines(self):
         e = self.experiment()
         self.assertEqual(e.scale_factor,.01)
@@ -295,6 +306,45 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
                 runner._run_extended_tpcds_batch(1)
         self.assertEqual(runner._result.batches[0].status,'failed')
         self.assertIn('wrong target column',runner._result.batches[0].error)
+
+    def test_storage_is_measured_after_batch_and_before_validation(self):
+        from models.result import EngineResult
+        runner = object.__new__(EngineRunner)
+        runner._config = Mock(repo_dir=self.enterContext(tempfile.TemporaryDirectory()), scale_factor=100)
+        runner._engine = Mock()
+        runner._engine.name = 'duckdb'
+        runner._dbt_url = 'http://local'
+        runner._storage_barrier = None
+        for name in ('_emit', '_persist_batch_result', '_start_cpu_measurement', '_ensure_cpu_measurement_status'):
+            setattr(runner, name, Mock())
+        execute = Mock(status_code=200)
+        execute.json.return_value = dict(duration_s=3, plan_id='p', classification_counts={'full':96},
+                                         model_sql_duration_s={}, profiling={'status':'ok'})
+        validate = Mock(status_code=200)
+        validate.json.return_value = {'status':'passed'}
+        for enabled in ('0', '1'):
+            calls = []
+            runner._result = EngineResult('duckdb')
+            runner._finish_cpu_measurement = lambda _: calls.append('finish')
+            def post(url, **kwargs):
+                validating = '/validate/' in url
+                calls.append('validation' if validating else 'run')
+                return validate if validating else execute
+            def storage(url, **kwargs):
+                calls.append('storage')
+                result = Mock(status_code=200)
+                result.json.return_value = {'status':'ok','totals':{'combined_bytes':10, 'total_bytes':10}}
+                return result
+            with patch.dict(os.environ, {'STORAGE_METRICS':enabled, 'OPENIVM_VALIDATE':'1'}), \
+                 patch('services.engine_runner.requests.post', side_effect=post), \
+                 patch('services.engine_runner.requests.get', side_effect=storage):
+                runner._run_extended_tpcds_batch(1)
+            self.assertEqual(calls, ['run', 'finish'] + (['storage'] if enabled == '1' else []) + ['validation'])
+            batch = runner._result.batches[0]
+            self.assertEqual(batch.duration_s, 3)
+            self.assertEqual(batch.extra['storage']['status'], 'ok' if enabled == '1' else 'disabled')
+            if enabled == '1':
+                self.assertEqual(batch.extra['storage']['combined_bytes'], 10)
 
     def test_correctness_failure_is_fatal_and_keeps_classification(self):
         runner=object.__new__(EngineRunner)
