@@ -890,6 +890,33 @@ class FelderaIngressCompletionTest(unittest.TestCase):
             ],
         )
 
+    def test_terminating_ingress_waits_for_the_dbsp_panic(self):
+        from services.compiler_bench.engines_cloud import FelderaAdapter
+
+        adapter = FelderaAdapter()
+        adapter._COMPILE_POLL_S = 0
+        error = {"message": "DBSP error: worker panicked: decimal overflow"}
+        terminating = self.Response(410, {"error_code": "Terminating"})
+        for completion in (False, True):
+            with self.subTest(completion=completion):
+                initial = self.Response(200, {"token": "t"}) if completion else terminating
+                adapter._request = Mock(side_effect=[
+                    *([terminating] if completion else []),
+                    self.Response(200, {"deployment_status": "Running"}),
+                    self.Response(200, {"deployment_status": "Stopping", "deployment_error": error}),
+                ])
+                with self.assertRaisesRegex(EngineCrashed, "DBSP error: worker panicked"):
+                    adapter._await_ingress(initial, timeout_s=1)
+
+    def test_stopped_pipeline_without_panic_does_not_blame_a_query(self):
+        from services.compiler_bench.engines_cloud import FelderaAdapter
+
+        adapter = FelderaAdapter()
+        adapter._request = Mock(return_value=self.Response(200, {"deployment_status": "Stopped"}))
+        with self.assertRaisesRegex(EngineCrashed, "Terminating"):
+            adapter._await_ingress(self.Response(410, {"error_code": "Terminating"}), timeout_s=1)
+        adapter._request.assert_called_once()
+
     def test_ingress_http_error_is_not_silently_ignored(self):
         from services.compiler_bench.engines import QueryFailed
         from services.compiler_bench.engines_cloud import FelderaAdapter

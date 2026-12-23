@@ -751,8 +751,21 @@ class FelderaAdapter(EngineAdapter):
 
     def _await_ingress(self, response, *, timeout_s: float) -> None:
         """Wait until Feldera has processed one asynchronous ingress request."""
-        if response.status_code >= 400:
-            raise QueryFailed(f"{self.name}: ingress failed: {response.text[:400]}")
+        def check(reply, phase):
+            if reply.status_code == 410:
+                # The worker may die before the manager publishes the DBSP
+                # panic used by _load_views to isolate the offending view.
+                deadline = time.monotonic() + min(timeout_s, 30)
+                while True:
+                    state = self._request("GET", f"/v0/pipelines/{self._pipeline}", timeout_s=30).json()
+                    error = state.get("deployment_error")
+                    if error or state.get("deployment_status") == "Stopped" or time.monotonic() >= deadline:
+                        raise EngineCrashed(f"{self.name}: {phase}: {str(error or reply.text)[:600]}")
+                    time.sleep(self._COMPILE_POLL_S)
+            if reply.status_code >= 400:
+                raise QueryFailed(f"{self.name}: {phase} failed: {reply.text[:400]}")
+
+        check(response, "ingress")
         try:
             token = response.json().get("token")
         except (TypeError, ValueError):
@@ -768,10 +781,7 @@ class FelderaAdapter(EngineAdapter):
                 params={"token": token},
                 timeout_s=min(30.0, timeout_s),
             )
-            if status.status_code >= 400:
-                raise QueryFailed(
-                    f"{self.name}: ingress completion failed: {status.text[:400]}"
-                )
+            check(status, "ingress completion")
             try:
                 state = str(status.json().get("status", "")).lower()
             except (TypeError, ValueError):
