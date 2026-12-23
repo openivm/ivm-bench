@@ -271,7 +271,7 @@ def tpcc_delta_pool(scale_factor: int, engine: str) -> List[str]:
         elif kind < 85:
             deltas.append(
                 _sql(
-                    engine, "tpcc_delta_insert_history", c=c, d=d,
+                    engine, "tpcc_delta_insert_history", c=c, d=d, w=w,
                     date="2026-01-01 00:00:00", amt=amt,
                 )
             )
@@ -346,7 +346,7 @@ def read_corpus(queries_dir: Path) -> List[CorpusQuery]:
 # ---------------------------------------------------------------------------
 
 _TRANSLATE_MARKER = "__lpts_q__"
-_CORPUS_FORMAT_VERSION = 5
+_CORPUS_FORMAT_VERSION = 6
 
 
 class Translator:
@@ -536,12 +536,13 @@ class CorpusPaths:
 
 
 def _cache_key(
-    dialects: Sequence[str], queries: Sequence[CorpusQuery], lpts_sha: str
+    dialects: Sequence[str], queries: Sequence[CorpusQuery], lpts_sha: str, scale_factor: int
 ) -> str:
     digest = hashlib.sha256()
     digest.update(str(_CORPUS_FORMAT_VERSION).encode())
     digest.update(b"\0".join(d.encode() for d in sorted(dialects)))
     digest.update(lpts_sha.encode())
+    digest.update(str(scale_factor).encode())
     for query in queries:
         digest.update(query.name.encode())
         digest.update(query.sql.encode())
@@ -613,7 +614,7 @@ def prepare(
         raise RuntimeError(f"no queries found in {paths.corpus_src}")
 
     lpts_sha = _lpts_sha(paths.lpts_extension) if needs_lpts else "not-used"
-    key = _cache_key(dialects, queries, lpts_sha)
+    key = _cache_key(dialects, queries, lpts_sha, scale_factor)
     meta_path = paths.root / "meta.json"
     if not force and meta_path.exists():
         try:

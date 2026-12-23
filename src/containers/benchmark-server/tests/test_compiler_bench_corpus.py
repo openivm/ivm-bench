@@ -13,9 +13,11 @@ from services.compiler_bench_corpus import (  # noqa: E402
     CorpusPaths,
     CorpusQuery,
     Translator,
+    _cache_key,
     _render_type,
     prepare,
     read_corpus,
+    tpcc_delta_pool,
 )
 
 
@@ -44,6 +46,23 @@ class ReadCorpusTest(unittest.TestCase):
 
 
 class ResilientTranslationTest(unittest.TestCase):
+    def test_delta_pool_cache_key_changes_with_scale(self):
+        query = [CorpusQuery("q", "SELECT 1", {})]
+        self.assertNotEqual(
+            _cache_key(["feldera"], query, "lpts", 1),
+            _cache_key(["feldera"], query, "lpts", 3),
+        )
+
+    def test_sf3_history_inserts_use_a_warehouse_id_in_every_dialect(self):
+        for engine in ("duckdb-openivm", "spark-openivm", "databricks-enzyme", "feldera"):
+            with self.subTest(engine=engine):
+                deltas = tpcc_delta_pool(3, engine)
+                inserts = [sql for sql in deltas if sql.startswith("INSERT INTO HISTORY")]
+                self.assertEqual(len(inserts), 55)
+                for sql in inserts:
+                    self.assertRegex(sql, r"VALUES \(\d+, \d+, ([1-3]), \d+, \1,")
+                self.assertNotRegex("\n".join(deltas), r"\{[a-z_]+\}")
+
     def test_feldera_schema_uses_supported_numeric_type_names(self):
         self.assertEqual(_render_type("FLOAT", "feldera"), "REAL")
         self.assertEqual(_render_type("INT", "feldera"), "INTEGER")
