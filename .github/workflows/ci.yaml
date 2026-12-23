@@ -52,7 +52,7 @@ on:
         default: false
         type: boolean
       timeout_minutes:
-        default: "500"
+        default: "1440"
         type: string
   workflow_dispatch:
     inputs:
@@ -150,7 +150,7 @@ on:
         type: string
       timeout_minutes:
         description: "Job timeout in minutes"
-        default: "500"
+        default: "1440"
         type: string
 
 concurrency:
@@ -195,7 +195,7 @@ jobs:
               }]') || fromJSON(format('[{0}]', toJSON(inputs))) }}
     runs-on: [self-hosted, Linux, X64, ivm-bench-azure, "${{ inputs.runner_label || 'ivm-bench-azure' }}"]
     environment: ${{ github.event_name == 'workflow_dispatch' && 'manual-run' || '' }}
-    timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '500') }}
+    timeout-minutes: ${{ fromJSON(matrix.config.timeout_minutes || '1440') }}
 
     env:
       BENCHMARK_SERVER_HOST_PORT: "0"
