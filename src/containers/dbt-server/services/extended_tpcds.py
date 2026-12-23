@@ -199,10 +199,19 @@ def validate(connection, manifest, directory, batch_num, cohort):
             connection.execute("DETACH xt_reference")
 
 
+def engine_module(engine):
+    """The batch module of a non-CLI engine; None for DuckDB and DuckDB OpenIVM."""
+    from services import extended_tpcds_postgres, extended_tpcds_sql, extended_tpcds_streaming
+    for module, engines in ((extended_tpcds_postgres, PG_ENGINES),
+                            (extended_tpcds_streaming, extended_tpcds_streaming.STREAM_ENGINES),
+                            (extended_tpcds_sql, extended_tpcds_sql.SQL_ENGINES)):
+        if engine in engines:
+            return module
+    return None
+
+
 def context(engine, manifest_path=None, work_dir=None, binary=None, options=None):
-    from services.extended_tpcds_sql import SQL_ENGINES
-    from services.extended_tpcds_streaming import STREAM_ENGINES
-    if engine not in ("duckdb", "duckdb-openivm", *SQL_ENGINES, *STREAM_ENGINES, *PG_ENGINES):
+    if engine not in ("duckdb", "duckdb-openivm") and engine_module(engine) is None:
         raise ValueError("unsupported Extended TPC-DS engine")
     options = options or json.loads(os.environ["EXTENDED_TPCDS_OPTIONS"])
     manifest_path = Path(manifest_path or (Path("/data/raw/extended-tpcds") / os.environ["EXTENDED_TPCDS_CACHE_KEY"] / "plan/manifest.json"))
@@ -215,17 +224,9 @@ def context(engine, manifest_path=None, work_dir=None, binary=None, options=None
 
 def validate_batch(engine, batch_num, **kwargs):
     manifest_path, manifest, work_dir, binary, options, prefix = context(engine, **kwargs)
-    if engine in PG_ENGINES:
-        from services.extended_tpcds_postgres import validate_batch as validate_pg_batch
-        return validate_pg_batch(engine,batch_num,manifest_path,work_dir,options)
-    from services.extended_tpcds_sql import SQL_ENGINES
-    from services.extended_tpcds_streaming import STREAM_ENGINES
-    if engine in STREAM_ENGINES:
-        from services.extended_tpcds_streaming import validate_batch as validate_stream_batch
-        return validate_stream_batch(engine, batch_num, manifest_path, work_dir, options)
-    if engine in SQL_ENGINES:
-        from services.extended_tpcds_sql import validate_batch as validate_sql_batch
-        return validate_sql_batch(engine, batch_num, manifest_path, work_dir, options)
+    module = engine_module(engine)
+    if module:
+        return module.validate_batch(engine, batch_num, manifest_path, work_dir, options)
     connection = CliConnection(binary, work_dir / "state.duckdb", openivm=engine == "duckdb-openivm",
                                timeout_s=options.get('validation_timeout_s',14400), memory_limit=os.environ.get(prefix + "_VALIDATE_MEM_LIMIT", os.environ.get(prefix + "_MEM_LIMIT")), threads=os.environ.get(prefix + "_THREADS"))
     try:
@@ -248,26 +249,9 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
     manifest_path, manifest, work_dir, binary, options, prefix = context(engine, manifest_path, work_dir, binary, options)
     if batch_num < 1 or batch_num > len(manifest["batches"]) + 1:
         raise ValueError("batch is outside the prepared plan")
-    if engine in PG_ENGINES:
-        from services.extended_tpcds_postgres import run_batch as run_pg_batch
-        result=run_pg_batch(engine,batch_num,manifest_path,work_dir,options)
-        if validate_results:
-            result['validation']=validate_batch(engine,batch_num,manifest_path=manifest_path,work_dir=work_dir.parent,options=options)
-            if result['validation']['status']!='passed':result['status']='failed'
-        return result
-    from services.extended_tpcds_sql import SQL_ENGINES
-    from services.extended_tpcds_streaming import STREAM_ENGINES
-    if engine in STREAM_ENGINES:
-        from services.extended_tpcds_streaming import run_batch as run_stream_batch
-        result = run_stream_batch(engine, batch_num, manifest_path, work_dir, options)
-        if validate_results:
-            result["validation"] = validate_batch(engine, batch_num, manifest_path=manifest_path, work_dir=work_dir.parent, options=options)
-            if result["validation"]["status"] != "passed":
-                result["status"] = "failed"
-        return result
-    if engine in SQL_ENGINES:
-        from services.extended_tpcds_sql import run_batch as run_sql_batch
-        result = run_sql_batch(engine, batch_num, manifest_path, work_dir, options)
+    module = engine_module(engine)
+    if module:
+        result = module.run_batch(engine, batch_num, manifest_path, work_dir, options)
         if validate_results:
             result["validation"] = validate_batch(engine, batch_num, manifest_path=manifest_path, work_dir=work_dir.parent, options=options)
             if result["validation"]["status"] != "passed":
