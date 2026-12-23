@@ -26,6 +26,8 @@ dbt across local Docker engines and managed cloud services.
 
 The [IVM Bench dashboard](https://openivm.org/benchmark/) visualizes published benchmark telemetry per commit: batch timings, engine resources, model coverage, and signals.
 
+Maintainers: [dashboard storage and SAS renewal](docs/benchmark-storage/README.md).
+
 [![IVM Bench dashboard showing per-commit durations across three batches](imgs/ivm-bench-live-dashboard.jpg)](https://openivm.org/benchmark/)
 
 ### Run a smoke benchmark
