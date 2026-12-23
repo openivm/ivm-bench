@@ -19,3 +19,4 @@ export PYTHONPATH="$PWD/src/containers${PYTHONPATH:+:$PYTHONPATH}"
 "$py" -m unittest discover -s src/containers/dbt-server/tests -v
 "$py" -m unittest discover -s src/containers/benchmark-server/tests -v
 "$py" -m unittest discover -s src/workloads/extended-tpcds -p 'test_*.py' -v
+"$py" -m unittest discover -s src/workloads/delta-propagation -p 'test_*.py' -v
