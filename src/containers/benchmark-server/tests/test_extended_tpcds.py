@@ -196,7 +196,10 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
 
     def test_storage_presets_preserve_the_sf100_arrival_plan(self):
         presets = Path(__file__).resolve().parents[1] / 'experiments'
-        original, = parse_experiments_json((presets / 'ivm-ds-sf100.json').read_text())
+        original, duckdb = parse_experiments_json((presets / 'ivm-ds-sf100.json').read_text())
+        self.assertEqual(workload_cache_key(duckdb), workload_cache_key(original))
+        self.assertEqual(duckdb.engines, ['duckdb', 'duckdb-openivm'])
+        self.assertFalse(duckdb.feature_flags.openivm_validate)  # DuckDB validation is SF10 at most
         for suffix, policy in [('', 'AUTO'), ('-databricks-full', 'FULL')]:
             path = presets / ('ivm-ds-sf100-storage' + suffix + '.json')
             run, = parse_experiments_json(path.read_text())

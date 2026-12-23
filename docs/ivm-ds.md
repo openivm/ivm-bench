@@ -108,9 +108,12 @@ workloads' default policy intact.
 
 ### SF100 all-engine run
 
-`experiments/ivm-ds-sf100.json` selects all ten engines serially, one
-repetition, insertion `100/1/0.01`, validation ON and 256 Spark shuffle
-partitions. SF100 is the TPC-DS scale factor; the IVM-DS sources follow from it
+`experiments/ivm-ds-sf100.json` runs all eleven engines serially, one
+repetition, insertion `100/1/0.01` and 256 Spark shuffle partitions, as two
+experiments over the same prepared sources: the nine other engines with
+validation ON, then DuckDB and DuckDB-OpenIVM with validation OFF. DuckDB
+validation rebuilds every model in memory and is only run up to SF10; above that
+it exceeds the four-hour statement limit. SF100 is the TPC-DS scale factor; the IVM-DS sources follow from it
 (about 1.07 billion raw rows, see
 [sizes](#production-calibrated-generation-generator-version-4)). Shared source
 preparation runs once; each engine replays the same immutable plan and retains

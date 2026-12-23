@@ -46,7 +46,25 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF25, production-calibrated, insertion 100/1/0.01, serial engines; Spark shuffle partitions 256"
+      "label": "IVM-DS SF25, production-calibrated, insertion 100/1/0.01, serial engines; Spark shuffle partitions 256",
+      "engines": [
+        "spark",
+        "spark-openivm",
+        "databricks-enzyme",
+        "databricks-openivm",
+        "fabric-jvm-35",
+        "fabric-openivm-jvm-35"
+      ]
+    },
+    {
+      "label": "IVM-DS SF25, production-calibrated, insertion 100/1/0.01, serial engines; Spark shuffle partitions 256, DuckDB engines, validation OFF",
+      "engines": [
+        "duckdb",
+        "duckdb-openivm"
+      ],
+      "feature_flags": {
+        "openivm_validate": false
+      }
     }
   ]
 }

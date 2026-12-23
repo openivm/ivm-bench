@@ -49,7 +49,28 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100, production-calibrated, insertion 100/1/0.01, serial engines, validation ON"
+      "label": "IVM-DS SF100, production-calibrated, insertion 100/1/0.01, serial engines, validation ON",
+      "engines": [
+        "spark",
+        "spark-openivm",
+        "databricks-enzyme",
+        "databricks-openivm",
+        "fabric-jvm-35",
+        "fabric-openivm-jvm-35",
+        "feldera",
+        "dbspnet",
+        "materialize-emulator"
+      ]
+    },
+    {
+      "label": "IVM-DS SF100, production-calibrated, insertion 100/1/0.01, serial engines, DuckDB engines, validation OFF (validation is SF10 at most)",
+      "engines": [
+        "duckdb",
+        "duckdb-openivm"
+      ],
+      "feature_flags": {
+        "openivm_validate": false
+      }
     }
   ]
 }
