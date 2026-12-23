@@ -178,11 +178,7 @@ def validate(connection, manifest, directory, batch_num, cohort):
     connection.execute("ATTACH ':memory:' AS xt_reference")
     try:
         connection.execute("SET search_path='xt_reference.main'")
-        mutations.load_initial(connection, manifest, directory)
-        for batch in manifest["batches"]:
-            if batch["number"] > batch_num:
-                break
-            mutations.apply_batch(connection, manifest, directory, batch)
+        mutations.replay_through(connection, manifest, directory, batch_num)
         # CTAS recomputation in its own catalog; it is never registered as an MV.
         pipeline.build(connection, cohort=cohort)
         checks = {}
@@ -274,10 +270,7 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
         from services.extended_tpcds_profile import BatchProfile
         profile = BatchProfile(engine, batch_num, pipeline.selected_models(), connection)
         start = time.monotonic()
-        if batch_num == 1:
-            mutations.load_initial(connection, manifest, manifest_path.parent)
-        else:
-            mutations.apply_batch(connection, manifest, manifest_path.parent, manifest["batches"][batch_num-2])
+        mutations.advance(connection, manifest, manifest_path.parent, batch_num)
         source_wall = time.monotonic() - start
         start = time.monotonic()
         result = build(connection, manifest["source_configuration"], options["query_cohort"], materializations, options["fallback_policy"])

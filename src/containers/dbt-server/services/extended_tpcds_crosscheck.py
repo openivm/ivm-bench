@@ -22,9 +22,7 @@ def compare_delta_outputs(manifest, manifest_path, batch_num, options, work_dir,
     checks, samples, missing = {}, {}, []
     with tempfile.TemporaryDirectory(prefix='crosscheck-', dir=work_dir) as scratch, \
             duckdb.connect(str(Path(scratch) / 'reference.duckdb')) as reference:
-        mutations.load_initial(reference, manifest, manifest_path.parent)
-        for batch in manifest['batches'][:batch_num - 1]:
-            mutations.apply_batch(reference, manifest, manifest_path.parent, batch)
+        mutations.replay_through(reference, manifest, manifest_path.parent, batch_num)
         pipeline.build(reference, cohort=options['query_cohort'])
         for name in pipeline.selected_models():
             path = outputs.get(name)

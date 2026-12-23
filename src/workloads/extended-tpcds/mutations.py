@@ -660,6 +660,21 @@ def apply_batch(connection, manifest, directory, batch):
         raise
 
 
+def advance(connection, manifest, directory, batch_num):
+    """Load the initial snapshot (batch 1) or apply batch ``batch_num``."""
+    if batch_num == 1:
+        load_initial(connection, manifest, directory)
+    else:
+        apply_batch(connection, manifest, directory, manifest["batches"][batch_num - 2])
+
+
+def replay_through(connection, manifest, directory, batch_num):
+    """Load the initial snapshot and apply every batch up to ``batch_num``."""
+    load_initial(connection, manifest, directory)
+    for batch in manifest["batches"][:batch_num - 1]:
+        apply_batch(connection, manifest, directory, batch)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True, help="generated extension database, read-only")

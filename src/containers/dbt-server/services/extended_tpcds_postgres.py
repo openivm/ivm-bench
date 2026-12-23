@@ -404,8 +404,7 @@ def validate_batch(engine,batch_num,manifest_path,work_dir,options):
          duckdb.connect(str(Path(scratch)/'reference.duckdb')) as reference, \
          connect(engine,options.get('validation_timeout_s',14400)) as connection, connection.cursor() as cursor:
         reference.execute("SET TimeZone='UTC'")
-        mutations.load_initial(reference,manifest,manifest_path.parent)
-        for batch in manifest['batches'][:batch_num-1]:mutations.apply_batch(reference,manifest,manifest_path.parent,batch)
+        mutations.replay_through(reference,manifest,manifest_path.parent,batch_num)
         pipeline.build(reference,cohort=options['query_cohort'])
         cursor.execute('SET search_path = '+ident(state['schema']))
         for name in pipeline.selected_models():

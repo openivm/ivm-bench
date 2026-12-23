@@ -389,11 +389,7 @@ class IvmDs:
         return duckdb.connect(str(Path(directory) / "work.duckdb"))
 
     def advance(self, connection, number):
-        if number == 1:
-            self.mutations.load_initial(connection, self.manifest, self.manifest_path.parent)
-        else:
-            batch = self.manifest["batches"][number - 2]
-            self.mutations.apply_batch(connection, self.manifest, self.manifest_path.parent, batch)
+        self.mutations.advance(connection, self.manifest, self.manifest_path.parent, number)
 
     def build(self, connection):
         self.pipeline.build(connection, None, self.cohort)

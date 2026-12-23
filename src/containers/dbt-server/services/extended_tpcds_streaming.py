@@ -373,9 +373,7 @@ def validate_batch(engine,batch_num,manifest_path,work_dir,options):
          duckdb.connect(str(Path(scratch)/'reference.duckdb')) as reference:
         try:
             progress['reference_settings']=dict(reference.execute("SELECT name,value FROM duckdb_settings() WHERE name IN ('memory_limit','threads','temp_directory','max_temp_directory_size')").fetchall())
-            mutations.load_initial(reference,manifest,manifest_path.parent)
-            for batch in manifest['batches'][:batch_num-1]:
-                mutations.apply_batch(reference,manifest,manifest_path.parent,batch)
+            mutations.replay_through(reference,manifest,manifest_path.parent,batch_num)
             progress['stage']='reference build'
             save_progress()
             pipeline.build(reference,cohort=options['query_cohort'])

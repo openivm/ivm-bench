@@ -26,11 +26,7 @@ def reference_check(connection, manifest, directory, through_batch, targets, coh
     connection.execute("ATTACH ':memory:' AS xt_reference")
     try:
         connection.execute("SET search_path='xt_reference.main'")
-        mutations.load_initial(connection, manifest, directory)
-        for batch in manifest["batches"]:
-            if batch["number"] > through_batch:
-                break
-            mutations.apply_batch(connection, manifest, directory, batch)
+        mutations.replay_through(connection, manifest, directory, through_batch)
         # Reverse physical input order to expose unspecified latest-row ties.
         for source in mutations.sources():
             connection.execute(f"CREATE OR REPLACE TABLE {source} AS SELECT * FROM {source} ORDER BY _source_row_id DESC")
@@ -70,17 +66,13 @@ def run(manifest_path, output_directory, *, targets=None, cohort="all", validate
     with duckdb.connect(str(output_directory / "work.duckdb")) as connection:
         for number in [1, *[batch["number"] for batch in manifest["batches"]]]:
             start = time.monotonic()
-            if number == 1:
-                mutations.load_initial(connection, manifest, directory)
-            else:
-                batch = manifest["batches"][number - 2]
-                mutations.apply_batch(connection, manifest, directory, batch)
+            mutations.advance(connection, manifest, directory, number)
             source_duration = time.monotonic() - start
             result = pipeline.build(connection, targets, cohort)
             result["number"] = number
             result["source_replay_wall_s_including_guards"] = source_duration
             result["source_rows"] = {table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in mutations.sources()}
-            if number > 1 and result["source_rows"] != batch["source_rows"]:
+            if number > 1 and result["source_rows"] != manifest["batches"][number - 2]["source_rows"]:
                 raise ValueError("source counts disagree with planned snapshot")
             if validate:
                 result["cardinality_checks"] = pipeline.validate(connection, result["model_rows"])
