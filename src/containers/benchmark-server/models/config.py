@@ -298,6 +298,8 @@ class BenchmarkConfig:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    refresh_rates: tuple[str, ...] = ()
+    refresh_horizon: int = 2
     legacy_batch_count: int = 3
     prebuilt_images: bool = False
     batch_2_days: int = 0
@@ -337,15 +339,13 @@ class BenchmarkConfig:
         if self.batch_2_days < 0 or self.batch_2_days > 364:
             raise ValueError("batch_2_days must be between 0 and 364")
 
-        if self.workload not in ("standard", "databricks", "extended-tpcds"):
-            raise ValueError("workload must be standard, databricks or extended-tpcds")
         sf = float(self.scale_factor)
         if not math.isfinite(sf) or sf <= 0 or (self.workload != "extended-tpcds" and not sf.is_integer()):
             raise ValueError("scale factor must be positive; TPC-DI requires an integer")
         self.scale_factor = int(sf) if sf.is_integer() else sf
         if self.workload == "extended-tpcds" and set(self.engines) - ENGINE_PORTS.keys():
             raise ValueError("Extended TPC-DS supports registered benchmark engines only")
-        if self.workload == "extended-tpcds" and self.repeated_refresh:
+        if self.workload == "extended-tpcds" and (self.repeated_refresh or self.refresh_rates or self.refresh_horizon != 2):
             raise ValueError("Extended TPC-DS uses its own mutation schedule; repeated_refresh is TPC-DI only")
 
         if self.workload == "extended-tpcds":

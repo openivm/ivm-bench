@@ -287,6 +287,8 @@ class ExperimentInputs:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    refresh_rates: tuple[str, ...] = ()
+    refresh_horizon: int = 2
     # Legacy mode runs this many batches (1-3); only the paired harness lowers it, to skip batch 3.
     legacy_batch_count: int = 3
     # Legacy three-batch mode: positive values accumulate extended daily data.
@@ -342,6 +344,7 @@ class ExperimentInputs:
             )
         checked = BenchmarkConfig(scale_factor=self.scale_factor, workload=self.workload,
                                   repeated_refresh=self.repeated_refresh, refresh_count=self.refresh_count, refresh_pct=self.refresh_pct,
+                                  refresh_rates=self.refresh_rates, refresh_horizon=self.refresh_horizon,
                                   extended_tpcds=self.extended_tpcds, engines=self.engines,
                                   **{key:value for key,value in vars(self).items() if key.startswith("batch_")})
         self.scale_factor = checked.scale_factor
@@ -395,6 +398,8 @@ class ExperimentInputs:
             "workload": self.workload,
             "refresh_count": self.refresh_count,
             "refresh_pct": self.refresh_pct,
+            "refresh_rates": list(self.refresh_rates),
+            "refresh_horizon": self.refresh_horizon,
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
             "extended_tpcds": asdict(self.extended_tpcds),
@@ -608,6 +613,8 @@ class ExperimentInputs:
             repeated_refresh=_flag(d.get("repeated_refresh"), base.repeated_refresh),
             refresh_count=d.get("refresh_count", base.refresh_count),
             refresh_pct=str(d.get("refresh_pct", base.refresh_pct)),
+            refresh_rates=d.get("refresh_rates", base.refresh_rates),
+            refresh_horizon=d.get("refresh_horizon", base.refresh_horizon),
             batch_2_days=int(d.get("batch_2_days", base.batch_2_days)),
             scale_factor=d.get("scale_factor", base.scale_factor),
             workload=workload,

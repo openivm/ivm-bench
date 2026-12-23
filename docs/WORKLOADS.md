@@ -24,7 +24,8 @@ The built-in augmented sweeps map 10, 20, 30, 40, and 50 percent of the
 
 Set `repeated_refresh: true` in an experiment to initialize once at the
 requested `scale_factor`, then retain source and engine state across refreshes.
-`workload` selects `standard` or `databricks` (the extended TPC-DI workload).
+`workload` selects `standard`, `databricks` (extended TPC-DI), or
+`databricks-dense` (extended TPC-DI with additional trades).
 `refresh_count` defaults to **20**, and `refresh_pct` defaults to **1**:
 
 ```json
@@ -64,6 +65,28 @@ load; batches 2 through `refresh_count + 1` are the refreshes. Legacy batch
 percentage/day knobs are replaced by this mode's row budgets; mutation knobs
 must remain zero. With `repeated_refresh` omitted, the existing three-batch
 behavior is unchanged.
+
+#### Compounded refreshes with a dense trade feed
+
+[The SF100 preset](../src/containers/benchmark-server/experiments/sf100-extended-tpcdi-compounded.json)
+runs 20 refreshes at 1% and another 20 at 5%. Each series starts with the
+same 113,005,450 source rows. It ends with 137,888,137 and 299,837,115 rows,
+respectively. Select a single engine with `experiments_engines`. The
+Databricks entry uses the FULL policy.
+
+The original stream of 53 incremental days and historical events cannot
+supply all the inserts. The generator uses completed cash purchases as
+templates for new trades, each with a fresh ID, a holding and a cash debit.
+It preserves the account, symbol and timestamp. Thus the inserts concentrate
+on three tables. Each cut can split a purchase from the associated records.
+For reproducibility, the density is fixed by the original 20% growth
+schedule, even when running only 1% or 5%. Only requested slices are written.
+
+`refresh_horizon` sets the initial number of incremental days. Adjacent
+experiments with the same `refresh_rates`, horizon, scale, workload, refresh
+count and source formats reuse the prepared data and images. Each experiment
+selects one `refresh_pct` from that set and starts a fresh engine. See
+`source-row-counts.json` for the event counts by table and refresh.
 
 Repeated Databricks runs partition `fact_market_history` by `sk_date_id`.
 Its SF10 output has 190 million rows and otherwise occupies one highly

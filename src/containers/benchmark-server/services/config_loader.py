@@ -30,6 +30,8 @@ def load_config() -> BenchmarkConfig:
         repeated_refresh=os.environ.get("REPEATED_REFRESH", "0") == "1",
         refresh_count=os.environ.get("REFRESH_COUNT", "20"),
         refresh_pct=os.environ.get("REFRESH_PCT", "1"),
+        refresh_rates=tuple(filter(None, os.environ.get("REFRESH_RATES", "").split(","))),
+        refresh_horizon=int(os.environ.get("REFRESH_HORIZON", "2")),
         scale_factor=float(os.environ.get("SCALE_FACTOR", "3")),
         workload="extended-tpcds" if canonical_workload(os.environ.get("WORKLOAD")) == "extended-tpcds" else os.environ.get("TPCDI_WORKLOAD", "standard"),
         extended_tpcds=ExtendedTPCDSOptions(**json.loads(os.environ.get("EXTENDED_TPCDS_OPTIONS", "{}"))),

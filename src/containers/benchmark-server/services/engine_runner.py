@@ -183,6 +183,7 @@ class EngineRunner:
         emit: Callable[[str], None],
         benchmark_id: Optional[str] = None,
         storage_barrier: Optional[Barrier] = None,
+        built_engine_images: Optional[set[str]] = None,
     ) -> None:
         self._config = config
         self._engine = engine_config
@@ -192,6 +193,7 @@ class EngineRunner:
         ])
         self._benchmark_id = benchmark_id
         self._storage_barrier = storage_barrier
+        self._built_engine_images = built_engine_images
         docker_host = os.environ.get("DOCKER_HOST_ADDRESS", "localhost")
         self._docker_host = docker_host
         self._dbt_url = f"http://{docker_host}:{engine_config.port}"
@@ -384,10 +386,8 @@ class EngineRunner:
             # staging them would fail on the missing input rather than merely
             # waste time.
             compiler_bench = self._compiler_bench_enabled()
-            if name == "materialize-emulator" and (
-                compiler_bench or self._config.repeated_refresh or self._config.workload not in ("standard", "extended-tpcds")
-            ):
-                raise ValueError("Materialize Emulator requires standard TPC-DI or IVM-DS; compiler-bench and repeated TPC-DI refreshes are unsupported")
+            if name == "materialize-emulator" and compiler_bench:
+                raise ValueError("Materialize Emulator does not support compiler-bench")
             if (
                 self._config.workload != "extended-tpcds"
                 and name not in ("duckdb", "duckdb-openivm")
@@ -397,12 +397,17 @@ class EngineRunner:
                 self._batch_loader_init()
 
             # Start engine stack
-            self._emit(f"[{name}] Building and starting compose stack")
             self._stage = "build"
             if self._config.prebuilt_images:
                 self._emit(f"[{name}] Using the images built and verified before the timed run")
-            else:
+            elif self._built_engine_images is None or name not in self._built_engine_images:
+                self._emit(f"[{name}] Building compose images")
                 self._engine_mgr.build()
+                if self._built_engine_images is not None:
+                    self._built_engine_images.add(name)
+            else:
+                self._emit(f"[{name}] Reusing compose images")
+            self._emit(f"[{name}] Starting compose stack")
             self._stage = "startup"
             self._up_with_retry()
             self._resolve_dbt_server_port()
@@ -1311,7 +1316,11 @@ class EngineRunner:
         name = "materialize-emulator"
         action = "init" if batch_num == 1 else f"append/{batch_num}"
         response = requests.post(f"{self._dbt_url}/sources/{name}/{action}", timeout=7200)
+        if not response.ok:
+            raise EngineExecutionError(f"Materialize {action} failed (HTTP {response.status_code}): {response.text[:500]}")
         response.raise_for_status()
+        if batch_num > 1 and self._config.repeated_refresh:
+            self._result.batches[batch_num - 1].extra["source_rows_copied"] = response.json()["tables"]
         run_id = None
         if batch_num == 1:
             response = requests.post(

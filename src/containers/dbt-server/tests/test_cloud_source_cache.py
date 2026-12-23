@@ -61,6 +61,22 @@ class CloudSourceCacheTest(unittest.TestCase):
         self.assertNotEqual(fourth, extended)
         self.assertNotEqual(fourth, other)
 
+    def test_shared_rate_sweep_shares_only_the_initial_source_cache(self):
+        first, second = [], []
+        for rate in ("1", "5", "20"):
+            with patch.dict(os.environ, {"REPEATED_REFRESH": "1", "TPCDI_WORKLOAD": "databricks",
+                                         "REFRESH_RATES": "1,5,20", "REFRESH_COUNT": "20",
+                                         "REFRESH_PCT": rate}, clear=False):
+                first.append(source_cache.batch_cache_root("/tmp/cache", 100, 1))
+                second.append(source_cache.batch_cache_root("/tmp/cache", 100, 2))
+        self.assertEqual(len(set(first)), 1)
+        self.assertEqual(len(set(second)), 3)
+        with patch.dict(os.environ, {"REPEATED_REFRESH": "1", "TPCDI_WORKLOAD": "databricks",
+                                     "REFRESH_RATES": "1,5,20", "REFRESH_HORIZON": "53",
+                                     "REFRESH_COUNT": "20", "REFRESH_PCT": "1"}):
+            self.assertNotEqual(first[0], batch_cache_root("/tmp/cache", 100, 1))
+            self.assertNotEqual(second[0], batch_cache_root("/tmp/cache", 100, 2))
+
     def test_cache_identity_includes_augmented_window(self):
         with patch.dict(os.environ, {
             "BATCH_1_INSERT_PCT": "100",

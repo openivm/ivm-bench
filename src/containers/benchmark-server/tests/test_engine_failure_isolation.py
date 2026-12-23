@@ -44,6 +44,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         runner._result = EngineResult(engine="materialize-emulator")
         runner._parallel = False
         runner._storage_barrier = None
+        runner._built_engine_images = None
         runner._override_file = None
         runner._batch_override_file = None
         runner._engine_mgr = Mock()
@@ -92,13 +93,14 @@ class EngineFailureIsolationTest(unittest.TestCase):
         runner._run_materialize_emulator.assert_not_called()
         runner._batch_loader_init.assert_not_called()
 
-        runner._config.workload = 'standard'
-        runner._config.repeated_refresh = True
+        runner._compiler_bench_enabled.return_value = True
+        runner._config.workload = "standard"
         runner._engine_mgr.build.reset_mock()
         result = runner.run()
-        self.assertEqual(result.status,'failed')
-        self.assertIn('repeated TPC-DI refreshes are unsupported',result.error)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("does not support compiler-bench", result.error)
         runner._engine_mgr.build.assert_not_called()
+
     def test_crashes_preserve_completed_batches_and_run_siblings_at_both_scales(self):
         import os
 
@@ -111,6 +113,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
             value._storage_barrier = None
             value._override_file = value._batch_override_file = None
             value._engine_mgr = Mock()
+            value._built_engine_images = None
             value._compiler_bench_enabled = Mock(return_value=False)
             for method in (
                 "_emit", "_batch_loader_init", "_batch_loader_append", "_up_with_retry",
@@ -296,7 +299,7 @@ class EngineFailureIsolationTest(unittest.TestCase):
         engine_runner.side_effect = [failed_runner, successful_runner]
 
         orchestrator = Orchestrator.__new__(Orchestrator)
-        orchestrator._config = SimpleNamespace(workload="standard", engines=["failed", "successful"])
+        orchestrator._config = SimpleNamespace(workload="standard", engines=["failed", "successful"], refresh_rates=())
         orchestrator._result = BenchmarkResult()
         orchestrator._benchmark_id = "test"
         orchestrator.emit = Mock()
