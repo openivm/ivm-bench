@@ -250,7 +250,7 @@ class ExtendedTPCDSOptions:
         if not (self.change_target in ("default", "hot", "cold") or re.fullmatch(r"p(\d+(\.\d+)?)", str(self.change_target))
                 and 0 < float(self.change_target[1:]) <= 100):
             raise ValueError("change target must be default, hot, cold or pNN with 0 < NN <= 100")
-        if self.change_target != "default" and self.batch_count != 2:
+        if self.change_target != "default" and self.batches != 2:
             raise ValueError("a change target probe needs exactly two batches")
         if self.fallback_policy not in ("table", "strict"):
             raise ValueError("fallback policy must be table or strict")
@@ -260,15 +260,11 @@ class ExtendedTPCDSOptions:
                 or not math.isfinite(self.validation_timeout_s) or self.validation_timeout_s <= 0):
             raise ValueError("validation timeout must be positive and finite")
 
-    @property
-    def batch_count(self):
-        return self.batches
-
     def steps(self, config):
         return [{"insert_pct": getattr(config, f"batch_{min(number, 3)}_pct"),
                  "update_pct": getattr(config, f"batch_{min(number, 3)}_update_pct"),
                  "delete_pct": getattr(config, f"batch_{min(number, 3)}_delete_pct")}
-                for number in range(2, self.batch_count + 1)]
+                for number in range(2, self.batches + 1)]
 
 
 def workload_cache_key(config):
@@ -370,7 +366,7 @@ class BenchmarkConfig:
     @property
     def batch_count(self) -> int:
         if self.workload == "extended-tpcds":
-            return self.extended_tpcds.batch_count
+            return self.extended_tpcds.batches
         return refresh_batch_count(self.repeated_refresh, self.refresh_count, self.legacy_batch_count)
 
     def base_env(self) -> Dict[str, str]:

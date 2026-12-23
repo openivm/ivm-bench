@@ -355,7 +355,7 @@ class ExperimentInputs:
     @property
     def batch_count(self) -> int:
         if self.workload == "extended-tpcds":
-            return self.extended_tpcds.batch_count
+            return self.extended_tpcds.batches
         return refresh_batch_count(self.repeated_refresh, self.refresh_count, self.legacy_batch_count)
 
     def to_compose_env(self) -> Dict[str, str]:
