@@ -439,8 +439,11 @@ def _validate_one(
         expected_name=expected_name,
     )
     execute_read = getattr(livy, "execute_read", livy.execute)
+    # The expected view is created with OR REPLACE and dropped with IF EXISTS,
+    # so a client may repeat either after losing the statement's result.
+    execute_idempotent = getattr(livy, "execute_idempotent", livy.execute)
     try:
-        livy.execute(create_expected_sql)
+        execute_idempotent(create_expected_sql)
 
         # Drop openivm_* bookkeeping columns from the MV before
         # the EXCEPT-ALL bag comparison. AGGREGATE_HAVING already
@@ -639,7 +642,7 @@ def _validate_one(
         # Best-effort cleanup; ignore drop failures so a real
         # validation error from above is not masked.
         try:
-            livy.execute(drop_sql)
+            execute_idempotent(drop_sql)
         except RuntimeError:
             logger.warning(
                 "[spark-openivm] cleanup DROP failed for %s",

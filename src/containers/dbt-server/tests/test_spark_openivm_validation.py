@@ -97,6 +97,32 @@ class ExactValidationTest(unittest.TestCase):
         self.assertGreater(result["diff_count"], 0)
         self.assertEqual(result["sample"]["diff_kind"], "values_only")
 
+    def test_expected_view_statements_use_the_idempotent_recovery_path(self):
+        idempotent = []
+
+        def execute(statement):
+            self.fail(f"statement bypassed lost-result recovery: {statement[:40]}")
+
+        def execute_idempotent(statement):
+            idempotent.append(statement)
+            return output([])
+
+        def execute_read(statement):
+            if statement.startswith("DESCRIBE"):
+                return output([["amount", "double"], ["id", "bigint"]])
+            return output([[2, 17]])
+
+        client = Mock(spec=["execute", "execute_read", "execute_idempotent"], execute=execute,
+                      execute_read=execute_read, execute_idempotent=execute_idempotent)
+        result = validation._validate_one(
+            client, unique_id="model.test.example", name="example", schema="silver",
+            compiled_sql="SELECT amount, id FROM source",
+        )
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(len(idempotent), 2)
+        self.assertTrue(idempotent[0].startswith("CREATE OR REPLACE TEMPORARY VIEW"))
+        self.assertTrue(idempotent[1].startswith("DROP VIEW IF EXISTS"))
+
 
 @unittest.skipUnless(HAS_FLASK, "requires dbt-server Flask dependency")
 class FabricValidationRoutingTest(unittest.TestCase):
