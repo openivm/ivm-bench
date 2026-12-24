@@ -54,17 +54,18 @@ class MaterializeCopyTests(unittest.TestCase):
         ]
         with (
             tempfile.TemporaryDirectory() as root,
-            patch.object(materialize_sources, "STAGING_CATEGORY_A", ["trade"]),
-            patch.object(materialize_sources, "STAGING_CATEGORY_B", []),
-            patch.object(materialize_sources, "MUTATION_SPECS", []),
-            patch.object(materialize_sources.sql, "Identifier"),
-            patch.object(materialize_sources, "load_sql", return_value="batch state"),
+            patch.dict(os.environ, {"BATCH_6_UPDATE_PCT": "0", "BATCH_6_DELETE_PCT": "0"}),
+            patch.object(materialize_sources.sql, "Identifier") as ident,
             patch.object(materialize_sources, "copy_delta_snapshot", return_value=17) as copy,
         ):
             raw = Path(root)
+            ident.return_value.as_string.return_value = '"tpcdi"."_benchmark_batches"'
             path = raw / "batch6/trade"
             path.mkdir(parents=True)
             materialize_sources.append_source_tables(connection, raw, 6)
+            statements = [call.args[0] for call in cursor.execute.call_args_list]
+            self.assertEqual(statements[0], "SET statement_timeout = '3600s'")
+            self.assertEqual([s.split()[0] for s in statements[1:]], ["SELECT", "INSERT", "UPDATE"])
             with self.assertRaisesRegex(RuntimeError, "Cannot apply batch 6"):
                 materialize_sources.append_source_tables(connection, raw, 6)
             copy.assert_called_once_with(connection, path, "tpcdi", "staging_trade")
