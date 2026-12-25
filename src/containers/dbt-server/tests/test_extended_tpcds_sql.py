@@ -183,6 +183,26 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                 preflight={}
                 module.build(c,{'m':'SELECT 1'},state,fallback_policy='strict',preflight_s=preflight)
                 self.assertEqual(preflight,{})
+        # Every model is checked, and its stub removed, before the first one is built:
+        # a check that held a worker would delay builds in a way no subtraction undoes.
+        c=Mock(engine='spark-openivm',namespace='cat.xt',phase='maintenance')
+        statements=[]
+        def execute(sql):
+            statements.append((sql.split()[0],sql.split('`')[1],c.phase))
+            time.sleep(0.02)
+            return [[json.dumps(verdict)]]
+        c.execute.side_effect=execute
+        preflight,windows={},[]
+        models={'a':'SELECT 1','b':'SELECT * FROM `cat`.`xt`.`a`'}
+        durations=module.build(c,models,{},initial=True,fallback_policy='strict',preflight_s=preflight,preflight_windows=windows)
+        self.assertEqual(statements,[(verb,name,phase) for verb,phase in
+            (('EXPLAIN','eligibility_preflight'),('DROP','eligibility_preflight'),('CREATE','maintenance')) for name in 'ab'])
+        self.assertEqual(len(windows),1)
+        started,checked,ended=windows[0]
+        self.assertEqual(checked,ended)
+        self.assertGreaterEqual(module.preflight_only_seconds(windows),0.08)
+        self.assertAlmostEqual(sum(preflight.values()),checked-started,delta=0.02)
+        self.assertLess(max(durations.values()),0.04)
         # A rejected model still reports the seconds its check took.
         c=Mock(engine='spark-openivm',namespace='cat.xt',phase='maintenance')
         c.execute.return_value=[[json.dumps({**verdict,'eligible':False,'refresh_type_name':'FULL_REFRESH','reason':'no_real_delta'})]]

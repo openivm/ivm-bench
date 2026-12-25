@@ -385,7 +385,7 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
     def build_model(connection, name):
         query = model_queries[name]
         connection.model_id = name
-        started, checked = time.monotonic(), 0.0
+        started = time.monotonic()
         target = identifier(connection.namespace+'.'+name) if connection.engine.startswith('databricks-') and not reference else identifier(name)
         maintained = not reference and ('openivm' in connection.engine or connection.engine == 'databricks-enzyme')
         previous = materializations.get(name,{})
@@ -393,28 +393,6 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
             if connection.engine == 'databricks-openivm':
                 raise ValueError('Databricks OpenIVM must use the compiled SQL maintenance path')
             if initial:
-                if connection.engine in ('spark-openivm','fabric-openivm-jvm-35') and fallback_policy == 'strict':
-                    phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
-                    try:
-                        raw = connection.execute(f'EXPLAIN CREATE MATERIALIZED VIEW {target} AS {query}')[0][0]
-                        # The pinned EXPLAIN registers an empty cold-DAG table.
-                        # Initialization owns a fresh namespace; remove that stub
-                        # before registering the actual MV under the same name.
-                        connection.execute(f'DROP TABLE IF EXISTS {target}')
-                    finally:
-                        connection.phase = phase
-                        checked = time.monotonic() - started
-                        if preflight_s is not None:
-                            preflight_s[name] = checked
-                    verdict = json.loads(raw)
-                    required = {'eligible','source_tables','refresh_type_name','compile_refresh_type_name','reason'}
-                    if (not required <= verdict.keys() or not isinstance(verdict.get('eligible'),bool)
-                            or not isinstance(verdict.get('source_tables'),list)):
-                        raise ValueError('incomplete incremental eligibility verdict for '+name)
-                    static = not verdict['source_tables'] and verdict['compile_refresh_type_name'] not in ('COMPILE_FAILED','UNKNOWN','',None)
-                    if not verdict['eligible'] and not static:
-                        raise ValueError(f"{name} is not incrementalizable: {verdict['refresh_type_name']} ({verdict['reason']})")
-                    previous = {'preflight':verdict,'classification':'incremental' if verdict['eligible'] else 'static'}
                 if connection.engine == 'databricks-enzyme':
                     clause = ' REFRESH POLICY '+policy
                 elif connection.engine == 'spark-openivm' and previous.get('classification') == 'incremental':
@@ -441,19 +419,39 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
                 # Keep identity so maintained consumers see source changes.
                 connection.execute(f'INSERT OVERWRITE {target} {query}')
             classification = 'full'
-        ended = time.monotonic()
-        if checked and preflight_windows is not None:
-            preflight_windows.append((started, started + checked, ended))
-        return ended - started - checked, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
+        return time.monotonic() - started, {**previous,'kind':'materialized_view' if maintained else 'table', 'classification':classification}
+
+    def check_model(connection, name):
+        connection.model_id = name
+        started = time.monotonic()
+        phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
+        try:
+            # The pinned EXPLAIN registers an empty cold-DAG table, which the
+            # checks of the models that read this one resolve.
+            raw = connection.execute(f'EXPLAIN CREATE MATERIALIZED VIEW {identifier(name)} AS {model_queries[name]}')[0][0]
+        finally:
+            connection.phase = phase
+            if preflight_s is not None:
+                preflight_s[name] = time.monotonic() - started
+        verdict = json.loads(raw)
+        required = {'eligible','source_tables','refresh_type_name','compile_refresh_type_name','reason'}
+        if (not required <= verdict.keys() or not isinstance(verdict.get('eligible'),bool)
+                or not isinstance(verdict.get('source_tables'),list)):
+            raise ValueError('incomplete incremental eligibility verdict for '+name)
+        static = not verdict['source_tables'] and verdict['compile_refresh_type_name'] not in ('COMPILE_FAILED','UNKNOWN','',None)
+        if not verdict['eligible'] and not static:
+            raise ValueError(f"{name} is not incrementalizable: {verdict['refresh_type_name']} ({verdict['reason']})")
+        return {'preflight':verdict,'classification':'incremental' if verdict['eligible'] else 'static'}
 
     def publish(name, built):
         durations[name], materializations[name] = built
 
-    if threads == 1 and graph is None:
-        for name in model_queries:
-            publish(name, build_model(connection, name))
-    else:
-        # The coordinator publishes a model before its dependants start.
+    def run(step, record, order):
+        if threads == 1 and graph is None:
+            for name in model_queries:
+                record(name, step(connection, name))
+            return
+        # The coordinator records a model before its dependants start.
         from services.databricks_openivm import run_graph
         workers, sessions = threading.local(), []
 
@@ -461,15 +459,38 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
             if not hasattr(workers, 'session'):
                 workers.session = connection.worker()
                 sessions.append(workers.session)
-            return build_model(workers.session, name)
+            return step(workers.session, name)
         try:
-            if graph is None:
-                graph = model_graph(model_queries, connection.namespace)
-            run_graph(graph, threads, run_model, publish)
+            run_graph(order(), threads, run_model, record)
         finally:
             with ExitStack() as closing:
                 for session in sessions:
                     closing.callback(session.close)
+
+    if (initial and not reference and fallback_policy == 'strict'
+            and connection.engine in ('spark-openivm','fabric-openivm-jvm-35')):
+        # Check every model before the first one is built. A check that shares
+        # the workers with the builds delays them, and that wait cannot be
+        # taken out of the maintenance time afterwards.
+        checking = time.monotonic()
+        try:
+            run(check_model, materializations.__setitem__, lambda: model_graph(model_queries, connection.namespace))
+        finally:
+            phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
+            try:
+                # Initialization owns a fresh namespace; remove the stubs before
+                # registering the actual MVs under the same names.
+                for name in model_queries:
+                    dropping = time.monotonic()
+                    connection.execute(f'DROP TABLE IF EXISTS {identifier(name)}')
+                    if preflight_s is not None and name in preflight_s:
+                        preflight_s[name] += time.monotonic() - dropping
+            finally:
+                connection.phase = phase
+                checked = time.monotonic()
+                if preflight_windows is not None:
+                    preflight_windows.append((checking, checked, checked))
+    run(build_model, publish, lambda: graph if graph is not None else model_graph(model_queries, connection.namespace))
     connection.model_id = None
     return {name:durations[name] for name in model_queries}
 
