@@ -30,7 +30,8 @@
       "openivm_profile_refresh": true,
       "openivm_running_windows": true,
       "openivm_grouped_windows": true,
-      "openivm_compile_cache": true
+      "openivm_compile_cache": true,
+      "extended_spark_profile": true
     },
     "spark_tunables": {
       "shuffle_partitions": 256,
