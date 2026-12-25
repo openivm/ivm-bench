@@ -6,7 +6,7 @@ WITH latest_version AS (
     reported_units,
     allocated_units,
     effective_start,
-    ROW_NUMBER() OVER (PARTITION BY engagement_path ORDER BY effective_start DESC, _source_row_id DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY engagement_path ORDER BY effective_start DESC, _source_row_id DESC, customer_path DESC, relationship_type DESC, reported_units DESC, allocated_units DESC) AS rn
   FROM ext_engagement_capacity_history
   WHERE
     is_current = TRUE AND region_partition = '__REGION__'

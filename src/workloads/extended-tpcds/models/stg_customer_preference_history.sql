@@ -5,7 +5,7 @@ WITH latest_version AS (
     preference_type,
     ingestion_time,
     effective_start,
-    ROW_NUMBER() OVER (PARTITION BY customer_path ORDER BY effective_start DESC, _source_row_id DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY customer_path ORDER BY effective_start DESC, _source_row_id DESC, preference_sku DESC, preference_type DESC, ingestion_time DESC) AS rn
   FROM ext_customer_preference_history
   WHERE
     is_current = TRUE AND region_partition = '__REGION__'

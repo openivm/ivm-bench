@@ -6,7 +6,7 @@ WITH latest_engagement_health AS (
     SELECT
       ihd.engagement_path AS engagement_path,
       ihd.activity_mode,
-      ROW_NUMBER() OVER (PARTITION BY ihd.engagement_path ORDER BY ihd.effective_start DESC) AS rn
+      ROW_NUMBER() OVER (PARTITION BY ihd.engagement_path ORDER BY ihd.effective_start DESC, ihd.activity_mode DESC) AS rn
     FROM stg_engagement_activity_history AS ihd
     INNER JOIN int_target_engagements AS ti
       ON ihd.engagement_path = ti.engagement_path
@@ -21,7 +21,7 @@ WITH latest_engagement_health AS (
     SELECT
       ihd.engagement_path AS engagement_path,
       ihd.service_role,
-      ROW_NUMBER() OVER (PARTITION BY ihd.engagement_path ORDER BY ihd.effective_start DESC) AS rn
+      ROW_NUMBER() OVER (PARTITION BY ihd.engagement_path ORDER BY ihd.effective_start DESC, ihd.service_role DESC) AS rn
     FROM stg_engagement_service_history AS ihd
     INNER JOIN int_target_engagements AS ti
       ON ihd.engagement_path = ti.engagement_path

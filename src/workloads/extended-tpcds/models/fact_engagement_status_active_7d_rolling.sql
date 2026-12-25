@@ -1,6 +1,6 @@
 SELECT
   TRY_CAST(ROW_NUMBER() OVER (
-    ORDER BY a.report_as_of_date NULLS FIRST, a.household_key NULLS FIRST, a.product_version_key NULLS FIRST, a.product_tier_key NULLS FIRST, a.preference_key NULLS FIRST, a.service_role NULLS FIRST, a.reported_platform NULLS FIRST, a.policy_type NULLS FIRST
+    ORDER BY a.report_as_of_date NULLS FIRST, a.household_key NULLS FIRST, a.product_version_key NULLS FIRST, a.product_tier_key NULLS FIRST, a.preference_key NULLS FIRST, a.service_role NULLS FIRST, a.reported_platform NULLS FIRST, a.policy_type NULLS FIRST, m.parent_capacity_sum NULLS FIRST, m.parent_limit_sum NULLS FIRST
   ) AS INT) AS primary_key,
   a.report_as_of_date,
   a.household_key,

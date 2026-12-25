@@ -37,7 +37,7 @@ WITH normalized AS (
 ), final AS (
   SELECT
     TRY_CAST(ROW_NUMBER() OVER (
-      ORDER BY is_default DESC, preference_type NULLS FIRST, preference_sku NULLS FIRST
+      ORDER BY is_default DESC, preference_type NULLS FIRST, preference_sku NULLS FIRST, preference_name NULLS FIRST
     ) AS INT) AS preference_key,
     preference_name,
     preference_type,

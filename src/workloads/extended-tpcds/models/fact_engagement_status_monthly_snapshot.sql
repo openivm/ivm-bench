@@ -13,7 +13,7 @@ WITH latest AS (
     engagement_path,
     effective_units,
     dim_date_key,
-    ROW_NUMBER() OVER (PARTITION BY engagement_path, dim_date_key ORDER BY event_time DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY engagement_path, dim_date_key ORDER BY event_time DESC, household_key DESC, account_offer_key DESC, account_usage_key DESC, platform_key DESC, preference_key DESC, product_tier_key DESC, product_version_key DESC, engagement_type_key DESC, mode_key DESC, effective_units DESC) AS rn
   FROM (
     SELECT
       event_time,
