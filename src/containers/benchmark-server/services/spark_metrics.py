@@ -230,6 +230,8 @@ def parse_app_events(files: List[str]) -> Dict[str, Any]:
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(ev, dict):
+                    continue
                 etype = ev.get("Event", "")
 
                 if etype.endswith("SparkListenerSQLExecutionStart"):
@@ -960,6 +962,8 @@ def _write_extended_profile(processed_dir, engine, events_root, executions, time
                         try:
                             event = json.loads(line)
                         except json.JSONDecodeError:
+                            continue
+                        if not isinstance(event, dict):
                             continue
                         kind = event.get("Event", "").rsplit(".", 1)[-1]
                         if kind in fields:
