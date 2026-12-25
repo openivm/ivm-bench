@@ -426,8 +426,6 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
         started = time.monotonic()
         phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
         try:
-            # The pinned EXPLAIN registers an empty cold-DAG table, which the
-            # checks of the models that read this one resolve.
             raw = connection.execute(f'EXPLAIN CREATE MATERIALIZED VIEW {identifier(name)} AS {model_queries[name]}')[0][0]
         finally:
             connection.phase = phase
@@ -446,10 +444,16 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
     def publish(name, built):
         durations[name], materializations[name] = built
 
-    def run(step, record, order):
+    def run(step, record, order, settings=()):
         if threads == 1 and graph is None:
-            for name in model_queries:
-                record(name, step(connection, name))
+            for setting in settings:
+                connection.execute(f'SET {setting}=true')
+            try:
+                for name in model_queries:
+                    record(name, step(connection, name))
+            finally:
+                for setting in settings:
+                    connection.execute(f'SET {setting}=false')
             return
         # The coordinator records a model before its dependants start.
         from services.databricks_openivm import run_graph
@@ -459,6 +463,8 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
             if not hasattr(workers, 'session'):
                 workers.session = connection.worker()
                 sessions.append(workers.session)
+                for setting in settings:
+                    workers.session.execute(f'SET {setting}=true')
             return step(workers.session, name)
         try:
             run_graph(order(), threads, run_model, record)
@@ -473,10 +479,14 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
         # the workers with the builds delays them, and that wait cannot be
         # taken out of the maintenance time afterwards.
         checking = time.monotonic()
+        phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
         try:
-            run(check_model, materializations.__setitem__, lambda: model_graph(model_queries, connection.namespace))
+            # With stand-ins on, EXPLAIN registers an empty table under the
+            # model's name, which the checks of the models that read it resolve.
+            # An engine that always registers one ignores the setting.
+            run(check_model, materializations.__setitem__, lambda: model_graph(model_queries, connection.namespace),
+                settings=('spark.openivm.explain.standIns',))
         finally:
-            phase, connection.phase = getattr(connection,'phase','setup'), 'eligibility_preflight'
             try:
                 # Initialization owns a fresh namespace; remove the stubs before
                 # registering the actual MVs under the same names.

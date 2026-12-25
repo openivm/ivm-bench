@@ -145,15 +145,20 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                     if not eligible and sources:
                         with self.assertRaisesRegex(ValueError,'not incrementalizable'):
                             module.build(c,{'m':'SELECT 1'},state,initial=True,fallback_policy='strict')
-                        self.assertEqual(c.execute.call_count,2)
-                        self.assertTrue(c.execute.call_args.args[0].startswith('DROP TABLE IF EXISTS'))
+                        self.assertEqual([call.args[0].split('=')[0] for call in c.execute.call_args_list],
+                                         ['SET spark.openivm.explain.standIns','EXPLAIN CREATE MATERIALIZED VIEW `m` AS SELECT 1',
+                                          'SET spark.openivm.explain.standIns','DROP TABLE IF EXISTS `m`'])
                     else:
                         module.build(c,{'m':'SELECT 1'},state,initial=True,fallback_policy='strict')
-                        self.assertTrue(c.execute.call_args_list[0].args[0].startswith('EXPLAIN CREATE MATERIALIZED VIEW'))
-                        self.assertTrue(c.execute.call_args_list[1].args[0].startswith('DROP TABLE IF EXISTS'))
-                        self.assertTrue(c.execute.call_args_list[2].args[0].startswith('CREATE MATERIALIZED VIEW'))
+                        # The check runs with stand-ins on, which only that pass may see.
+                        sql=[call.args[0] for call in c.execute.call_args_list]
+                        self.assertEqual(sql[0],'SET spark.openivm.explain.standIns=true')
+                        self.assertTrue(sql[1].startswith('EXPLAIN CREATE MATERIALIZED VIEW'))
+                        self.assertEqual(sql[2],'SET spark.openivm.explain.standIns=false')
+                        self.assertTrue(sql[3].startswith('DROP TABLE IF EXISTS'))
+                        self.assertTrue(sql[4].startswith('CREATE MATERIALIZED VIEW'))
                         strict_policy = engine == 'spark-openivm' and eligible
-                        self.assertEqual('REFRESH POLICY INCREMENTAL STRICT' in c.execute.call_args_list[2].args[0], strict_policy)
+                        self.assertEqual('REFRESH POLICY INCREMENTAL STRICT' in sql[4], strict_policy)
                         expected='incremental' if eligible else 'static'
                         self.assertEqual(state['materializations']['m']['classification'],expected)
                         module.build(c,{'m':'SELECT 1'},state,fallback_policy='strict')
@@ -169,12 +174,13 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                 phases=[]
                 def execute(sql):
                     phases.append((sql.split()[0],c.phase))
-                    time.sleep(0.05 if sql.startswith(('EXPLAIN','DROP')) else 0.01)
+                    time.sleep(0.05 if sql.startswith(('EXPLAIN','DROP')) else 0 if sql.startswith('SET') else 0.01)
                     return [[json.dumps(verdict)]]
                 c.execute.side_effect=execute
                 state,preflight={},{}
                 durations=module.build(c,{'m':'SELECT 1'},state,initial=True,fallback_policy='strict',preflight_s=preflight)
-                self.assertEqual(phases,[('EXPLAIN','eligibility_preflight'),('DROP','eligibility_preflight'),('CREATE','maintenance')])
+                self.assertEqual(phases,[('SET','eligibility_preflight'),('EXPLAIN','eligibility_preflight'),('SET','eligibility_preflight'),
+                                         ('DROP','eligibility_preflight'),('CREATE','maintenance')])
                 self.assertEqual(c.phase,'maintenance')
                 self.assertGreaterEqual(preflight['m'],0.1)
                 self.assertLess(durations['m'],0.05)
@@ -188,6 +194,9 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
         c=Mock(engine='spark-openivm',namespace='cat.xt',phase='maintenance')
         statements=[]
         def execute(sql):
+            if sql.startswith('SET'):
+                self.assertEqual(c.phase,'eligibility_preflight')
+                return []
             statements.append((sql.split()[0],sql.split('`')[1],c.phase))
             time.sleep(0.02)
             return [[json.dumps(verdict)]]
