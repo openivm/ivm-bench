@@ -41,8 +41,8 @@ five event feeds and never touches histories, the registry or static sources.
 
 `source_apply_s` and `source_guard_s` report source replay and integrity checks
 separately. `eligibility_preflight_s` reports the strict eligibility check that
-Spark OpenIVM and Fabric OpenIVM run before each initial creation, and the
-removal of its stub. `classification_probe_s` reports DuckDB OpenIVM asking how
+Spark OpenIVM and Fabric OpenIVM run on every model before the first initial
+creation, and the removal of the stubs. `classification_probe_s` reports DuckDB OpenIVM asking how
 each new view was classified. Row counts and validation are excluded.
 
 **Cross-engine validation.** Same-engine validation compares incremental output
@@ -581,10 +581,12 @@ capped at eight. Both images build the same Livy patch: only `IVM_DS_PARALLEL`
 SQL uses its eight-thread pool, with separate Spark SQL sessions on one driver
 and one catalog. Source replay, observers and validation stay serial. A model is
 released only after its parents commit; on failure, active workers drain and the
-checkpoint stays dirty. Strict eligibility checks can overlap:
-`eligibility_preflight_s` excludes only wall time spent checking without any
-model maintenance in flight, not the sum of the individual checks. Fabric stays
-serial (`model_concurrency: 1`).
+checkpoint stays dirty. Strict eligibility checks run on the same pool, all of
+them before the first model is built: a check that shared the workers with the
+builds would delay them, and that wait could not be taken out of the
+maintenance time afterwards. `eligibility_preflight_s` is the wall time of that
+pass, not the sum of the individual checks. Fabric stays serial
+(`model_concurrency: 1`).
 
 **Databricks.** Both Databricks engines release a model once the models it reads
 have committed and run ready models on `databricks_dbt_threads` workers (8
