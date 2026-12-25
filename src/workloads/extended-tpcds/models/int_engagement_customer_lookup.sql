@@ -6,7 +6,7 @@ WITH infra AS (
     SELECT
       iid.engagement_path AS engagement_path,
       iid.customer_path AS customer_path,
-      ROW_NUMBER() OVER (PARTITION BY iid.engagement_path ORDER BY iid.effective_start DESC) AS rn
+      ROW_NUMBER() OVER (PARTITION BY iid.engagement_path ORDER BY iid.effective_start DESC, iid.customer_path DESC) AS rn
     FROM stg_engagement_capacity_history AS iid
     WHERE
       iid.relationship_type = 'purchase'
@@ -19,7 +19,7 @@ WITH infra AS (
     customer_path,
     ROW_NUMBER() OVER (
       PARTITION BY engagement_path
-      ORDER BY CASE WHEN customer_path <> LOWER('NOT APPLICABLE') THEN 0 ELSE 1 END NULLS FIRST, receipt_time DESC
+      ORDER BY CASE WHEN customer_path <> LOWER('NOT APPLICABLE') THEN 0 ELSE 1 END NULLS FIRST, receipt_time DESC, customer_path DESC
     ) AS rn
   FROM int_engagement_receipt_latest
 ), final AS (

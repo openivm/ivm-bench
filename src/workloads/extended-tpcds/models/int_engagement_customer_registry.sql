@@ -17,7 +17,7 @@ FROM (
     lim.engagement_path,
     lim.customer_path,
     mac.registry_key AS customer_registry_key,
-    ROW_NUMBER() OVER (PARTITION BY lim.engagement_path ORDER BY mac.registry_key DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY lim.engagement_path ORDER BY mac.registry_key DESC, lim.customer_path DESC) AS rn
   FROM latest_engagement_customer AS lim
   LEFT JOIN stg_entity_registry AS mac
     ON mac.rn = 1 AND mac.entity_path = lim.customer_path

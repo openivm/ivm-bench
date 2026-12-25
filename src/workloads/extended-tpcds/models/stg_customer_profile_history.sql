@@ -12,7 +12,7 @@ WITH latest_version AS (
     web_active,
     ingestion_time,
     effective_start,
-    ROW_NUMBER() OVER (PARTITION BY customer_path ORDER BY effective_start DESC, _source_row_id DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY customer_path ORDER BY effective_start DESC, _source_row_id DESC, platform_name DESC, reported_platform DESC, parent_capacity DESC, parent_limit DESC, customer_segment DESC, customer_segment_detail DESC, store_active DESC, catalog_active DESC, web_active DESC, ingestion_time DESC) AS rn
   FROM ext_customer_profile_history
   WHERE
     is_current = TRUE AND region_partition = '__REGION__'

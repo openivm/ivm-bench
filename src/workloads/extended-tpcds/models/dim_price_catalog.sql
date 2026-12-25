@@ -85,7 +85,7 @@ WITH distinct_usage_meters AS (
   FROM stg_price_catalog
 )
 SELECT
-  TRY_CAST(ROW_NUMBER() OVER (ORDER BY is_unmapped DESC, price_catalog_id NULLS FIRST) AS INT) AS price_catalog_key,
+  TRY_CAST(ROW_NUMBER() OVER (ORDER BY is_unmapped DESC, price_catalog_id NULLS FIRST, catalog_service_category_name_service_level_1 NULLS FIRST, catalog_service_name_service_level_2 NULLS FIRST, catalog_product_category_name_service_level_3 NULLS FIRST, catalog_product_name_service_level_4 NULLS FIRST, catalog_sku_name_service_level_5 NULLS FIRST, catalog_database_engine NULLS FIRST, catalog_billable_resource_category NULLS FIRST, catalog_subservice_name NULLS FIRST, catalog_sql_tier_name NULLS FIRST, catalog_size NULLS FIRST, catalog_type NULLS FIRST, catalog_license_type NULLS FIRST, catalog_price NULLS FIRST, catalog_currency NULLS FIRST, catalog_unit_of_measure NULLS FIRST, catalog_consumption_multiplier NULLS FIRST, catalog_availability_region NULLS FIRST, catalog_average_revenue_per_unit NULLS FIRST, catalog_description NULLS FIRST) AS INT) AS price_catalog_key,
   price_catalog_id,
   catalog_service_category_name_service_level_1,
   catalog_service_name_service_level_2,

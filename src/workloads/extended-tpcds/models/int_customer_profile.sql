@@ -18,7 +18,7 @@ WITH latest_customer_infrastructure AS (
       mod.customer_segment_detail,
       ROW_NUMBER() OVER (
         PARTITION BY mod.customer_path
-        ORDER BY mod.ingestion_time DESC, mod.effective_start DESC
+        ORDER BY mod.ingestion_time DESC, mod.effective_start DESC, mod.platform_name DESC, mod.reported_platform DESC, mod.parent_capacity DESC, mod.parent_limit DESC, mod.customer_segment DESC, mod.customer_segment_detail DESC
       ) AS rn
     FROM stg_customer_profile_history AS mod
   ) AS ranked
@@ -36,7 +36,7 @@ WITH latest_customer_infrastructure AS (
       mid.preference_type,
       ROW_NUMBER() OVER (
         PARTITION BY mid.customer_path
-        ORDER BY mid.ingestion_time DESC, mid.effective_start DESC
+        ORDER BY mid.ingestion_time DESC, mid.effective_start DESC, mid.preference_sku DESC, mid.preference_type DESC
       ) AS rn
     FROM stg_customer_preference_history AS mid
   ) AS ranked

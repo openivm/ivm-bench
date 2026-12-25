@@ -7,7 +7,7 @@ FROM (
     ivd.engagement_path AS engagement_path_norm,
     ivd.product_version,
     ivd.product_tier,
-    ROW_NUMBER() OVER (PARTITION BY ivd.engagement_path ORDER BY ivd.effective_start DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY ivd.engagement_path ORDER BY ivd.effective_start DESC, ivd.product_version DESC, ivd.product_tier DESC) AS rn
   FROM stg_engagement_product_history AS ivd
 ) AS ranked
 WHERE

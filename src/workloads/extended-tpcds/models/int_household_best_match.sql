@@ -39,7 +39,7 @@ WITH exact_best AS (
       household_id,
       ROW_NUMBER() OVER (
         PARTITION BY loyalty_household_id
-        ORDER BY effective_start DESC, ingestion_time DESC
+        ORDER BY effective_start DESC, ingestion_time DESC, household_id DESC
       ) AS rn
     FROM stg_account_profile
   ) AS t

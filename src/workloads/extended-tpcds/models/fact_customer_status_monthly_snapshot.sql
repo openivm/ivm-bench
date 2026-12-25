@@ -12,7 +12,7 @@ WITH latest AS (
     web_active,
     parent_capacity,
     dim_date_key,
-    ROW_NUMBER() OVER (PARTITION BY customer_path, dim_date_key ORDER BY event_time DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY customer_path, dim_date_key ORDER BY event_time DESC, household_key DESC, account_offer_key DESC, account_usage_key DESC, platform_key DESC, preference_key DESC, store_active DESC, catalog_active DESC, web_active DESC, parent_capacity DESC) AS rn
   FROM (
     SELECT
       event_time,

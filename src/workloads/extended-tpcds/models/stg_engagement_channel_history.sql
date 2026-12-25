@@ -6,7 +6,7 @@ WITH latest_version AS (
     web_eligibility,
     ingestion_time,
     effective_start,
-    ROW_NUMBER() OVER (PARTITION BY assessment_key ORDER BY effective_start DESC, _source_row_id DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY assessment_key ORDER BY effective_start DESC, _source_row_id DESC, store_eligibility DESC, catalog_eligibility DESC, web_eligibility DESC, ingestion_time DESC) AS rn
   FROM ext_engagement_channel_history
   WHERE
     is_current = TRUE AND region_partition = '__REGION__'
