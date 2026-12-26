@@ -43,6 +43,35 @@ def get_stats() -> dict | None:
     return _api_request("GET", f"/v0/pipelines/{FELDERA_PIPELINE_NAME}/stats")
 
 
+class PipelineFailed(RuntimeError):
+    """The pipeline manager confirmed a terminal deployment failure."""
+
+
+def deployment_failure(pipeline: dict) -> str | None:
+    # A clean Stopped is normal between /start and provisioning.
+    status = pipeline.get("deployment_status") or pipeline.get("deployment_resources_status")
+    error = pipeline.get("deployment_error")
+    if status == "Failed" or (status in ("Stopping", "Stopped") and error):
+        message = error.get("message") if isinstance(error, dict) else error
+        return f"Feldera pipeline {status}: {str(message or error or 'deployment failed')[:1000]}"
+    return None
+
+
+def _check_deployment() -> None:
+    pipeline = _api_request("GET", f"/v0/pipelines/{FELDERA_PIPELINE_NAME}?selector=status")
+    if isinstance(pipeline, dict):
+        failure = deployment_failure(pipeline)
+        if failure:
+            raise PipelineFailed(failure)
+
+
+def _poll_stats() -> dict | None:
+    stats = get_stats()
+    if not stats:
+        _check_deployment()
+    return stats
+
+
 # ─── Pipeline control ─────────────────────────────────────────────────────────
 
 
@@ -54,7 +83,7 @@ def pause_pipeline() -> bool:
         # Wait for paused state confirmation
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            stats = get_stats()
+            stats = _poll_stats()
             if stats:
                 state = stats.get("global_metrics", {}).get("state", "")
                 if state == "Paused":
@@ -63,6 +92,7 @@ def pause_pipeline() -> bool:
             time.sleep(0.1)
         logger.error("Timeout waiting for pipeline to reach Paused state")
         return False
+    _check_deployment()
     return False
 
 
@@ -74,7 +104,7 @@ def resume_pipeline() -> bool:
         # Wait for running state confirmation
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            stats = get_stats()
+            stats = _poll_stats()
             if stats:
                 state = stats.get("global_metrics", {}).get("state", "")
                 if state == "Running":
@@ -83,6 +113,7 @@ def resume_pipeline() -> bool:
             time.sleep(0.1)
         logger.error("Timeout waiting for pipeline to reach Running state")
         return False
+    _check_deployment()
     return False
 
 
@@ -127,7 +158,7 @@ def poll_output_completion(poll_interval: float | None = None) -> tuple[bool, fl
     per_table_times: dict[str, float] = {}
 
     # Capture baseline steps to detect when new work begins
-    baseline_stats = get_stats()
+    baseline_stats = _poll_stats()
     baseline_steps = 0
     if baseline_stats:
         baseline_steps = baseline_stats.get("global_metrics", {}).get(
@@ -148,7 +179,7 @@ def poll_output_completion(poll_interval: float | None = None) -> tuple[bool, fl
     last_change_t = time.monotonic()
 
     while time.monotonic() < deadline:
-        stats = get_stats()
+        stats = _poll_stats()
         if not stats:
             time.sleep(interval)
             continue
@@ -309,14 +340,14 @@ def wait_for_pipeline_complete() -> tuple[bool, dict]:
     deadline = time.monotonic() + FELDERA_POLL_TIMEOUT_S
 
     while time.monotonic() < deadline:
-        stats = get_stats()
+        stats = _poll_stats()
         if stats:
             gm = stats.get("global_metrics", {})
             if gm.get("pipeline_complete", False):
                 return True, stats
         time.sleep(FELDERA_POLL_INTERVAL_S)
 
-    return False, get_stats() or {}
+    return False, _poll_stats() or {}
 
 
 # ─── Legacy helpers (kept for compatibility) ──────────────────────────────────
