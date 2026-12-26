@@ -1,0 +1,46 @@
+{
+  "baseline": {
+    "scale_factor": 100,
+    "schedule": "serial",
+    "parallel": false,
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "batch_2_days": 0,
+    "batch_2_update_pct": "0",
+    "batch_2_delete_pct": "0",
+    "batch_3_update_pct": "0",
+    "batch_3_delete_pct": "0",
+    "feature_flags": {
+      "allow_engine_failures": false,
+      "openivm_validate": true,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true,
+      "extended_spark_profile": true,
+      "storage_metrics": true,
+      "spark_metrics_capture": false,
+      "preserve_raw": true,
+      "compiler_bench": false,
+      "cost_model_bench": false
+    },
+    "spark_tunables": {
+      "dbt_threads": 4
+    }
+  },
+  "experiments": [
+    {
+      "label": "Standard TPC-DI SF100: insertion 100/1/0.01, spark and validated spark-openivm",
+      "workload": "standard",
+      "engines": [
+        "spark",
+        "spark-openivm"
+      ],
+      "spark_tunables": {
+        "refresh_adaptive_broadcast": true
+      }
+    }
+  ]
+}
