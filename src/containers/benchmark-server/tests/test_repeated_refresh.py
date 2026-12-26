@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -74,6 +75,11 @@ class RepeatedRefreshTest(unittest.TestCase):
             self.assertEqual(experiment.databricks_refresh_policy, "FULL")
             self.assertEqual(experiment.schedule, "serial")
         self.assertEqual(inputs[0].to_compose_env()["REFRESH_RATES"], "1,5")
+        retry = preset.with_name("sf100-extended-tpcdi-compounded-5.json")
+        self.assertEqual(
+            parse_experiments_json(retry.read_text()),
+            [replace(inputs[1], engines=["materialize-emulator"], refresh_rates=("5",))],
+        )
         for invalid in ([2, 5, 6], [1, 5, 5], [1, True, 5], [1, "NaN"]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 ExperimentInputs(repeated_refresh=True, refresh_count=1, refresh_rates=invalid)

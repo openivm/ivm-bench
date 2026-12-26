@@ -74,6 +74,10 @@ same 113,005,450 source rows. It ends with 137,888,137 and 299,837,115 rows,
 respectively. Select a single engine with `experiments_engines`. The
 Databricks entry uses the FULL policy.
 
+To repeat only the 5% series, use the [5% preset](../src/containers/benchmark-server/experiments/sf100-extended-tpcdi-compounded-5.json).
+It defaults to Materialize and starts from the same initial load. It skips
+both generation and execution of the 1% refreshes.
+
 The original stream of 53 incremental days and historical events cannot
 supply all the inserts. The generator uses completed cash purchases as
 templates for new trades, each with a fresh ID, a holding and a cash debit.
