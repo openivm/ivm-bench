@@ -31,9 +31,14 @@ class BatchProfile:
 
     def _rows(self):
         if self.engine == 'duckdb-openivm':
-            return self.connection.execute(load_sql(
-                'duckdb-openivm','inline','dbt_server/services_openivm_profile/profile_rows',
-                exported_columns=f'{self.batch_num} AS exported_after_batch')).rows
+            # OpenIVM keeps its own tables in the local database, not in DuckLake.
+            self.connection.execute('USE openivm')
+            try:
+                return self.connection.execute(load_sql(
+                    'duckdb-openivm','inline','dbt_server/services_openivm_profile/profile_rows',
+                    exported_columns=f'{self.batch_num} AS exported_after_batch')).rows
+            finally:
+                self.connection.execute('USE ducklake')
         rows = self.connection.execute('SHOW OPENIVM REFRESH PROFILE')
         if len(rows) in (1000, 100000) or len(rows) > 100000:
             raise RuntimeError('refresh profile reached a Livy row limit; refusing a truncated export')

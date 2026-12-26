@@ -43,6 +43,7 @@ class BatchProfileTest(unittest.TestCase):
         import duckdb
         from sql_catalog import load_sql
         with duckdb.connect() as db:
+            db.execute("ATTACH ':memory:' AS ducklake; ATTACH ':memory:' AS openivm; USE openivm")
             db.execute('CREATE TABLE openivm_views(view_name VARCHAR, view_sql_name VARCHAR)')
             db.execute("INSERT INTO openivm_views VALUES ('internal_m', 'm'), ('internal_other', 'other')")
             db.execute('CREATE TABLE openivm_refresh_profile(refresh_id VARCHAR, view_name VARCHAR, '
@@ -60,6 +61,8 @@ class BatchProfileTest(unittest.TestCase):
             self.assertEqual(data['status'],'ok')
             exported=list(csv.DictReader(io.StringIO(data['csv']['profile'])))
             self.assertEqual([(r['view_name'],r['refresh_id']) for r in exported],[('m','create')])
+            self.assertEqual(db.execute('SELECT current_database()').fetchone(),('ducklake',))
+            db.execute('USE openivm')
             summary=db.execute(load_sql('duckdb-openivm','inline',
                 'dbt_server/services_openivm_profile/profile_by_view_step',exported_columns='1 AS exported_after_batch')).fetchall()
             self.assertEqual({row[1] for row in summary},{'m','other'})

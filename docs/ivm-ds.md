@@ -601,6 +601,11 @@ between batches fail the attempt. Serverless pipeline workers cannot be equated
 to warehouse size, so this compares two product execution paths, not equal
 cores. CI serializes Databricks runs against the shared SQL warehouse.
 
+**DuckDB and DuckDB OpenIVM** keep sources and models in DuckLake, set up as for
+TPC-DI: a SQLite catalog, Parquet data files and no inlined rows. OpenIVM keeps its
+own metadata in a local DuckDB file and publishes views through DuckLake snapshots.
+Results recorded before this change used native DuckDB tables and are not comparable.
+
 **Materialize and RisingWave** create native source tables once and maintain
 native materialized views; there is no model-table fallback. Initial Materialize
 ingestion uses bounded COPY chunks; RisingWave uses bounded INSERT groups.

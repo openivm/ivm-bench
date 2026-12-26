@@ -2,7 +2,7 @@
   "_design_notes": [
     "IVM-DS mixed-DML acceptance run: both engines replay the same row images.",
     "All 96 models are observable and checked after every batch. Refresh errors and correctness failures fail the experiment.",
-    "Native DuckDB storage is used for both engines. Per-relation storage accounting is not yet supported for this workload."
+    "Both engines keep sources and models in DuckLake, as TPC-DI does."
   ],
   "experiments": [
     {

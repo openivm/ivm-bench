@@ -318,7 +318,7 @@ class CoverageCliTest(unittest.TestCase):
                 "a": {"status": "ok", "rows_added": 3, "rows_removed": 0, "files_added": 1, "files_removed": 0},
                 "b": {"status": "error:RuntimeError: x"}}},
         }
-        for engine, storage in (("spark", "delta"), ("duckdb", "duckdb_native")):
+        for engine, storage in (("spark", "delta"), ("duckdb", "ducklake")):
             for batch in experiment["engines"][engine]["batches"][:2]:
                 result = {"source_storage": storage}
                 if engine == "spark":

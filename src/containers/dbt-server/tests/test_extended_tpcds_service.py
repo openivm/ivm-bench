@@ -39,15 +39,35 @@ class ExtendedStorageTests(unittest.TestCase):
              patch('services.extended_tpcds.context', return_value=(None, self.manifest, self.work)):
             return storage_metrics.collect_storage_metrics(engine, 1)
 
-    def test_native_file_is_counted_once_and_excludes_reference_data(self):
-        (self.work / 'state.duckdb').write_bytes(b'database')
-        (self.work / 'state.duckdb.wal').write_bytes(b'wal')
+    def test_ducklake_attributes_files_to_sources_and_outputs(self):
+        from services import storage_metrics
+        lake = self.work / 'lake'
         (self.work / 'reference.duckdb').write_bytes(b'unrelated')
-        snap = self.collect('duckdb')
-        self.assertEqual(snap['status'], 'ok')
-        self.assertEqual(snap['totals']['combined_bytes'], 11)
-        self.assertEqual(snap['totals']['total_bytes'], 11)
-        self.assertIsNone(snap['totals']['visible_output_bytes'])
+        for engine, catalog, prefix in (('duckdb', 'metadata.db', ''),
+                                        ('duckdb-openivm', 'openivm.ducklake', 'openivm_data_')):
+            with self.subTest(engine=engine):
+                rows, tables = [], []
+                for number, (table, size) in enumerate((('src', 7), ('xt_run', 2), (prefix + 'out', 5)), 1):
+                    path = lake / 'data' / 'main' / table
+                    path.mkdir(parents=True, exist_ok=True)
+                    (path / 'f.parquet').write_bytes(b'x' * size)
+                    tables.append((number, 'main', 'main/', 1, table, table + '/', 1))
+                    rows.append(('main', 'main/', 1, table, table + '/', 1, 'f.parquet', 1, None, None))
+                (lake / catalog).write_bytes(b'catalog')
+                connection = Mock()
+                connection.execute.side_effect = lambda sql: Mock(fetchall=Mock(return_value={
+                    'files': rows, 'tables': tables}.get(sql, [])))
+                queries = lambda *args: args[-1].rsplit('ducklake_', 1)[-1]
+                with patch.object(storage_metrics, 'load_sql', side_effect=queries), \
+                     patch.object(storage_metrics.sqlite3, 'connect', return_value=connection):
+                    snap = self.collect(engine)
+                self.assertEqual((snap['status'], snap['errors']), ('ok', []))
+                self.assertEqual(snap['totals']['source_bytes'], 9)
+                self.assertEqual(snap['totals']['visible_output_bytes'], 5)
+                self.assertEqual(snap['totals']['metadata_bytes'], 7)
+                for path in lake.rglob('*'):
+                    if path.is_file():
+                        path.unlink()
         (self.work / 'batch2.json').touch()
         with self.assertRaisesRegex(ValueError, 'earlier batch'):
             self.collect('duckdb')
@@ -133,6 +153,20 @@ class ExtendedServiceTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT date,count').fetchone(),(date(2002,12,31),5))
             c.close()
             session.close.assert_called_once()
+
+    def test_both_engines_keep_their_tables_in_ducklake(self):
+        for openivm, catalog in ((False, 'metadata.db'), (True, 'openivm.ducklake')):
+            with self.subTest(openivm=openivm), patch('services.extended_tpcds._DuckDBSession') as factory:
+                session = factory.return_value
+                session.execute.return_value = '[{"version":"v2.0.1"}]'
+                CliConnection('duckdb', '/work/lake/state.duckdb', openivm=openivm)
+                sql = [call.args[0] for call in session.execute.call_args_list]
+                attach = next(i for i, text in enumerate(sql) if text.startswith('ATTACH'))
+                self.assertIn(f"'ducklake:sqlite:/work/lake/{catalog}'", sql[attach])
+                self.assertIn("DATA_PATH '/work/lake/data'", sql[attach])
+                self.assertIn('data_inlining_row_limit 0', sql[attach])
+                self.assertEqual(sql[attach + 1], 'USE ducklake')
+                self.assertEqual('SET openivm_snapshot_publication=true' in sql[:attach], openivm)
 
     def test_failed_extension_load_closes_worker(self):
         with patch('services.extended_tpcds._DuckDBSession') as factory:

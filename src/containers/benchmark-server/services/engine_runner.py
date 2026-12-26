@@ -1149,7 +1149,7 @@ class EngineRunner:
             self._finish_cpu_measurement(batch_num)
             batch.extra.update({"workload":"extended-tpcds", "plan_id":data["plan_id"],
                                 "classification_counts":data["classification_counts"],
-                                "engine_result":data, "source_storage":data.get("source_storage", "duckdb_native")})
+                                "engine_result":data, "source_storage":data.get("source_storage", "ducklake")})
             for key in ("wall_window_start_ms", "wall_window_end_ms"):
                 if key in data:
                     batch.extra[key] = data[key]

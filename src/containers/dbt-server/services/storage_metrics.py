@@ -409,11 +409,12 @@ def _collect_feldera_helper_data(
     return items, totals, []
 
 
-def _ducklake_category(engine: str, schema: str, table: str) -> str:
+def _ducklake_category(engine: str, schema: str, table: str, sources: Set[str] = frozenset()) -> str:
     schema_lower = schema.lower()
     table_lower = table.lower()
     if (
-        schema_lower == "tpcdi"
+        table in sources
+        or schema_lower == "tpcdi"
         or table_lower == "audit"
         or table_lower.startswith(("batch1_", "staging_"))
     ):
@@ -435,6 +436,7 @@ def _collect_ducklake_storage(
     root: Path,
     *,
     deadline: Optional[float] = None,
+    sources: Set[str] = frozenset(),
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[str]]:
     """Use the DuckLake catalog to attribute physical files to relations."""
     deadline = deadline if deadline is not None else time.monotonic() + 90
@@ -494,7 +496,7 @@ def _collect_ducklake_storage(
                 table_dir,
                 str(schema),
                 str(table),
-                _ducklake_category(engine, str(schema), str(table)),
+                _ducklake_category(engine, str(schema), str(table), sources),
             )
         )
     table_directories.sort(key=lambda entry: len(entry[0].parts), reverse=True)
@@ -509,7 +511,7 @@ def _collect_ducklake_storage(
         if bytes_ <= 0:
             errors.append(f"cannot measure DuckLake inline table: {schema}.{table}")
             continue
-        category = _ducklake_category(engine, schema, table)
+        category = _ducklake_category(engine, schema, table, sources)
         aggregate = relation_totals.setdefault((schema, table, category), [0, 0])
         aggregate[0] += bytes_
         inline_catalog_bytes += bytes_
@@ -548,13 +550,13 @@ def _collect_ducklake_storage(
             errors.append(f"cannot stat DuckLake file {physical}: {exc}")
             continue
         mapped.add(physical)
-        category = _ducklake_category(engine, str(schema), str(table))
+        category = _ducklake_category(engine, str(schema), str(table), sources)
         key = (str(schema), str(table), category)
         aggregate = relation_totals.setdefault(key, [0, 0])
         aggregate[0] += int(size)
         aggregate[1] += 1
 
-    known_metadata = {catalog.resolve()}
+    known_metadata = {catalog.resolve(), Path(f"{catalog}-wal").resolve(), Path(f"{catalog}-shm").resolve()}
     main_db = root / ("openivm.duckdb" if engine == "duckdb-openivm" else "duckdb.duckdb")
     if main_db.is_file():
         known_metadata.add(main_db.resolve())
@@ -1208,18 +1210,9 @@ def _ivm_ds_storage(engine, batch_num, manifest, work_dir, deadline):
 
     if (work_dir / f"batch{batch_num + 1}.json").exists():
         raise ValueError("IVM-DS storage request is for an earlier batch")
-    if engine == "duckdb":
-        # A storage block may be shared across tables. Never label this file
-        # as output-only or attribute the same block to multiple relations.
-        db = work_dir / "state.duckdb"
-        wal = db.with_suffix(".duckdb.wal")
-        files = [db, wal] if wal.exists() else [db]
-        size = sum(path.stat().st_size for path in files)
-        totals = dict.fromkeys(totals)
-        totals.update(combined_bytes=size, total_bytes=size, file_count=len(files))
-        items.append(dict(engine=engine, name=db.name, category="combined", kind="native_database",
-                          path=str(db), bytes=size, file_count=len(files)))
-        scope = "Native database and WAL together. Sources and results share blocks."
+    if engine in DUCKLAKE_ENGINES:
+        add(_collect_ducklake_storage(engine, work_dir / "lake", deadline=deadline,
+                                      sources=sources | {"xt_run", "xt_applied_batch"}))
     elif engine == "feldera":
         for directory, category, expected in (("sources", "source", sources), ("outputs", "visible_output", outputs)):
             root = work_dir / directory
@@ -1253,9 +1246,7 @@ def _ivm_ds_storage(engine, batch_num, manifest, work_dir, deadline):
             add(collect(engine=engine, deadline=deadline, ivm_ds_schema=schema, sources=sources, outputs=outputs))
     else:
         return {"engine": engine, "batch_num": batch_num, "status": "unsupported"}
-    if not totals["total_bytes"] or (
-        engine != "duckdb" and not (totals["source_bytes"] and totals["visible_output_bytes"])
-    ):
+    if not (totals["total_bytes"] and totals["source_bytes"] and totals["visible_output_bytes"]):
         errors.append("IVM-DS storage snapshot is empty or incomplete")
     return {"engine": engine, "workload": "ivm-ds", "plan_id": plan, "batch_num": batch_num,
             "status": ("partial" if totals["total_bytes"] else "error") if errors else "ok",

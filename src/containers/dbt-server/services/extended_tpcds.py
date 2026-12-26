@@ -1,6 +1,7 @@
 """Extended TPC-DS engine batches over the shared immutable mutation plan.
 
-Both engines use the same DuckDB CLI build and native source storage. OpenIVM
+Both engines use the same DuckDB CLI build and keep sources and models in DuckLake,
+set up as TPC-DI sets it up. OpenIVM
 creates and refreshes materialized views; rejected CREATEs may use an explicit table
 fallback. No refresh failure or correctness mismatch is converted into a fallback.
 """
@@ -31,6 +32,11 @@ from extended_tpcds_workload.generate import quote
 _LOCK = threading.Lock()
 
 
+def lake_database(engine, work_dir):
+    """The engine's local database file; its DuckLake catalog and data sit beside it."""
+    return work_dir / "lake" / ("openivm.duckdb" if engine == "duckdb-openivm" else "duckdb.duckdb")
+
+
 class CliConnection:
     """Minimal DuckDB result/parameter interface over the existing CLI worker."""
     def __init__(self, binary, path, *, openivm=False, timeout_s=300, memory_limit=None, threads=None):
@@ -46,6 +52,8 @@ class CliConnection:
                                       engine='duckdb-openivm' if openivm else 'duckdb',
                                       capture_sql_timing=True)
         self.timeout_s = timeout_s
+        lake = Path(path).parent
+        catalog = lake / ("openivm.ducklake" if openivm else "metadata.db")
         try:
             self.session.start()
             # Workload resource settings must fail closed, unlike the survey preamble.
@@ -59,6 +67,15 @@ class CliConnection:
                 # must fail this run rather than masquerade as a vanilla baseline.
                 self.execute("LOAD openivm")
                 self.execute("SET openivm_cascade_refresh='off'")
+                self.execute("SET openivm_snapshot_publication=true")
+            self.execute("INSTALL sqlite")
+            self.execute("INSTALL ducklake")
+            self.execute("LOAD ducklake")
+            # TPC-DI's DuckLake settings. A source batch reads and commits in one transaction,
+            # which a SQLite catalog allows only with a write-ahead log.
+            self.execute(f"ATTACH {quote('ducklake:sqlite:' + str(catalog))} AS ducklake (DATA_PATH {quote(lake / 'data')}, "
+                         "data_inlining_row_limit 0, META_JOURNAL_MODE 'WAL')")
+            self.execute("USE ducklake")
             self.engine_version = self.execute("SELECT version()").fetchone()[0]
         except Exception:
             self.session.close()
@@ -223,7 +240,7 @@ def validate_batch(engine, batch_num, **kwargs):
     module = engine_module(engine)
     if module:
         return module.validate_batch(engine, batch_num, manifest_path, work_dir, options)
-    connection = CliConnection(binary, work_dir / "state.duckdb", openivm=engine == "duckdb-openivm",
+    connection = CliConnection(binary, lake_database(engine, work_dir), openivm=engine == "duckdb-openivm",
                                timeout_s=options.get('validation_timeout_s',14400), memory_limit=os.environ.get(prefix + "_VALIDATE_MEM_LIMIT", os.environ.get(prefix + "_MEM_LIMIT")), threads=os.environ.get(prefix + "_THREADS"))
     try:
         applied, plan_id = connection.execute("SELECT number, plan_id FROM xt_applied_batch").fetchone()
@@ -253,8 +270,8 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
             if result["validation"]["status"] != "passed":
                 result["status"] = "failed"
         return result
-    work_dir.mkdir(parents=True, exist_ok=True)
-    database = work_dir / "state.duckdb"
+    database = lake_database(engine, work_dir)
+    (database.parent / "data").mkdir(parents=True, exist_ok=True)
     state_path = work_dir / "materializations.json"
     if batch_num == 1 and database.exists():
         raise ValueError("initial engine state already exists; start a new repetition directory")
@@ -281,7 +298,7 @@ def run_batch(engine, batch_num, *, manifest_path=None, work_dir=None, binary=No
         result['profiling'] = profile.finish(result['model_sql_duration_s'])
         state_path.write_text(json.dumps(materializations, indent=2) + "\n")
         result.update({"engine":engine, "engine_version":connection.engine_version, "workload":"extended-tpcds", "plan_id":manifest["plan_id"],
-                       "batch_num":batch_num, "source_storage":"duckdb_native", "configuration":manifest["source_configuration"], "options":options,
+                       "batch_num":batch_num, "source_storage":"ducklake", "configuration":manifest["source_configuration"], "options":options,
                        "source_replay_wall_s_including_guards":source_wall, "model_wall_s_including_cli":model_wall,
                        "duration_s":model_wall,
                        "timing_semantics":"duration_s is ordered model maintenance including CLI round trips; source replay (with integrity checks) reported separately; row counts, validation and the OpenIVM classification probe (classification_probe_s) excluded; per-model SQL timer separate"})
