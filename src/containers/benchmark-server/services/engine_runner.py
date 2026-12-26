@@ -183,6 +183,7 @@ class EngineRunner:
         emit: Callable[[str], None],
         benchmark_id: Optional[str] = None,
         storage_barrier: Optional[Barrier] = None,
+        built_engine_images: Optional[set[str]] = None,
     ) -> None:
         self._config = config
         self._engine = engine_config
@@ -192,6 +193,7 @@ class EngineRunner:
         ])
         self._benchmark_id = benchmark_id
         self._storage_barrier = storage_barrier
+        self._built_engine_images = built_engine_images
         docker_host = os.environ.get("DOCKER_HOST_ADDRESS", "localhost")
         self._docker_host = docker_host
         self._dbt_url = f"http://{docker_host}:{engine_config.port}"
@@ -211,6 +213,7 @@ class EngineRunner:
         # Build engine compose args — may include an override file for parallel staging
         engine_compose = os.path.join(config.repo_dir, engine_config.compose_file)
         engine_env = {**config.base_env(), **engine_config.env_dict()}
+        compose_overrides = [os.path.join(config.repo_dir, path) for path in engine_config.compose_overrides]
         if self._dynamic_dbt_port:
             engine_env["DBT_SERVER_PORT"] = "0"
         if engine_config.name == "materialize-emulator":
@@ -229,26 +232,20 @@ class EngineRunner:
             # Enzyme and OpenIVM may run together in one experiment wave.
             engine_env["DATABRICKS_EXPERIMENT_ID"] = str(time.time_ns() // 1000)
 
-        if engine_config.staging_dir and engine_config.staging_dir != "staging":
+        if config.workload != "extended-tpcds" and engine_config.staging_dir and engine_config.staging_dir != "staging":
             # Parallel mode: create compose overrides for staging isolation
             self._override_file = self._create_staging_override()
-            self._engine_mgr = DockerManager(
-                compose_file=engine_compose,
-                project_name=engine_config.project_name,
-                env=engine_env,
-                cwd=config.repo_dir,
-                extra_compose_files=[self._override_file],
-            )
+            compose_overrides.append(self._override_file)
             # Also create a batch-loader override so appends go to per-engine staging
             if engine_config.name not in ("duckdb-openivm",):
                 self._batch_override_file = self._create_batch_staging_override()
-        else:
-            self._engine_mgr = DockerManager(
-                compose_file=engine_compose,
-                project_name=engine_config.project_name,
-                env=engine_env,
-                cwd=config.repo_dir,
-            )
+        self._engine_mgr = DockerManager(
+            compose_file=engine_compose,
+            project_name=engine_config.project_name,
+            env=engine_env,
+            cwd=config.repo_dir,
+            extra_compose_files=compose_overrides,
+        )
 
         # Calculate JVM heap for batch_loader (60% of available memory, min 4g).
         # This is the INIT heap, used while the engine stack is still down.
@@ -389,24 +386,28 @@ class EngineRunner:
             # staging them would fail on the missing input rather than merely
             # waste time.
             compiler_bench = self._compiler_bench_enabled()
-            if name == "materialize-emulator" and (
-                compiler_bench or self._config.repeated_refresh or self._config.workload != "standard"
-            ):
-                raise ValueError("Materialize Emulator supports only the standard TPC-DI three-batch workload")
+            if name == "materialize-emulator" and compiler_bench:
+                raise ValueError("Materialize Emulator does not support compiler-bench")
             if (
-                name not in ("duckdb", "duckdb-openivm")
+                self._config.workload != "extended-tpcds"
+                and name not in ("duckdb", "duckdb-openivm")
                 and not self._parallel
                 and not compiler_bench
             ):
                 self._batch_loader_init()
 
             # Start engine stack
-            self._emit(f"[{name}] Building and starting compose stack")
             self._stage = "build"
             if self._config.prebuilt_images:
                 self._emit(f"[{name}] Using the images built and verified before the timed run")
-            else:
+            elif self._built_engine_images is None or name not in self._built_engine_images:
+                self._emit(f"[{name}] Building compose images")
                 self._engine_mgr.build()
+                if self._built_engine_images is not None:
+                    self._built_engine_images.add(name)
+            else:
+                self._emit(f"[{name}] Reusing compose images")
+            self._emit(f"[{name}] Starting compose stack")
             self._stage = "startup"
             self._up_with_retry()
             self._resolve_dbt_server_port()
@@ -433,7 +434,7 @@ class EngineRunner:
             # Start container stats
             self._stage = "telemetry"
             self._start_stats()
-            if not compiler_bench:
+            if not compiler_bench and self._config.workload != "extended-tpcds":
                 # Also TPC-DI-only: nothing to measure when those tables are
                 # neither generated nor read.
                 self._capture_delta_stats(1)
@@ -460,8 +461,9 @@ class EngineRunner:
             # Post-run: lineage and sql analysis. Stats are stopped in finally
             # so completed batch telemetry survives later failures.
             self._stage = "diagnostics"
-            self._fetch_sql_analysis()
-            self._fetch_lineage()
+            if self._config.workload != "extended-tpcds":
+                self._fetch_sql_analysis()
+                self._fetch_lineage()
 
             self._result.status = "completed"
             self._emit(f"[{name}] Benchmark completed successfully")
@@ -505,11 +507,12 @@ class EngineRunner:
             # Defensive: any exception in cleanup would otherwise REPLACE the
             # in-flight OpenIvmValidationError (Python finally semantics),
             # which would demote a fatal validation failure into a generic
-            # engine error and skip the OAT fail-fast path. Guard every step.
+            # engine error. Guard every step.
             for cleanup_step, fn in (
                 ("stop_stats", self._stop_stats),
                 ("collect_feldera_debug", self._collect_feldera_debug),
                 ("capture_logs", self._capture_logs),
+                ("extended_tpcds_cleanup", self._cleanup_extended_tpcds),
                 ("databricks_enzyme_drop_mvs", self._databricks_enzyme_drop_mvs),
                 ("fabric_spark_history", self._export_fabric_spark_history),
                 ("fabric_cleanup", self._fabric_cleanup),
@@ -635,6 +638,8 @@ class EngineRunner:
         # DuckLake and native runs of the same engine must not overwrite each
         # other — they are two different measurements.
         engine_dir = self._engine.name + ("-ducklake" if options.ducklake else "")
+        if options.query_offset is not None:
+            engine_dir += f"-offset-{options.query_offset}-limit-{options.limit or 'all'}"
         out_dir = os.path.join(
             self._config.repo_dir, "mount", "compiler-bench", "results", engine_dir,
         )
@@ -952,6 +957,8 @@ class EngineRunner:
 
     def _run_batch(self, batch_num: int) -> None:
         """Run a single batch for this engine."""
+        if self._config.workload == "extended-tpcds":
+            return self._run_extended_tpcds_batch(batch_num)
         name = self._engine.name
         batch = self._result.batches[batch_num - 1]
         batch.status = "running"
@@ -1118,6 +1125,91 @@ class EngineRunner:
             # Always persist batch result to benchmark-server DB
             self._persist_batch_result(batch_num, batch)
 
+    def _cleanup_extended_tpcds(self):
+        if self._config.workload != "extended-tpcds":
+            return
+        response = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{self._engine.name}/cleanup", timeout=1800)
+        response.raise_for_status()
+
+    def _run_extended_tpcds_batch(self, batch_num):
+        name = self._engine.name
+        batch = self._result.batches[batch_num-1]
+        batch.status = "running"
+        self._persist_batch_result(batch_num, batch)
+        extended_profile = os.environ.get("EXTENDED_SPARK_PROFILE") == "1" and name in ("spark", "spark-openivm")
+        if extended_profile:
+            batch.extra["profile_window_start_ms"] = int(time.time() * 1000)
+        try:
+            self._start_cpu_measurement(batch_num)
+            response = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{name}/batch/{batch_num}", timeout=86400)
+            if response.status_code != 200:
+                raise RuntimeError(f"{name} Extended TPC-DS batch {batch_num}: {response.json()}")
+            data = response.json()
+            batch.duration_s = data["duration_s"]
+            self._finish_cpu_measurement(batch_num)
+            batch.extra.update({"workload":"extended-tpcds", "plan_id":data["plan_id"],
+                                "classification_counts":data["classification_counts"],
+                                "engine_result":data, "source_storage":data.get("source_storage", "ducklake")})
+            for key in ("wall_window_start_ms", "wall_window_end_ms"):
+                if key in data:
+                    batch.extra[key] = data[key]
+            results_dir = os.path.join(self._config.repo_dir,"mount","results",str(self._config.scale_factor),"dbt-server")
+            os.makedirs(results_dir,exist_ok=True)
+            path = os.path.join(results_dir,f"run-{name}-batch{batch_num}.json")
+            # Preserve the established per-model chart envelope.
+            artifact = {**data, "engine":name, "nodes":[{"name":model,"unique_id":"model.extended_tpcds."+model,
+                        "resource_type":"model", "status":"success", "execution_time_s":seconds, "compiled_sql":data.get("model_queries",{}).get(model, "")} for model,seconds in data["model_sql_duration_s"].items()]}
+            with open(path,"w") as handle:
+                json.dump(artifact,handle,indent=2)
+            profile = data.get('profiling') or {'status':'not_collected'}
+            profile['plan_id'] = data['plan_id']
+            if name == 'feldera' and profile.get('enabled'):
+                profile['support_bundle'] = self._collect_feldera_debug(batch_num=batch_num)
+                if profile['support_bundle']['status'] != 'ok' and profile['status'] != 'failed':
+                    profile['status'] = 'partial'
+            batch.extra['profiling'] = {k:v for k,v in profile.items() if k != 'csv'}
+            with open(os.path.join(results_dir,f'{name}-profile-batch{batch_num}.json'),'w') as handle:
+                json.dump(batch.extra['profiling'],handle,indent=2)
+            for kind, content in profile.get('csv',{}).items():
+                if kind not in ('profile','by_step','by_view_step'):
+                    raise RuntimeError('unexpected profiling CSV kind: '+kind)
+                suffix = '' if kind == 'profile' else '-'+kind.replace('_','-')
+                with open(os.path.join(results_dir,f'{name}-profile{suffix}-batch{batch_num}.csv'),'w') as handle:
+                    handle.write(content)
+            self._emit(f"[{name}] IVM-DS profiling: {profile['status']}")
+            if profile['status'] == 'failed' or (os.environ.get('OPENIVM_PROFILE_REFRESH','0') == '1'
+                                               and profile['status'] in ('not_collected','disabled')):
+                raise RuntimeError(f"{name} profiling failed: {profile.get('error','no profiling result returned')}")
+            # Measure the live engine after the CPU/maintenance timers stop and
+            # before validation can create reference tables or temporary files.
+            if os.environ.get("STORAGE_METRICS", "0") == "0":
+                batch.extra["storage"] = {"status": "disabled"}
+            elif name in {"duckdb", "duckdb-openivm", "spark", "fabric-jvm-35", "databricks-enzyme", "feldera", "materialize-emulator"}:
+                self._capture_storage_metrics(batch_num, batch)
+            else:
+                # The other engines in a parallel wave still need both waits.
+                with storage_snapshot_barrier(self._storage_barrier):
+                    batch.extra["storage"] = {"status": "not_supported"}
+            if os.environ.get("OPENIVM_VALIDATE", "1") != "0":
+                validation = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{name}/validate/{batch_num}", timeout=86400)
+                details = validation.json()
+                data["validation"] = artifact['validation'] = details
+                with open(path,'w') as handle:
+                    json.dump(artifact,handle,indent=2)
+                if details.get("status") != "passed":
+                    raise OpenIvmValidationError(f"{name} Extended TPC-DS batch {batch_num} validation failed: {details}")
+            batch.status = "completed"
+            self._emit(f"[{name}] Extended TPC-DS batch {batch_num}: {data['classification_counts']}")
+        except Exception as error:
+            batch.status = "failed"
+            batch.error = str(error)
+            raise
+        finally:
+            self._ensure_cpu_measurement_status(batch_num)
+            if extended_profile:
+                batch.extra["profile_window_end_ms"] = int(time.time() * 1000)
+            self._persist_batch_result(batch_num,batch)
+
     def _save_openivm_ops_chart(self, name: str, batch_num: int) -> None:
         if name not in ("spark-openivm", "duckdb-openivm"):
             return
@@ -1224,7 +1316,11 @@ class EngineRunner:
         name = "materialize-emulator"
         action = "init" if batch_num == 1 else f"append/{batch_num}"
         response = requests.post(f"{self._dbt_url}/sources/{name}/{action}", timeout=7200)
+        if not response.ok:
+            raise EngineExecutionError(f"Materialize {action} failed (HTTP {response.status_code}): {response.text[:500]}")
         response.raise_for_status()
+        if batch_num > 1 and self._config.repeated_refresh:
+            self._result.batches[batch_num - 1].extra["source_rows_copied"] = response.json()["tables"]
         run_id = None
         if batch_num == 1:
             response = requests.post(
@@ -2016,7 +2112,8 @@ class EngineRunner:
                 f"strategy={data.get('strategy')} "
                 f"uploaded={data.get('files_uploaded')} "
                 f"skipped={data.get('files_skipped')} "
-                f"appended={data.get('tables_appended')}"
+                f"appended={data.get('tables_appended')} "
+                f"mutation_statements={data.get('mutation_statements')}"
             )
 
         # Standard dbt build through the dbt-databricks adapter — the
@@ -3386,6 +3483,8 @@ class EngineRunner:
                 ),
                 "base_tables": data.get("base_tables"),
             }
+            if "combined_bytes" in totals:
+                batch.extra["storage"]["combined_bytes"] = totals["combined_bytes"]
             if data.get("errors"):
                 batch.extra["storage"]["errors"] = list(data["errors"])
             elif data.get("error"):
@@ -3395,11 +3494,11 @@ class EngineRunner:
             physical_log = (
                 f" physical={physical_bytes}B" if physical_bytes is not None else ""
             )
-            self._emit(
-                f"[{name}] Storage metrics captured for batch {batch_num}: "
-                f"visible={totals.get('visible_output_bytes', 0)}B "
-                f"helper={totals.get('helper_data_bytes', 0)}B{physical_log}"
+            breakdown = (
+                f"combined={totals['combined_bytes']}B" if "combined_bytes" in totals else
+                f"visible={totals.get('visible_output_bytes', 0)}B helper={totals.get('helper_data_bytes', 0)}B"
             )
+            self._emit(f"[{name}] Storage metrics captured for batch {batch_num}: {breakdown}{physical_log}")
             require_complete_storage_metrics(status, name, batch_num)
         except StorageMetricsError:
             raise
@@ -3464,7 +3563,7 @@ class EngineRunner:
         except Exception as e:
             logger.warning("Failed to fetch sql analysis for %s: %s", name, e)
 
-    def _collect_feldera_debug(self) -> None:
+    def _collect_feldera_debug(self, batch_num=None):
         """Download Feldera support bundle (circuit profile, heap, metrics, etc.).
 
         Only runs for the feldera engine. The bundle includes a fresh snapshot
@@ -3484,7 +3583,8 @@ class EngineRunner:
             "mount", "debug", str(self._config.scale_factor), "feldera",
         )
         os.makedirs(debug_dir, exist_ok=True)
-        bundle_path = os.path.join(debug_dir, "support-bundle.zip")
+        filename = 'support-bundle.zip' if batch_num is None else f'support-bundle-batch{batch_num}.zip'
+        bundle_path = os.path.join(debug_dir, filename)
         part_path = bundle_path + ".part"
 
         try:
@@ -3498,12 +3598,15 @@ class EngineRunner:
             os.replace(part_path, bundle_path)
             size_mb = os.path.getsize(bundle_path) / (1024 * 1024)
             self._emit(f"[feldera] Support bundle saved ({size_mb:.1f} MB): {bundle_path}")
+            return {'status':'ok','path':os.path.relpath(bundle_path,self._config.repo_dir),
+                    'scope':'cumulative circuit/heap snapshots after batch'}
         except Exception as e:
             # Clean up partial download
             if os.path.exists(part_path):
                 os.unlink(part_path)
             logger.warning("Failed to collect Feldera debug bundle: %s", e)
             self._emit(f"[feldera] WARNING: Failed to collect debug bundle: {e}")
+            return {'status':'failed','error':str(e)}
 
     def _save_run_result(
         self, run_id: str, batch_num: int, suffix: str = ""

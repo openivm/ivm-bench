@@ -5,10 +5,33 @@ from __future__ import annotations
 import json
 import math
 import os
+from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 GENERATION_MANIFEST = ".generation-complete"
 GENERATION_FORMAT = "tpc-di-gen/v1"
+
+
+def activate_refresh_rate(delta_dir: Path, refresh_pct: str, refresh_count: int) -> None:
+    """Expose one immutable refresh schedule under the batch paths used by every engine."""
+    with (delta_dir / "refresh-group.json").open(encoding="utf-8") as handle:
+        unavailable = json.load(handle)["unavailable_rates"]
+    if refresh_pct in unavailable:
+        raise ValueError(unavailable[refresh_pct])
+    variant = Path(f"rate-{refresh_pct}")
+    names = [f"batch{batch}" for batch in range(2, refresh_count + 2)]
+    plan_name = "refresh-plan.json"
+    if not (delta_dir / variant / plan_name).is_file() or any(
+        not (delta_dir / variant / name).is_dir() for name in names
+    ):
+        raise ValueError(f"incomplete prepared refresh schedule {refresh_pct}% at {delta_dir}")
+    for path in [*delta_dir.glob("batch*"), delta_dir / plan_name]:
+        if path.is_symlink():
+            path.unlink()
+    for name in [*names, plan_name]:
+        (delta_dir / name).symlink_to(variant / name, target_is_directory=(name != plan_name))
+
+
 # Generated source file (as recorded by tpc-di-gen) -> Delta table it loads.
 SOURCE_TABLES = {
     "Date.txt": "date", "Time.txt": "time", "Industry.txt": "industry",
@@ -20,6 +43,28 @@ SOURCE_TABLES = {
     "Customer.txt": "customer", "Account.txt": "account", "Prospect.csv": "prospect",
     "FINWIRE": "finwire", "CustomerMgmt.xml": "customer_mgmt",
 }
+
+
+def collect_extended_source_row_counts(directory: str) -> Dict[str, Any]:
+    """Use the immutable Parquet plan; this workload has no Delta batch folders."""
+    root = Path(directory)
+    manifest = json.loads((root / 'plan' / 'manifest.json').read_text())
+    preparation = json.loads((root / 'preparation.json').read_text())
+    initial = {name: image['rows'] for name, image in manifest['initial'].items()}
+    batches = {'1': {'tables': initial, 'total_rows': sum(initial.values()), 'resulting_tables': initial}}
+    for batch in manifest['batches']:
+        operation_rows = {'insert': {}, 'update': {}, 'delete': {}}
+        for operation in batch['operations']:
+            kind, name = operation['kind'], operation['table']
+            tables = operation_rows[kind]
+            image = operation['before'] if kind == 'delete' else operation['after']
+            tables[name] = tables.get(name, 0) + image['rows']
+        inserted = operation_rows['insert']
+        batches[str(batch['number'])] = {'tables': inserted, 'total_rows': sum(inserted.values()),
+                                         'resulting_tables': batch['source_rows'],
+                                         'operation_rows': operation_rows,
+                                         'percentages': batch['percentages']}
+    return {'batches': batches, 'preparation': preparation, 'plan_id': manifest['plan_id']}
 
 
 def _active_table_rows(table_dir: str) -> int:

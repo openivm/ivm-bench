@@ -9,10 +9,28 @@ from collections import deque
 from datetime import datetime, timezone
 
 from services.db import DB_LOCK, get_db
+from services.ducklake_sources import mutation_sql
 from services.progress import cleanup_progress, init_progress, parse_log_line
 from services.source_cache import batch_cache_root, incremental_staging_tables
 
 PROJECTS_DIR = "/app/dbt-projects"
+
+
+def load_profile(engine: str, env: dict | None = None) -> dict:
+    """Render parsed YAML values with dbt's native typing and quoting rules."""
+    import yaml
+    from dbt.clients.jinja import get_rendered
+    from dbt_common.utils.dict import deep_map_render
+
+    environment = os.environ if env is None else env
+    context = {"env_var": lambda key, default=None: environment.get(key, default)}
+    with open(os.path.join(PROJECTS_DIR, engine, "profiles.yml")) as handle:
+        profile = yaml.safe_load(handle)
+    rendered = deep_map_render(
+        lambda value, _: get_rendered(value, context, native=True) if isinstance(value, str) else value,
+        profile,
+    )
+    return rendered["tpcdi"]["outputs"][engine]
 
 
 def _inject_fabric_resolved(env: dict, *, claim_fresh: bool = False) -> None:
@@ -102,6 +120,11 @@ def run_dbt(run_id: str, engine: str, scale_factor: int, full_refresh: bool, bat
     _inject_fabric_resolved(
         env, claim_fresh=(engine == "fabric-openivm-jvm-35" and full_refresh and batch_num == 1)
     )
+    if engine.startswith("fabric-"):
+        statements, _ = mutation_sql(
+            batch_num, engine, lambda name: f"`{env['FABRIC_LAKEHOUSE_NAME']}`.`{name}`"
+        )
+        env["FABRIC_STAGING_MUTATIONS"] = json.dumps(statements)
     if engine.startswith("fabric-") and env.get("OPENIVM_PROFILE_REFRESH") == "1":
         cmd = ["python", "-m", "services.fabric_dbt_profile", *cmd[1:]]
         stats_path = env.get("STATS_DIR", "/data/stats")

@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 from models.refresh import refresh_batch_count, refresh_env, validate_legacy_batch_count, validate_refresh
+from models.config import BenchmarkConfig, ExtendedTPCDSOptions, RETIRED_IVM_DS_OPTIONS, canonical_workload
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +148,11 @@ class SparkTunables:
     dbt_threads: Optional[int] = None
     # Min/max dynamic executors for the experiment's Fabric Environment.
     fabric_executor_range: Optional[List[int]] = None
+    refresh_adaptive_broadcast: Optional[bool] = None
+
+    def __post_init__(self):
+        if self.refresh_adaptive_broadcast is not None and not isinstance(self.refresh_adaptive_broadcast, bool):
+            raise ValueError("refresh_adaptive_broadcast must be a boolean")
 
     def to_compose_env(self) -> Dict[str, str]:
         env: Dict[str, str] = {}
@@ -163,6 +169,8 @@ class SparkTunables:
         )
         if self.dbt_threads is not None:
             env["SPARK_DBT_THREADS"] = str(self.dbt_threads)
+        if self.refresh_adaptive_broadcast is not None:
+            env['OPENIVM_REFRESH_ADAPTIVE_BROADCAST'] = '1' if self.refresh_adaptive_broadcast else '0'
         return env
 
 
@@ -210,6 +218,7 @@ class CompilerBenchOptions:
     scale_factor: int = 3
     timeout_s: float = 60.0          # per-query wall clock budget
     limit: int = 0                   # 0 = whole corpus
+    query_offset: Optional[int] = None  # zero-based offset into the sorted corpus
     verify: bool = True
     classify_only: bool = False
     delta_batch_size: int = 10
@@ -225,6 +234,7 @@ class CompilerBenchOptions:
             "COMPILER_BENCH_SCALE_FACTOR": str(self.scale_factor),
             "COMPILER_BENCH_TIMEOUT_S": str(self.timeout_s),
             "COMPILER_BENCH_LIMIT": str(self.limit),
+            "COMPILER_BENCH_QUERY_OFFSET": "" if self.query_offset is None else str(self.query_offset),
             "COMPILER_BENCH_VERIFY": "1" if self.verify else "0",
             "COMPILER_BENCH_CLASSIFY_ONLY": "1" if self.classify_only else "0",
             "COMPILER_BENCH_DELTA_BATCH_SIZE": str(self.delta_batch_size),
@@ -254,6 +264,7 @@ class CompilerBenchOptions:
             scale_factor=_num("COMPILER_BENCH_SCALE_FACTOR", defaults.scale_factor, int),
             timeout_s=_num("COMPILER_BENCH_TIMEOUT_S", defaults.timeout_s, float),
             limit=_num("COMPILER_BENCH_LIMIT", defaults.limit, int),
+            query_offset=_num("COMPILER_BENCH_QUERY_OFFSET", defaults.query_offset, int),
             verify=_flag("COMPILER_BENCH_VERIFY", defaults.verify),
             classify_only=_flag(
                 "COMPILER_BENCH_CLASSIFY_ONLY", defaults.classify_only
@@ -276,10 +287,13 @@ class ExperimentInputs:
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    refresh_rates: tuple[str, ...] = ()
+    refresh_horizon: int = 2
     # Legacy mode runs this many batches (1-3); only the paired harness lowers it, to skip batch 3.
     legacy_batch_count: int = 3
     # Legacy three-batch mode: positive values accumulate extended daily data.
     batch_2_days: int = 0
+    extended_tpcds: ExtendedTPCDSOptions = field(default_factory=ExtendedTPCDSOptions)
     batch_1_pct: str = "100"
     batch_2_pct: str = "1"
     batch_3_pct: str = "2"
@@ -287,6 +301,7 @@ class ExperimentInputs:
     batch_2_delete_pct: str = "0"
     batch_3_update_pct: str = "0"
     batch_3_delete_pct: str = "0"
+    feldera_change_feed: str = "off"
     databricks_refresh_policy: str = "AUTO"
     databricks_dbt_threads: Optional[int] = None
     engines: List[str] = field(default_factory=lambda: ["spark", "spark-openivm"])
@@ -301,7 +316,8 @@ class ExperimentInputs:
     label: Optional[str] = None
 
     def __post_init__(self):
-        validate_refresh(self)
+        if self.workload != "extended-tpcds":
+            validate_refresh(self)
         validate_legacy_batch_count(self.legacy_batch_count)
         if self.databricks_dbt_threads is not None:
             threads = self.databricks_dbt_threads
@@ -310,6 +326,14 @@ class ExperimentInputs:
         self.batch_2_days = int(self.batch_2_days)
         if self.batch_2_days < 0 or self.batch_2_days > 364:
             raise ValueError("batch_2_days must be between 0 and 364")
+        self.feldera_change_feed = self.feldera_change_feed.strip().lower()
+        if self.feldera_change_feed not in {"off", "auto", "require"}:
+            raise ValueError("feldera_change_feed must be off, auto, or require")
+        if self.feldera_change_feed != "off" and (
+            self.workload == "extended-tpcds" or self.feature_flags.compiler_bench
+            or self.feature_flags.cost_model_bench
+        ):
+            raise ValueError("feldera_change_feed applies only to TPC-DI")
         self.databricks_refresh_policy = self.databricks_refresh_policy.strip().upper()
         if self.databricks_refresh_policy not in {
             "AUTO", "INCREMENTAL", "INCREMENTAL STRICT", "FULL",
@@ -318,6 +342,14 @@ class ExperimentInputs:
                 "databricks_refresh_policy must be AUTO, INCREMENTAL, "
                 "INCREMENTAL STRICT, or FULL"
             )
+        checked = BenchmarkConfig(scale_factor=self.scale_factor, workload=self.workload,
+                                  repeated_refresh=self.repeated_refresh, refresh_count=self.refresh_count, refresh_pct=self.refresh_pct,
+                                  refresh_rates=self.refresh_rates, refresh_horizon=self.refresh_horizon,
+                                  extended_tpcds=self.extended_tpcds, engines=self.engines,
+                                  **{key:value for key,value in vars(self).items() if key.startswith("batch_")})
+        self.scale_factor = checked.scale_factor
+        if self.workload == "extended-tpcds" and self.feature_flags.compiler_bench:
+            raise ValueError("Extended TPC-DS records its own model classification; compiler_bench selects TPC-C")
 
     # ------------------------------------------------------------------
     # Serialization
@@ -325,6 +357,8 @@ class ExperimentInputs:
 
     @property
     def batch_count(self) -> int:
+        if self.workload == "extended-tpcds":
+            return self.extended_tpcds.batches
         return refresh_batch_count(self.repeated_refresh, self.refresh_count, self.legacy_batch_count)
 
     def to_compose_env(self) -> Dict[str, str]:
@@ -333,6 +367,8 @@ class ExperimentInputs:
             **refresh_env(self),
             "SCALE_FACTOR": str(self.scale_factor),
             "TPCDI_BATCH_2_DAYS": str(self.batch_2_days),
+            "WORKLOAD": self.workload,
+            "EXTENDED_TPCDS_OPTIONS": json.dumps(asdict(self.extended_tpcds)),
             "BATCH_1_PCT": str(self.batch_1_pct),
             "BATCH_2_PCT": str(self.batch_2_pct),
             "BATCH_3_PCT": str(self.batch_3_pct),
@@ -340,6 +376,7 @@ class ExperimentInputs:
             "BATCH_2_DELETE_PCT": str(self.batch_2_delete_pct),
             "BATCH_3_UPDATE_PCT": str(self.batch_3_update_pct),
             "BATCH_3_DELETE_PCT": str(self.batch_3_delete_pct),
+            "FELDERA_CHANGE_FEED": self.feldera_change_feed,
             "DATABRICKS_REFRESH_POLICY": self.databricks_refresh_policy,
             "DATABRICKS_DBT_THREADS": (
                 str(self.databricks_dbt_threads) if self.databricks_dbt_threads is not None else ""
@@ -361,8 +398,11 @@ class ExperimentInputs:
             "workload": self.workload,
             "refresh_count": self.refresh_count,
             "refresh_pct": self.refresh_pct,
+            "refresh_rates": list(self.refresh_rates),
+            "refresh_horizon": self.refresh_horizon,
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
+            "extended_tpcds": asdict(self.extended_tpcds),
             "batch_1_pct": self.batch_1_pct,
             "batch_2_pct": self.batch_2_pct,
             "batch_3_pct": self.batch_3_pct,
@@ -370,6 +410,7 @@ class ExperimentInputs:
             "batch_2_delete_pct": self.batch_2_delete_pct,
             "batch_3_update_pct": self.batch_3_update_pct,
             "batch_3_delete_pct": self.batch_3_delete_pct,
+            "feldera_change_feed": self.feldera_change_feed,
             "databricks_refresh_policy": self.databricks_refresh_policy,
             "databricks_dbt_threads": self.databricks_dbt_threads,
             "engines": list(self.engines),
@@ -389,6 +430,8 @@ class ExperimentInputs:
             "refresh_pct": self.refresh_pct,
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
+            "extended_tpcds_skew": self.extended_tpcds.skew,
+            "extended_tpcds_mode": self.extended_tpcds.mode,
             "batch_1_pct": self.batch_1_pct,
             "batch_2_pct": self.batch_2_pct,
             "batch_3_pct": self.batch_3_pct,
@@ -396,6 +439,7 @@ class ExperimentInputs:
             "batch_2_delete_pct": self.batch_2_delete_pct,
             "batch_3_update_pct": self.batch_3_update_pct,
             "batch_3_delete_pct": self.batch_3_delete_pct,
+            "feldera_change_feed": self.feldera_change_feed,
             "databricks_refresh_policy": self.databricks_refresh_policy,
             "databricks_dbt_threads": self.databricks_dbt_threads,
             "engines": ",".join(self.engines),
@@ -422,6 +466,8 @@ class ExperimentInputs:
             "refresh_pct": "refresh%",
             "scale_factor": "SF",
             "batch_2_days": "b2 days",
+            "extended_tpcds_skew": "Skew",
+            "extended_tpcds_mode": "Mode",
             "batch_1_pct": "b1%",
             "batch_2_pct": "b2%",
             "batch_3_pct": "b3%",
@@ -429,6 +475,7 @@ class ExperimentInputs:
             "batch_2_delete_pct": "b2d%",
             "batch_3_update_pct": "b3u%",
             "batch_3_delete_pct": "b3d%",
+            "feldera_change_feed": "Feldera change feed",
             "databricks_refresh_policy": "DB policy",
             "databricks_dbt_threads": "DB threads override",
             "engines": "engines",
@@ -447,11 +494,21 @@ class ExperimentInputs:
     def from_dict(cls, d: Dict[str, Any], baseline: Optional["ExperimentInputs"] = None) -> "ExperimentInputs":
         """Build from a partial dict. Unspecified keys inherit ``baseline`` (or class defaults)."""
         base = baseline or cls()
+        workload = canonical_workload(d.get("workload", base.workload))
+        if "ivm_ds" in d and "extended_tpcds" in d:
+            raise ValueError("use either ivm_ds or extended_tpcds options, not both")
+        requested = d.get("ivm_ds") or d.get("extended_tpcds") or {}
+        retired = sorted(set(requested) & set(RETIRED_IVM_DS_OPTIONS))
+        if retired:
+            raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew is the only generation option")
+        # Recorded inputs from before days mode was removed still carry its unused day count.
+        requested = {key: value for key, value in requested.items() if key != "days"}
+        options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **requested})
 
         # Engines accept list-of-strings, "comma,separated" string, or absent.
         engines_raw = d.get("engines")
         if engines_raw is None:
-            engines = list(base.engines)
+            engines = ["duckdb", "duckdb-openivm"] if workload == "extended-tpcds" and base.workload != workload else list(base.engines)
         elif isinstance(engines_raw, str):
             engines = [e.strip() for e in engines_raw.split(",") if e.strip()]
         else:
@@ -496,10 +553,12 @@ class ExperimentInputs:
 
         cb_d = d.get("compiler_bench") or {}
         cb_base = base.compiler_bench
+        query_offset = cb_d.get("query_offset", cb_base.query_offset)
         rb = CompilerBenchOptions(
             scale_factor=int(cb_d.get("scale_factor", cb_base.scale_factor)),
             timeout_s=float(cb_d.get("timeout_s", cb_base.timeout_s)),
             limit=int(cb_d.get("limit", cb_base.limit)),
+            query_offset=int(query_offset) if query_offset is not None else None,
             verify=_flag(cb_d.get("verify"), cb_base.verify),
             classify_only=_flag(
                 cb_d.get("classify_only"), cb_base.classify_only
@@ -524,12 +583,22 @@ class ExperimentInputs:
             default_parallelism=st_d.get("default_parallelism", base.spark_tunables.default_parallelism),
             dbt_threads=st_d.get("dbt_threads", base.spark_tunables.dbt_threads),
             fabric_executor_range=st_d.get("fabric_executor_range", base.spark_tunables.fabric_executor_range),
+            refresh_adaptive_broadcast=st_d.get("refresh_adaptive_broadcast", base.spark_tunables.refresh_adaptive_broadcast),
         )
 
         # batch_N_pct accepts either the new explicit name or the legacy
         # batch_N_insert_pct alias. The OAT JSON canonicalises to batch_N_pct.
         def _pct(key: str, base_v: str) -> str:
+            if workload == "extended-tpcds" and key != "batch_1_pct" and options.mode in ("updates", "deletes"):
+                base_v = "0"
             return str(d.get(key, d.get(key.replace("_pct", "_insert_pct"), base_v)))
+
+        def _mutation_pct(key, operation):
+            default = getattr(base, key)
+            if workload == "extended-tpcds" and (workload != base.workload or options.mode != base.extended_tpcds.mode):
+                if options.mode == {"update":"updates", "delete":"deletes"}[operation]:
+                    default = "1"
+            return str(d.get(key,default))
 
         # Scheduling: an explicit `schedule` wins; else the legacy `parallel`
         # bool maps to "parallel"/"serial"; else inherit the baseline's schedule.
@@ -542,18 +611,22 @@ class ExperimentInputs:
 
         return cls(
             repeated_refresh=_flag(d.get("repeated_refresh"), base.repeated_refresh),
-            workload=str(d.get("workload", base.workload)),
             refresh_count=d.get("refresh_count", base.refresh_count),
             refresh_pct=str(d.get("refresh_pct", base.refresh_pct)),
-            scale_factor=int(d.get("scale_factor", base.scale_factor)),
+            refresh_rates=d.get("refresh_rates", base.refresh_rates),
+            refresh_horizon=d.get("refresh_horizon", base.refresh_horizon),
             batch_2_days=int(d.get("batch_2_days", base.batch_2_days)),
+            scale_factor=d.get("scale_factor", base.scale_factor),
+            workload=workload,
+            extended_tpcds=options,
             batch_1_pct=_pct("batch_1_pct", base.batch_1_pct),
             batch_2_pct=_pct("batch_2_pct", base.batch_2_pct),
             batch_3_pct=_pct("batch_3_pct", base.batch_3_pct),
-            batch_2_update_pct=str(d.get("batch_2_update_pct", base.batch_2_update_pct)),
-            batch_2_delete_pct=str(d.get("batch_2_delete_pct", base.batch_2_delete_pct)),
-            batch_3_update_pct=str(d.get("batch_3_update_pct", base.batch_3_update_pct)),
-            batch_3_delete_pct=str(d.get("batch_3_delete_pct", base.batch_3_delete_pct)),
+            batch_2_update_pct=_mutation_pct("batch_2_update_pct", "update"),
+            batch_2_delete_pct=_mutation_pct("batch_2_delete_pct", "delete"),
+            batch_3_update_pct=_mutation_pct("batch_3_update_pct", "update"),
+            batch_3_delete_pct=_mutation_pct("batch_3_delete_pct", "delete"),
+            feldera_change_feed=str(d.get("feldera_change_feed", base.feldera_change_feed)),
             databricks_refresh_policy=str(
                 d.get("databricks_refresh_policy", base.databricks_refresh_policy)
             ),

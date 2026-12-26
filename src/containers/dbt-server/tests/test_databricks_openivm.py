@@ -118,6 +118,16 @@ class DatabricksOpenivmTest(unittest.TestCase):
         self.assertNotIn("`", result)
         self.assertIn("'cat.exp.events'", result)
 
+    def test_compiler_uses_shared_string_position_spelling_and_argument_order(self):
+        import duckdb
+        query = "SELECT LOCATE('/order-lines/', entity_path) FROM (VALUES ('x/order-lines/1'), ('none'), (NULL)) t(entity_path)"
+        compiled = backend.remap_sql(query, {}, for_compiler=True)
+        self.assertIn("INSTR(entity_path, '/order-lines/')", compiled)
+        self.assertNotIn('LOCATE(', compiled)
+        with duckdb.connect() as c:
+            self.assertEqual(c.execute(compiled).fetchall(), [(2,), (0,), (None,)])
+        self.assertIn('LOCATE(', backend.remap_sql(query, {}))
+
     def test_compiler_preserves_window_null_treatment_in_bridge_syntax(self):
         import duckdb
 
@@ -227,6 +237,31 @@ class DatabricksOpenivmTest(unittest.TestCase):
     @patch.object(backend, "_record_node")
     @patch.object(backend, "_save")
     @patch.object(backend, "compiler")
+    def test_static_constant_model_loads_once_and_never_refreshes(self, compile_sql, _save, _record):
+        # Like IVM-DS meta_ingestion: no sources, so the compiler classifies it STATIC.
+        manifest = {"nodes": {"model.meta": {**self.model("meta"), "compiled_code":
+                    "SELECT CAST('2026-01-01 00:00:00' AS TIMESTAMP) AS ingestion_utc_time"}}, "sources": {}}
+        executor = self.executor()
+        compile_sql.return_value = {
+            "refresh_type": 100, "refresh_type_name": "STATIC", "compiled_sql": "",
+            "initial_sql": manifest["nodes"]["model.meta"]["compiled_code"],
+            "output_schema": {"fields": [{"name": "ingestion_utc_time"}]}}
+        state = {"run_id": "static"}
+        backend.build_models(manifest, state, full_refresh=True, batch_num=1,
+                             threads=1, executor_factory=lambda: executor)
+        self.assertTrue(any("CREATE TABLE" in c.args[0] and "ingestion_utc_time" in c.args[0]
+                            for c in executor.execute.call_args_list))
+
+        executor.reset_mock()
+        compile_sql.reset_mock()
+        backend.build_models(manifest, state, full_refresh=False, batch_num=2,
+                             threads=1, executor_factory=lambda: executor)
+        compile_sql.assert_not_called()
+        executor.execute.assert_not_called()
+
+    @patch.object(backend, "_record_node")
+    @patch.object(backend, "_save")
+    @patch.object(backend, "compiler")
     def test_failed_maintenance_does_not_advance_checkpoint(self, compile_sql, _save, _record):
         executor = self.executor()
         executor.version.return_value = 5
@@ -272,6 +307,26 @@ class DatabricksOpenivmTest(unittest.TestCase):
             self.assertEqual(history.list.call_args.kwargs["filter_by"].statement_ids, ["q1"])
             query.as_dict.return_value = {"query_id": "q1"}
             self.assertEqual(backend.photon_metrics(2)["status"], "partial")
+
+    def test_statement_metrics_separate_source_and_observer_work_from_maintenance(self):
+        import services
+        sources=types.ModuleType('services.databricks_enzyme_sources')
+        sources._workspace_client=Mock()
+        statements=[{'query_id':q,'phase':phase} for q,phase in
+                    [('source','source'),('refresh','maintenance'),('count','observer'),('lookup','metadata')]]
+        queries=[]
+        for q in ('source','refresh','count','lookup'):
+            query=Mock()
+            query.as_dict.return_value={'query_id':q,'metrics':{'photon_total_time_ms':10,'task_total_time_ms':20}}
+            queries.append(query)
+        with patch.object(services,'databricks_enzyme_sources',sources,create=True):
+            sources._workspace_client.return_value.query_history.list.return_value.res=queries
+            result=backend.statement_metrics(statements,2)
+        self.assertEqual(result['statement_count'],1)
+        self.assertEqual(result['metadata_statement_count'],1)
+        self.assertEqual(result['other_statement_count'],2)
+        self.assertEqual(result['photon_total_time_ms'],10)
+        self.assertEqual(result['task_total_time_ms'],20)
 
     def test_metadata_is_attributed_without_requiring_photon_execution_for_metadata_queries(self):
         fake_sources = types.ModuleType("services.databricks_enzyme_sources")

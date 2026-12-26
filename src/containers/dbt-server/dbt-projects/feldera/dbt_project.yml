@@ -35,6 +35,7 @@ models:
             config:
               uri: /data/raw/delta/staging/cash_transaction
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
               max_concurrent_readers: 35
@@ -46,6 +47,7 @@ models:
             config:
               uri: /data/raw/delta/staging/daily_market
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_daily_market_input
@@ -56,6 +58,7 @@ models:
             config:
               uri: /data/raw/delta/staging/holding_history
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_holding_history_input
@@ -66,6 +69,7 @@ models:
             config:
               uri: /data/raw/delta/staging/prospect
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_prospect_input
@@ -76,6 +80,7 @@ models:
             config:
               uri: /data/raw/delta/staging/trade
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_trade_input
@@ -86,6 +91,7 @@ models:
             config:
               uri: /data/raw/delta/staging/watch_history
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_watch_history_input
@@ -96,6 +102,7 @@ models:
             config:
               uri: /data/raw/delta/staging/account
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_account_input
@@ -106,6 +113,7 @@ models:
             config:
               uri: /data/raw/delta/staging/customer
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_customer_input
@@ -116,6 +124,7 @@ models:
             config:
               uri: /data/raw/delta/staging/batch_date
               mode: snapshot_and_follow
+              change_feed: "{{ env_var('FELDERA_CHANGE_FEED', 'off') }}"
               transaction_mode: always
               num_parsers: 8
           name: staging_batch_date_input

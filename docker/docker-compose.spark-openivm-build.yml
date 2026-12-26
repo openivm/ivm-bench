@@ -4,6 +4,7 @@ services:
     # bundles for different revisions use SPARK_OPENIVM_BUILDER_TAG.
     image: spark-openivm-build-spark-openivm-builder:${SPARK_OPENIVM_BUILDER_TAG:-latest}
     build:
+      network: host
       context: ../src/containers/spark-openivm-build
       # An unset variable without a default keeps the Dockerfile default, which
       # reproduces the Spark 3.5 / JDK 17 / Scala 2.12 build.

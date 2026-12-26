@@ -43,6 +43,9 @@ class DatabricksStorageMetricsTest(unittest.TestCase):
             "services.databricks_enzyme_sources"
         ] = fake_sources
         cls.fake_sources = fake_sources
+        cls.sources_patch = patch.object(sys.modules['services'], 'databricks_enzyme_sources', fake_sources, create=True)
+        cls.sources_patch.start()
+        cls.addClassCleanup(cls.sources_patch.stop)
         cls.metrics = importlib.import_module(
             "services.databricks_enzyme_metrics"
         )
@@ -215,6 +218,17 @@ class DatabricksStorageMetricsTest(unittest.TestCase):
         self.assertEqual(totals["helper_data_bytes"], 0)
         self.assertEqual(totals["metadata_bytes"], 25)
         self.assertEqual(totals["total_bytes"], 135)
+        ivm_relations = [dict(rel, schema="xt_plan_test") for rel in relations]
+        ivm_relations.append(dict(schema="xt_plan_test", name="input_data", table_type="MANAGED"))
+        with patch.object(self.metrics, "list_relations", return_value=ivm_relations) as lookup, \
+             patch.object(self.metrics, "analyze_storage", side_effect=analyze_storage):
+            _, ivm_totals, ivm_errors = self.storage._databricks_relation_storage(
+                ivm_ds_schema="xt_plan_test", sources={"input_data"}, outputs={"customer_summary"}
+            )
+        self.assertEqual(lookup.call_args.kwargs["schemas"], ["xt_plan_test"])
+        self.assertEqual(ivm_errors, [])
+        self.assertEqual(ivm_totals["source_bytes"], 110)
+        self.assertEqual(ivm_totals["visible_output_bytes"], 110)
         kinds = {item["kind"] for item in items}
         self.assertEqual(
             kinds,

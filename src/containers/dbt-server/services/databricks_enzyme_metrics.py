@@ -143,9 +143,10 @@ def _remaining(deadline: Optional[float], default: float = 20.0) -> float:
     return min(default, remaining)
 
 
-def list_relations(deadline: Optional[float] = None) -> List[Dict[str, str]]:
+def list_relations(deadline: Optional[float] = None, *, schemas=None) -> List[Dict[str, str]]:
     """Return all experiment relations, normally with one catalog query."""
-    schemas = _candidate_schemas()
+    if schemas is None:
+        schemas = _candidate_schemas()
     quoted = ", ".join(f"'{schema}'" for schema in schemas)
     sql = load_sql(
         "databricks-enzyme", "inline",

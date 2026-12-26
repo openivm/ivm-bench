@@ -13,6 +13,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -249,6 +250,91 @@ def render_markdown(verdict: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+INPUT_COLUMNS = [
+    "experiment", "engine", "batch", "table", "logical_inserts", "logical_updates", "logical_deletes",
+    "physical_rows_added", "physical_rows_removed", "physical_files_added", "physical_files_removed",
+    "dv_rows", "deletion_vectors", "rows_read", "status",
+]
+
+
+def source_input_rows(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """IVM-DS logical source changes next to the physical Delta rows written per table."""
+    rows = []
+    for exp in state.get("experiments") or []:
+        if not isinstance(exp, dict) or not isinstance(exp.get("engines"), dict):
+            continue
+        logical_batches = (exp.get("source_row_counts") or {}).get("batches") or {}
+        for engine, reported in exp["engines"].items():
+            for batch in (reported or {}).get("batches") or []:
+                extra = batch.get("extra") or {}
+                result = extra.get("engine_result")
+                if extra.get("workload") != "extended-tpcds" or not isinstance(result, dict):
+                    continue
+                logical = logical_batches.get(str(batch.get("batch_num"))) or {}
+                operations = logical.get("operation_rows") or {"insert": logical.get("tables") or {}}
+                measured = result.get("source_input_rows")
+                if not isinstance(measured, dict):
+                    measured = {"status": "not_collected" if result.get("source_storage") == "delta" else "not_supported"}
+                tables = measured.get("tables") or {}
+                for table in sorted(set(tables) | {t for kind in operations.values() for t in kind}):
+                    physical = tables.get(table) or {}
+                    rows.append({
+                        "experiment": exp.get("label") or f"exp-{exp.get('exp_idx')}", "engine": engine,
+                        "batch": batch.get("batch_num"), "table": table,
+                        **{f"logical_{kind}s": operations.get(kind, {}).get(table, 0) for kind in ("insert", "update", "delete")},
+                        **{f"physical_{key}": physical.get(key) for key in ("rows_added", "rows_removed", "files_added", "files_removed")},
+                        "dv_rows": physical.get("dv_rows"), "deletion_vectors": physical.get("deletion_vectors"),
+                        "rows_read": physical.get("rows_read"),
+                        "status": physical.get("status") or measured.get("status"),
+                    })
+    return rows
+
+
+def render_input_rows(rows: List[Dict[str, Any]]) -> str:
+    """One line per engine: mutation-batch logical changes vs physical rows."""
+    totals: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row["batch"], int) or row["batch"] < 2:
+            continue
+        total = totals.setdefault(row["engine"], {"logical": 0, "added": 0, "removed": 0, "read": None, "statuses": set()})
+        total["logical"] += row["logical_inserts"] + row["logical_updates"] + row["logical_deletes"]
+        total["added"] += row["physical_rows_added"] or 0
+        total["removed"] += row["physical_rows_removed"] or 0
+        if row["rows_read"] is not None:
+            total["read"] = (total["read"] or 0) + row["rows_read"]
+        total["statuses"].add(str(row["status"]).split(":")[0])
+    if not totals:
+        return ""
+    lines = ["", "**Source input rows, batches 2+** (logical changes → physical Delta rows added / removed)", ""]
+    for engine, total in totals.items():
+        if total["statuses"] - {"not_supported", "not_collected"}:
+            line = f"{total['logical']:,} → +{total['added']:,} / −{total['removed']:,}"
+            if total["read"] is not None:
+                line += f", connector read {total['read']:,}"
+            if total["statuses"] != {"ok"}:
+                line += f" ({', '.join(sorted(total['statuses'] - {'ok'}))})"
+        else:
+            line = f"{total['logical']:,} → {', '.join(sorted(total['statuses']))}"
+        lines.append(f"- `{engine}`: {line}")
+    return "\n".join(lines) + "\n"
+
+
+def write_input_rows(state: Dict[str, Any], path: Path) -> str:
+    """Write the per-table CSV; never fail the coverage verdict over it."""
+    try:
+        rows = source_input_rows(state)
+        if not rows:
+            return ""
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=INPUT_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        return render_input_rows(rows)
+    except Exception as error:  # noqa: BLE001 - a report must not hide the verdict
+        print(f"source input rows not written: {type(error).__name__}: {error}", file=sys.stderr)
+        return ""
+
+
 def find_outputs(state_dir: Path) -> Path:
     outputs = state_dir / "outputs.json"
     if outputs.is_file() or state_dir.name != "latest":
@@ -278,6 +364,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--output", default="ci-results/engine-coverage.json")
     args = parser.parse_args(argv)
 
+    state: Dict[str, Any] = {}
     try:
         if not args.experiments_file:
             raise ValueError("BENCHMARK_EXPERIMENTS_FILE is not set; the experiments file was never resolved")
@@ -294,7 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
-    markdown = render_markdown(verdict)
+    markdown = render_markdown(verdict) + write_input_rows(state, output.with_name("source-input-rows.csv"))
     output.with_suffix(".md").write_text(markdown, encoding="utf-8")
     print(markdown)
     if os.environ.get("GITHUB_ACTIONS") == "true":

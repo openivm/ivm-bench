@@ -54,3 +54,21 @@ That command builds the default Spark 3.5 / Scala 2.12 / JDK 17 bundle used by t
 local Spark OpenIVM engine runs Spark 4.1, so the harness builds its bundle with
 `SPARK_OPENIVM_TARGET=spark-4.1 SCALA_BINARY_VERSION=2.13 JDK_VERSION=21` into `mount/bin/spark-openivm-4.1/`
 (`SPARK_OPENIVM_OUT_DIR`); mixing the two bundles fails at class loading.
+
+## Databricks refresh metrics
+
+In a manual CI run, the optional top-level `databricks_metrics_runs` list
+in the experiments JSON requests a read-only lookup for completed SF100 runs.
+For example, see [the mixed AUTO preset](../src/containers/benchmark-server/experiments/paper-sf100-mixed-databricks-auto.json).
+Reporting downloads the selected benchmark artifacts, then issues one SQL
+warehouse query after the timed benchmark. It requires read access to
+`system.access.table_lineage` and `system.query.history`. Missing permissions
+produce a warning without invalidating the benchmark. Remove that list to
+run only the experiment. No historical job or MV is rerun.
+
+The artifact includes `ci-results/refresh-metrics.csv` with coverage by
+repetition and batch. Only results retained in each archive are checked.
+An update can have several pipeline statements. Repeated lineage records for the
+same statement count once. The warehouse command requesting a refresh is excluded.
+A blank byte count means that at least one update or statement could not be
+accounted for unambiguously. A measured zero is recorded as `0`.

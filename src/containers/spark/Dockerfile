@@ -17,6 +17,8 @@ RUN set -eu; \
     git fetch -q --depth 1 origin "${LIVY_COMMIT}"; \
     git checkout -q --detach FETCH_HEAD; \
     test "$(git rev-parse HEAD)" = "${LIVY_COMMIT}"
+COPY --from=livy-patches /ivm-ds.patch /tmp/ivm-ds.patch
+RUN git apply /tmp/ivm-ds.patch
 RUN set -eu; \
     mvn -B -ntp -pl assembly -am package \
         -DskipTests -DskipITs -Dmaven.javadoc.skip=true \

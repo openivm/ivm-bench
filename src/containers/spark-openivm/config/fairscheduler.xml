@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- Concurrent model statements share the task slots instead of running their jobs in submission order. -->
+<allocations>
+  <pool name="default">
+    <schedulingMode>FAIR</schedulingMode>
+    <weight>1</weight>
+    <minShare>0</minShare>
+  </pool>
+</allocations>

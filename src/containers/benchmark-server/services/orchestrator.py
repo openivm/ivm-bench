@@ -18,14 +18,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-from models.config import BenchmarkConfig, is_cloud_engine
+from models.config import BenchmarkConfig, is_cloud_engine, workload_cache_key
 from models.experiments import ExperimentInputs, parse_experiments_json
 from models.result import BatchResult, BenchmarkResult, EngineResult
 from services import oat_runner, paired
 from services.source_row_counts import (
-    collect_source_row_counts, load_generation_manifest, validate_against_manifest,
+    activate_refresh_rate, collect_source_row_counts, collect_extended_source_row_counts,
+    load_generation_manifest, validate_against_manifest,
 )
 from services.db import DB_LOCK, get_db
 from services.docker_manager import DockerManager
@@ -132,11 +134,10 @@ class Orchestrator(PairedRunMixin):
         self._oat_run_id: Optional[str] = None
         self._oat_started_at: Optional[str] = None
         self._oat_per_exp_dicts: List[dict] = []
-        # Set by _run_one_oat_experiment when it catches OpenIvmValidationError.
-        # _run_oat checks this after every experiment and aborts the sweep
-        # immediately — a single MV-correctness diff is unrecoverable.
-        self._oat_fatal_validation_error: Optional[str] = None
+        self._prepared_rates = None
+        self._shared_engine_images: set[str] = set()
         self._current_source_row_counts: Optional[Dict[str, Any]] = None
+        self._engine_build_errors: Dict[str, str] = {}
 
     @property
     def config(self) -> BenchmarkConfig:
@@ -223,7 +224,6 @@ class Orchestrator(PairedRunMixin):
             self._experiments = []
             self._oat_run_id = None
             self._oat_per_exp_dicts = []
-            self._oat_fatal_validation_error = None
             self._benchmark_id = None
             self._paired_plan = None
 
@@ -260,12 +260,16 @@ class Orchestrator(PairedRunMixin):
         config_json = json.dumps({
             "scale_factor": self._config.scale_factor,
             "benchmark_runs": self._config.benchmark_runs,
+            "workload": self._config.workload,
+            "extended_tpcds": self._config.base_env()["EXTENDED_TPCDS_OPTIONS"],
             "engines": self._config.engines,
             "parallel": self._config.parallel,
             "repeated_refresh": self._config.repeated_refresh,
             "workload": self._config.workload,
             "refresh_count": self._config.refresh_count,
             "refresh_pct": self._config.refresh_pct,
+            "refresh_rates": list(self._config.refresh_rates),
+            "refresh_horizon": self._config.refresh_horizon,
             "batch_1_pct": self._config.batch_1_pct,
             "batch_2_pct": self._config.batch_2_pct,
             "batch_2_days": self._config.batch_2_days,
@@ -484,6 +488,7 @@ class Orchestrator(PairedRunMixin):
         include_datagen: bool = True,
         compiler_bench: Optional[bool] = None,
         cost_model_bench: Optional[bool] = None,
+        extended_tpcds: bool = False,
     ) -> None:
         """Phase 1: datagen + duckdb-openivm-build + spark-openivm-build + batch-loader build (parallel).
 
@@ -493,6 +498,7 @@ class Orchestrator(PairedRunMixin):
         """
         self.emit("")
         self.emit("=== Phase 1: Data generation & build ===")
+        self._engine_build_errors = {}
 
         # Build the callable list first so the pool's max_workers can match
         # the actual number of submitted tasks. Otherwise adding a 5th build
@@ -500,7 +506,8 @@ class Orchestrator(PairedRunMixin):
         callables = []
         if include_datagen:
             callables.append(self._run_datagen)
-        callables.append(self._build_batch_loader)
+        if self._config.workload != "extended-tpcds":
+            callables.append(self._build_batch_loader)
         # At phase 0 the per-experiment env is not applied yet, so the caller
         # passes the decision in from the experiments list; None means "read env".
         if compiler_bench is None:
@@ -513,23 +520,53 @@ class Orchestrator(PairedRunMixin):
         # Read from the passed-in decision rather than the environment: at phase 0 the per-experiment
         # flags have not been applied yet, so an experiment enabling the sweep without also listing
         # duckdb-openivm would skip the build it depends on.
-        if "duckdb-openivm" in self._config.engines or compiler_bench or cost_model_bench:
+        if "duckdb-openivm" in self._config.engines or compiler_bench or cost_model_bench or extended_tpcds:
             callables.append(self._run_duckdb_openivm_build)
         bundles = paired.spark_openivm_bundles(self._config.engines, self._config.repo_dir)
+        build_spark_openivm_bundles = None
         if bundles:
-            callables.append(lambda: [self._run_spark_openivm_build(**bundle) for bundle in bundles])
+            def build_spark_openivm_bundles():
+                for bundle in bundles:
+                    self._run_spark_openivm_build(**bundle)
+            callables.append(build_spark_openivm_bundles)
         if compiler_bench:
             callables.append(self._run_lpts_build)
 
         with ThreadPoolExecutor(max_workers=len(callables)) as pool:
-            tasks = [pool.submit(fn) for fn in callables]
+            tasks = {pool.submit(fn): fn for fn in callables}
             for future in as_completed(tasks):
-                future.result()  # Raise any exceptions
+                try:
+                    future.result()
+                except Exception as error:
+                    dependencies = {
+                        self._run_duckdb_openivm_build: {'duckdb', 'duckdb-openivm'},
+                        build_spark_openivm_bundles: {'spark-openivm', 'fabric-openivm-jvm-35', 'databricks-openivm'},
+                    }
+                    affected = dependencies.get(tasks[future])
+                    if self._config.workload != 'extended-tpcds' or affected is None:
+                        raise
+                    for engine in affected.intersection(self._config.engines):
+                        self._engine_build_errors[engine] = f'{type(error).__name__}: {error}'
+                    self.emit(f"  Build failed for {', '.join(sorted(affected))}: {error}; continuing with unaffected engines")
 
         self.emit("=== Phase 1: Complete ===")
 
     def _run_datagen(self, exp_idx: Optional[int] = None) -> None:
-        """Run TPC-DI data generation (idempotent)."""
+        """Prepare the selected workload's shared source artifacts (idempotent)."""
+        if self._config.workload == "extended-tpcds":
+            repo = self._config.repo_dir
+            mgr = DockerManager(os.path.join(repo, "docker/docker-compose.extended-tpcds-datagen.yml"),
+                                project_name="extended-tpcds-datagen", env=self._config.base_env(), cwd=repo)
+            try:
+                with self._heartbeat("extended-tpcds/prepare"):
+                    mgr.build()
+                    mgr.up(detach=False, timeout=86400, stream_callback=self.emit)
+                code = mgr.get_exit_code("extended-tpcds-datagen")
+                if code != "0":
+                    raise RuntimeError(f"Extended TPC-DS preparation failed ({code}): {mgr.logs()[-2000:]}")
+            finally:
+                mgr.down()
+            return
         self.emit("  [datagen] Building images")
         repo = self._config.repo_dir
         sf = str(self._config.scale_factor)
@@ -551,7 +588,11 @@ class Orchestrator(PairedRunMixin):
         with self._heartbeat("datagen/build"):
             mgr.build(["tpc-di-gen", "spark-digen-delta"])
 
-        horizon = 2
+        horizon = self._config.refresh_horizon
+        datagen_timeout = 21600 if self._config.refresh_rates else 7200
+        if self._config.workload == "databricks-dense":
+            # The shared payload includes billions of rows and may also need Iceberg copies.
+            datagen_timeout = 86400
         initial_tables = None
         while True:
             mgr.update_env({"DIGEN_INCREMENTAL_BATCHES": str(horizon)})
@@ -577,7 +618,7 @@ class Orchestrator(PairedRunMixin):
                         # Explicitly attach both services: dependency output is
                         # otherwise hidden while Compose waits for the generator.
                         mgr.up(
-                            services=["tpc-di-gen", "spark-digen-delta"], detach=False, timeout=7200,
+                            services=["tpc-di-gen", "spark-digen-delta"], detach=False, timeout=datagen_timeout,
                             stream_callback=capture,
                         )
                     digen_exit = mgr.get_exit_code("tpc-di-gen")
@@ -607,8 +648,8 @@ class Orchestrator(PairedRunMixin):
                             logger.warning("Could not preserve %s: %s", generator_log, exc)
             if not self._config.repeated_refresh:
                 break
-            plan_path = os.path.join(repo, "mount", "raw", str(self._config.scale_factor),
-                                     "delta", "refresh-plan.json")
+            plan_name = "refresh-group.json" if self._config.refresh_rates else "refresh-plan.json"
+            plan_path = os.path.join(repo, "mount", "raw", sf, "delta", plan_name)
             with open(plan_path, encoding="utf-8") as plan_file:
                 plan = json.load(plan_file)
             if initial_tables is None:
@@ -643,9 +684,16 @@ class Orchestrator(PairedRunMixin):
         if inputs.repeated_refresh:
             with open(os.path.join(delta_dir, "refresh-plan.json"), encoding="utf-8") as plan_file:
                 refresh_plan = json.load(plan_file)
-        counts = collect_source_row_counts(
-            delta_dir, self._config.batch_count, refresh_plan=refresh_plan,
-        )
+        if inputs.workload == 'extended-tpcds':
+            counts = collect_extended_source_row_counts(os.path.join(
+                repo, 'mount', 'raw', str(inputs.scale_factor), 'extended-tpcds',
+                workload_cache_key(self._config)))
+            self.emit('  [datagen] Initial source storage: ' + json.dumps(
+                counts['preparation']['source_storage']))
+        else:
+            counts = collect_source_row_counts(
+                delta_dir, self._config.batch_count, refresh_plan=refresh_plan,
+            )
         counts.update({
             "scale_factor": inputs.scale_factor,
             "batch_2_days": inputs.batch_2_days,
@@ -655,6 +703,11 @@ class Orchestrator(PairedRunMixin):
                 )[:self._config.batch_count]
             },
         })
+        if inputs.workload == 'extended-tpcds':
+            counts["configured_insert_pct"].update({
+                number: batch['percentages']['insert_pct'] for number, batch in counts['batches'].items()
+                if 'percentages' in batch
+            })
         self._current_source_row_counts = counts
         if inputs.repeated_refresh:
             counts["configured_insert_pct"] = {
@@ -670,6 +723,11 @@ class Orchestrator(PairedRunMixin):
                     )
         for batch_num in range(1, self._config.batch_count + 1):
             batch = counts["batches"][str(batch_num)]
+            for operation, affected in batch.get('operation_rows', {}).items():
+                if operation != 'insert' and affected:
+                    by_table = ", ".join(f"{name}={rows:,}" for name, rows in affected.items())
+                    self.emit(f"  [datagen] Batch {batch_num} {operation} rows="
+                              f"{sum(affected.values()):,} ({by_table})")
             tables = ", ".join(
                 f"{table}={rows:,}" for table, rows in batch["tables"].items()
             )
@@ -678,21 +736,23 @@ class Orchestrator(PairedRunMixin):
                 f"{batch['total_rows']:,} (configured="
                 f"{counts['configured_insert_pct'][str(batch_num)]}%; {tables})"
             )
-        horizon = getattr(self, "_datagen_horizon", 2)
-        digen_dir = os.path.join(repo, "mount", "datagen-cache", str(inputs.scale_factor), "digen")
-        if inputs.repeated_refresh:
-            digen_dir = os.path.join(digen_dir, f"horizon-{horizon}")
         manifest = None
-        try:
-            manifest = load_generation_manifest(
-                digen_dir, scale_factor=inputs.scale_factor, incremental_batches=horizon,
-            )
-            # Augmented and repeated profiles re-window events, so only the
-            # standard profile maps generated files one-to-one onto Delta tables.
-            if not inputs.repeated_refresh and not inputs.batch_2_days:
-                validate_against_manifest(counts, manifest, counts["configured_insert_pct"])
-        except ValueError as exc:
-            counts["generation_error"] = str(exc)
+        # IVM-DS sources come from its own plan, not from DIGen.
+        if inputs.workload != 'extended-tpcds':
+            horizon = getattr(self, "_datagen_horizon", 2)
+            digen_dir = os.path.join(repo, "mount", "datagen-cache", str(inputs.scale_factor), "digen")
+            if inputs.repeated_refresh:
+                digen_dir = os.path.join(digen_dir, f"horizon-{horizon}")
+            try:
+                manifest = load_generation_manifest(
+                    digen_dir, scale_factor=inputs.scale_factor, incremental_batches=horizon,
+                )
+                # Augmented and repeated profiles re-window events, so only the
+                # standard profile maps generated files one-to-one onto Delta tables.
+                if not inputs.repeated_refresh and not inputs.batch_2_days:
+                    validate_against_manifest(counts, manifest, counts["configured_insert_pct"])
+            except ValueError as exc:
+                counts["generation_error"] = str(exc)
         if self._oat_run_id is not None:
             out_dir = os.path.join(
                 repo, "mount", "oat-state", self._oat_run_id,
@@ -897,6 +957,7 @@ class Orchestrator(PairedRunMixin):
                 engines=self._config.engines,
                 scale_factor=options.scale_factor,
                 limit=options.limit,
+                query_offset=options.query_offset or 0,
             )
         self.emit(
             f"  [compiler-bench] corpus {'(cached)' if meta.get('cached') else 'translated'}: "
@@ -1160,7 +1221,7 @@ class Orchestrator(PairedRunMixin):
         if self._config.schedule == "serial-host-parallel-cloud":
             self._run_serial_host_parallel_cloud()
         else:
-            if self._config.parallel:
+            if self._config.parallel and self._config.workload != "extended-tpcds":
                 self._init_parallel_staging(engine_configs)
 
             if self._config.parallel and len(engines) > 1:
@@ -1292,23 +1353,39 @@ class Orchestrator(PairedRunMixin):
         """Run every engine once and return the names that failed."""
         failed = []
         for name in self._config.engines:
+            build_error = getattr(self, '_engine_build_errors', {}).get(name)
+            if build_error:
+                self._result.engines[name] = EngineResult(
+                    engine=name, status='failed', error=f'Engine build failed: {build_error}',
+                    batches=[BatchResult(batch_num=n, status='skipped', error=build_error)
+                             for n in range(1, self._config.batch_count + 1)],
+                )
+                failed.append(name)
+                self.emit(f"  [{name}] build failed; continuing with remaining engines")
+                continue
             ec = engine_configs[name]
-            runner = EngineRunner(self._config, ec, self.emit, self._benchmark_id)
+            runner = None
             try:
+                shared = {"built_engine_images": self._shared_engine_images} if self._config.refresh_rates else {}
+                runner = EngineRunner(self._config, ec, self.emit, self._benchmark_id, **shared)
                 result = runner.run()
-            except OpenIvmValidationError as e:
-                # The runner has already cleaned up (compose-down + log capture
-                # in its finally). Preserve its partial result (batch
-                # statuses, durations, error) — don't build a stripped
-                # replacement — then re-raise so the OAT loop fails fast.
-                er = runner.result
+            except Exception as e:
+                # Preserve partial evidence when execution has started. IVM-DS
+                # continues after setup, execution or validation errors; other
+                # workloads retain exception propagation.
+                er = runner.result if runner is not None else EngineResult(engine=name)
                 er.status = "failed"
                 er.error = str(e)
                 self._result.engines[name] = er
+                if self._config.workload == "extended-tpcds":
+                    failed.append(name)
+                    self.emit(f"  [{name}] failed: {e}; continuing with remaining engines")
+                    continue
                 raise
             self._result.engines[name] = result
             if result.status == "failed":
                 failed.append(name)
+                self.emit(f"  [{name}] failed; continuing with remaining engines")
         return failed
 
     def _run_engines_parallel(self, engine_configs: Dict) -> None:
@@ -1323,9 +1400,8 @@ class Orchestrator(PairedRunMixin):
     def _run_engine_wave(self, engines: List[str], engine_configs: Dict) -> None:
         """Run a wave of engines in parallel.
 
-        Note: parallel mode is NOT truly fail-fast on OpenIvmValidationError —
-        we drain the remaining futures so no compose stacks dangle, then
-        propagate. PARALLEL=0 (serial) IS truly fail-fast.
+        A validation failure drains the remaining futures so no compose
+        stacks dangle, then propagates.
         """
         if not engines:
             return
@@ -1344,6 +1420,7 @@ class Orchestrator(PairedRunMixin):
                     self.emit,
                     self._benchmark_id,
                     storage_barrier=storage_barrier,
+                    built_engine_images=self._shared_engine_images if self._config.refresh_rates else None,
                 )
                 runners[name] = runner
                 futures[pool.submit(runner.run)] = (name, runner)
@@ -1470,52 +1547,14 @@ class Orchestrator(PairedRunMixin):
                 # at WARN level on failure regardless.
                 self._phase3_oat_chart(silent=True)
 
-                # FAIL-FAST: an OpenIVM validation diff is unrecoverable
-                # (the MV definition or refresh path is broken). Abort the
-                # sweep immediately, marking the remaining experiments as
-                # skipped so results.csv / chart-oat.png still render cleanly.
-                if self._oat_fatal_validation_error is not None:
-                    remaining = len(self._experiments) - (idx + 1)
-                    self.emit("")
-                    self.emit("=" * 78)
-                    self.emit("=== OAT SWEEP ABORTED — OpenIVM validation failure is FATAL ===")
-                    self.emit(f"  reason: {self._oat_fatal_validation_error}")
-                    self.emit(f"  experiment [{idx + 1}/{len(self._experiments)}] failed validation")
-                    self.emit(f"  skipping remaining {remaining} experiment(s)")
-                    self.emit("=" * 78)
-                    self._record_skipped_remaining(
-                        from_idx=idx + 1,
-                        reason=f"fail-fast: experiment {idx} had OpenIVM validation failure",
-                    )
-                    # Refresh master outputs + per-exp chart so the on-disk
-                    # state reflects the skips immediately — if the process
-                    # dies between here and _finalize_oat, artifacts are
-                    # still consistent.
-                    oat_runner.write_master_outputs(
-                        repo_dir=repo, oat_run_id=self._oat_run_id,
-                        experiments_file=self._experiments_file or "<n/a>",
-                        status="failed", started_at=self._oat_started_at,
-                        completed_at=None,
-                        total_duration_s=time.time() - oat_t0,
-                        per_experiment_dicts=self._oat_per_exp_dicts,
-                        error=f"fatal OpenIVM validation failure: {self._oat_fatal_validation_error}",
-                    )
-                    self._phase3_oat_chart(silent=True)
-                    break
-
             # Propagate per-experiment failures into the final sweep status.
-            # Skipped experiments (disk-guard OR fail-fast) don't downgrade — they
-            # are documented graceful outcomes — but a real engine/validation
-            # failure does.
+            # Every experiment runs; disk-guard skips don't downgrade, but a real
+            # engine/validation failure does.
             failed_count = sum(
                 1 for d in self._oat_per_exp_dicts if d.get("status") == "failed"
             )
             final_status = "failed" if failed_count > 0 else "completed"
-            if self._oat_fatal_validation_error is not None:
-                final_error = (
-                    f"fatal OpenIVM validation failure: {self._oat_fatal_validation_error}"
-                )
-            elif failed_count:
+            if failed_count:
                 final_error = (
                     f"{failed_count}/{len(self._experiments)} experiment(s) failed"
                 )
@@ -1527,39 +1566,6 @@ class Orchestrator(PairedRunMixin):
             logger.exception("OAT sweep failed")
             self._finalize_oat("failed", oat_t0, error=str(e))
 
-    def _record_skipped_remaining(self, from_idx: int, reason: str) -> None:
-        """Write skipped per-experiment dicts for every experiment in [from_idx, N).
-
-        Used by fail-fast: an OpenIVM validation diff aborts the sweep, but
-        we still want results.csv and chart-oat.png to render with a complete
-        row count so the observer can see exactly which experiments never ran.
-        """
-        repo = self._config.repo_dir
-        now = oat_runner.iso_now()
-        disk_pct = oat_runner.disk_check_pct_free(repo)
-        for skip_idx in range(from_idx, len(self._experiments)):
-            skip_inp = self._experiments[skip_idx]
-            skip_dict = oat_runner.build_per_experiment_dict(
-                exp_idx=skip_idx, inputs=skip_inp, result=None,
-                status="skipped", started_at=now, ended_at=now,
-                wall_clock_s=0.0, disk_free_pct=disk_pct,
-                error=None, skip_reason=reason,
-                repo_dir=repo, benchmark_id=None,
-            )
-            self._oat_per_exp_dicts.append(skip_dict)
-            try:
-                oat_runner.write_per_experiment_outputs(
-                    repo, self._oat_run_id, skip_idx, skip_dict
-                )
-            except Exception as we:
-                self.emit(f"  [oat-output] WARN: skipped-write failed for exp {skip_idx}: {we}")
-                logger.exception("OAT skipped write failed for exp %d", skip_idx)
-            self._persist_oat_experiment_row(skip_idx, skip_inp, skip_dict)
-            self.emit(
-                f"  [oat-skip] experiment [{skip_idx + 1}/{len(self._experiments)}] "
-                f"{skip_inp.label or f'exp-{skip_idx}'} → SKIPPED ({reason})"
-            )
-
     def _phase0_one_time_prep(self, experiments: List[ExperimentInputs]) -> None:
         """Run teardown, mount-clean, dir pre-create, and BUILDS once per OAT sweep.
 
@@ -1568,6 +1574,8 @@ class Orchestrator(PairedRunMixin):
         """
         # Compute union of engines so phase1 includes all relevant builds.
         union_engines: List[str] = []
+        self._prepared_rates = None
+        self._shared_engine_images.clear()
         for inp in experiments:
             for e in inp.engines:
                 if e not in union_engines:
@@ -1575,6 +1583,7 @@ class Orchestrator(PairedRunMixin):
         # Stash original config + temporarily widen engines for the build phase.
         # We restore the per-experiment config inside the loop via _apply_experiment.
         original_engines = list(self._config.engines)
+        self._config.workload = next((e.workload for e in experiments if e.workload != "extended-tpcds"), "extended-tpcds")
         self._config.engines = union_engines
         try:
             self._teardown_existing()
@@ -1588,11 +1597,12 @@ class Orchestrator(PairedRunMixin):
             first = experiments[0]
             self._config.scale_factor = first.scale_factor
             self._pre_create_dirs()
-            # Builds only — no datagen here. Each experiment runs its own datagen.
+            # Build shared libraries and the batch loader before preparing sources.
             # The compiler-bench decision comes from the experiments themselves:
             # per-experiment env is applied later, in the loop.
             self._phase1_prep(
                 include_datagen=False,
+                extended_tpcds=any(inp.workload == "extended-tpcds" for inp in experiments),
                 compiler_bench=any(
                     inp.feature_flags.compiler_bench for inp in experiments
                 ),
@@ -1624,6 +1634,10 @@ class Orchestrator(PairedRunMixin):
 
         ok, pct_free = oat_runner.disk_check_ok(repo, min_free_pct)
         if not ok:
+            if self._prepared_rates:
+                oat_runner.disk_cleanup_after_experiment(repo, self._prepared_rates[0], (), emit=self.emit)
+                self._prepared_rates = None
+                self._shared_engine_images.clear()
             self.emit(f"  [oat-disk-guard] only {pct_free:.1f}% free (need ≥{min_free_pct:.1f}%) — SKIPPING")
             exp_dict = oat_runner.build_per_experiment_dict(
                 exp_idx=exp_idx, inputs=inputs, result=None,
@@ -1641,6 +1655,9 @@ class Orchestrator(PairedRunMixin):
         status = "completed"
         error: Optional[str] = None
         ran_cleanup = False
+        refresh_group_key = None
+        shared_sources_ready = False
+        ok_post = False
         # Initialise the per-experiment result holder BEFORE any operation
         # that can raise — otherwise a failure in `_apply_experiment` /
         # `_init_benchmark_run_record_from_config` would leave the previous
@@ -1668,7 +1685,17 @@ class Orchestrator(PairedRunMixin):
             elif self._compiler_bench_enabled():
                 self.emit("  [datagen] Skipped: compiler-bench uses its own TPC-C data")
             else:
-                self._run_datagen(exp_idx)
+                refresh_group_key = self._refresh_group_key(inputs)
+                if refresh_group_key is None or self._prepared_rates != refresh_group_key:
+                    self._prepared_rates = None
+                    self._run_datagen(exp_idx)
+                else:
+                    self.emit("  [datagen] Reusing one prepared source stream across refresh percentages")
+                if refresh_group_key is not None:
+                    self._prepared_rates = refresh_group_key
+                    shared_sources_ready = True
+                    delta_dir = Path(repo) / "mount" / "raw" / str(inputs.scale_factor) / "delta"
+                    activate_refresh_rate(delta_dir, inputs.refresh_pct, inputs.refresh_count)
                 self._record_source_row_counts(exp_idx, inputs)
 
             # Re-check disk AFTER datagen. SF=1000 may blow the threshold
@@ -1680,7 +1707,6 @@ class Orchestrator(PairedRunMixin):
                     f"disk_free {post_dg_pct:.1f}% < {min_free_pct:.1f}% after datagen — "
                     f"aborting experiment to keep host alive"
                 )
-
             # Translate the corpus before any engine starts, so a translation
             # failure surfaces once here rather than N times mid-run.
             if self._compiler_bench_enabled():
@@ -1694,17 +1720,6 @@ class Orchestrator(PairedRunMixin):
             else:
                 self._run_benchmark_repetitions()
 
-        except OpenIvmValidationError as e:
-            # FAIL-FAST: a correctness diff means the MV definition or refresh
-            # path is broken. Remaining experiments would just reproduce the
-            # same bug at higher cost, so we abort the OAT sweep immediately
-            # after marking this experiment failed. _run_oat reads this state.
-            status = "failed"
-            error = str(e)
-            self._oat_fatal_validation_error = str(e)
-            self.emit(f"  [oat] experiment FATALLY FAILED on OpenIVM validation: {e}")
-            self.emit(f"  [oat] FAIL-FAST — aborting OAT sweep after this experiment")
-            logger.exception("OAT experiment %d had fatal OpenIVM validation failure", exp_idx)
         except Exception as e:
             status = "failed"
             error = str(e)
@@ -1729,16 +1744,28 @@ class Orchestrator(PairedRunMixin):
                     f"exp-{exp_idx:03d}", "forensics",
                 )
             self._emit_spark_metrics(exp_idx, inputs)
+            next_idx = exp_idx + 1
+            keep_raw = (
+                shared_sources_ready
+                and ok_post
+                and next_idx < len(self._experiments)
+                and self._refresh_group_key(self._experiments[next_idx]) == refresh_group_key
+            )
             try:
                 oat_runner.disk_cleanup_after_experiment(
                     repo_dir=repo, scale_factor=inputs.scale_factor,
                     engines=inputs.engines, emit=self.emit,
                     failure_archive_dir=archive_dir,
+                    keep_raw=keep_raw,
                 )
                 ran_cleanup = True
             except Exception as ce:
                 self.emit(f"  [oat-cleanup] WARN: {ce}")
                 logger.exception("OAT cleanup failed for exp %d", exp_idx)
+            if not keep_raw:
+                self._prepared_rates = None
+                if refresh_group_key is not None:
+                    self._shared_engine_images.clear()
 
         ended_at = oat_runner.iso_now()
         wall_s = time.time() - exp_t0
@@ -1817,6 +1844,13 @@ class Orchestrator(PairedRunMixin):
             f"cleanup={'ok' if ran_cleanup else 'FAILED'} ==="
         )
 
+    @staticmethod
+    def _refresh_group_key(inputs: ExperimentInputs):
+        if inputs.refresh_rates:
+            return (inputs.scale_factor, inputs.workload, inputs.refresh_count,
+                    inputs.refresh_rates, inputs.refresh_horizon, "risingwave" in inputs.engines)
+        return None
+
     def _apply_experiment(self, inputs: ExperimentInputs) -> None:
         """Mutate ``self._config`` + ``os.environ`` to match this experiment's knobs."""
         self._config.repeated_refresh = inputs.repeated_refresh
@@ -1824,8 +1858,11 @@ class Orchestrator(PairedRunMixin):
         self._config.refresh_count = inputs.refresh_count
         self._config.refresh_pct = inputs.refresh_pct
         self._config.legacy_batch_count = inputs.legacy_batch_count
+        self._config.refresh_rates = inputs.refresh_rates
+        self._config.refresh_horizon = inputs.refresh_horizon
         self._config.scale_factor = inputs.scale_factor
         self._config.batch_2_days = inputs.batch_2_days
+        self._config.extended_tpcds = inputs.extended_tpcds
         self._config.batch_1_pct = inputs.batch_1_pct
         self._config.batch_2_pct = inputs.batch_2_pct
         self._config.batch_3_pct = inputs.batch_3_pct
@@ -1941,6 +1978,9 @@ class Orchestrator(PairedRunMixin):
         self._phase3_oat_chart()
         self._dump_server_log_into_oat_state()
         try:
+            if self._prepared_rates:
+                oat_runner.disk_cleanup_after_experiment(repo, self._prepared_rates[0], (), emit=self.emit)
+                self._prepared_rates = None
             oat_runner.disk_cleanup_datagen_cache(repo, self.emit)
         except OSError as e:
             self.emit(f"  [oat-cleanup] WARN failed to wipe datagen cache: {e}")

@@ -1,0 +1,31 @@
+{
+  "_design_notes": [
+    "Keep all three arrival weights. Shortening the plan changes the initialization cutoff.",
+    "Dispatch one engine at a time with experiments_engines."
+  ],
+  "baseline": {
+    "workload": "ivm-ds",
+    "scale_factor": 100,
+    "engines": ["databricks-enzyme"],
+    "schedule": "serial",
+    "parallel": false,
+    "batch_1_pct": "100", "batch_2_pct": "1", "batch_3_pct": "0.01",
+    "batch_2_update_pct": "0", "batch_2_delete_pct": "0",
+    "batch_3_update_pct": "0", "batch_3_delete_pct": "0",
+    "ivm_ds": {
+      "mode": "insertion", "report_date": "2002-12-31", "batches": 3,
+      "statement_timeout_s": 3600, "validation_timeout_s": 14400, "fallback_policy": "strict",
+      "databricks_require_serverless": true
+    },
+    "feature_flags": {
+      "storage_metrics": true, "openivm_validate": false, "preserve_raw": true,
+      "spark_metrics_capture": false, "openivm_profile_refresh": true
+    },
+    "databricks_refresh_policy": "FULL",
+    "databricks_dbt_threads": 8,
+    "spark_tunables": {"shuffle_partitions": 256, "refresh_adaptive_broadcast": false}
+  },
+  "experiments": [
+    {"label": "IVM-DS SF100 Databricks FULL, storage after initialization and each refresh"}
+  ]
+}

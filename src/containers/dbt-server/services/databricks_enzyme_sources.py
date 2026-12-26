@@ -73,6 +73,7 @@ from databricks.sdk.core import Config, oauth_service_principal
 from databricks.sdk.errors import NotFound
 
 from sql_catalog import load_sql
+from services.ducklake_sources import mutation_sql
 from services.source_cache import (
     STAGING_TABLES,
     batch_cache_root,
@@ -267,6 +268,17 @@ def _server_hostname() -> str:
 
 def _http_path() -> str:
     return os.environ["DATABRICKS_SQL_HTTP_PATH"]
+
+
+def warehouse_settings() -> dict:
+    """Capture configured compute, excluding credentials and connection URLs."""
+    warehouse_id = _http_path().rstrip('/').rsplit('/', 1)[-1]
+    settings = _workspace_client().warehouses.get(id=warehouse_id).as_dict()
+    keys = ('id', 'enable_serverless_compute', 'enable_photon', 'warehouse_type',
+            'cluster_size', 'min_num_clusters', 'max_num_clusters', 'auto_stop_mins')
+    return {'status':'ok', **{key:settings.get(key) for key in keys},
+            'channel':(settings.get('channel') or {}).get('name'),
+            'scope':'SQL warehouse; Enzyme refresh uses separate managed pipeline compute'}
 
 
 def _credentials_provider():
@@ -769,7 +781,8 @@ def append_sources(batch_num: int, sf: int) -> dict:
     Steps:
       1. Idempotently seed the per-batch staging dirs into the shared
          cache (``_UPLOADED_BATCH<N>`` marker).
-      2. ``INSERT INTO exp_<ts>_data.staging_<t> BY NAME SELECT * FROM
+      2. Apply updates and deletes to the private staging tables.
+      3. ``INSERT INTO exp_<ts>_data.staging_<t> BY NAME SELECT * FROM
          delta.`/Volumes/_shared_cache/.../sf=<N>/staging_batch<N>/<t>```
          for each staging table — server-side, no client bytes.
 
@@ -796,8 +809,14 @@ def append_sources(batch_num: int, sf: int) -> dict:
         )
 
     ds = data_schema()
+    batches = generated_batch_dirs(RAW_DELTA_DIR, batch_num)
+    statements, _ = mutation_sql(
+        batch_num, "databricks-enzyme", lambda name: f"`{CATALOG}`.`{ds}`.`{name}`"
+    )
+    for statement in statements:
+        _execute(statement)
     tables_inserted = 0
-    for t, _local_batch in generated_batch_dirs(RAW_DELTA_DIR, batch_num):
+    for t, _local_batch in batches:
         remote = _cache_section_path(
             sf, batch_num, f"staging_batch{batch_num}/{t}"
         )
@@ -830,6 +849,7 @@ def append_sources(batch_num: int, sf: int) -> dict:
         "files_uploaded": files_uploaded,
         "files_skipped": 0,
         "tables_appended": tables_inserted,
+        "mutation_statements": len(statements),
     }
 
 

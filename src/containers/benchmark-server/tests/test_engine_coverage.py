@@ -302,6 +302,58 @@ class CoverageCliTest(unittest.TestCase):
                 self.assertEqual(json.loads(output.read_text())["passed"], code == 0)
                 self.assertTrue(output.with_suffix(".md").is_file())
 
+    def ivm_ds_state(self):
+        state = run_state()
+        experiment = state["experiments"][0]
+        experiment["source_row_counts"] = {"batches": {
+            "1": {"tables": {"a": 100, "b": 50}},
+            "2": {"tables": {"a": 3}, "operation_rows": {"insert": {"a": 3}, "update": {"b": 2}, "delete": {"b": 1}}},
+        }}
+        measured = {
+            1: {"status": "ok", "tables": {"a": {"status": "ok", "rows_added": 100, "rows_removed": 0,
+                                                  "files_added": 1, "files_removed": 0, "deletion_vectors": False},
+                                            "b": {"status": "ok", "rows_added": 50, "rows_removed": 0,
+                                                  "files_added": 1, "files_removed": 0, "deletion_vectors": False}}},
+            2: {"status": "error:RuntimeError: x", "tables": {
+                "a": {"status": "ok", "rows_added": 3, "rows_removed": 0, "files_added": 1, "files_removed": 0},
+                "b": {"status": "error:RuntimeError: x"}}},
+        }
+        for engine, storage in (("spark", "delta"), ("duckdb", "ducklake")):
+            for batch in experiment["engines"][engine]["batches"][:2]:
+                result = {"source_storage": storage}
+                if engine == "spark":
+                    result["source_input_rows"] = measured[batch["batch_num"]]
+                batch["extra"] = {"workload": "extended-tpcds", "engine_result": result}
+        return state
+
+    def test_source_input_rows_csv_puts_logical_next_to_physical(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, output = self.run_cli(directory, experiments_text(), self.ivm_ds_state())
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with (output.parent / "source-input-rows.csv").open() as handle:
+                rows = list(coverage.csv.DictReader(handle))
+            self.assertEqual(list(rows[0]), coverage.INPUT_COLUMNS)
+            by_key = {(r["engine"], r["batch"], r["table"]): r for r in rows}
+            self.assertEqual(len(rows), 8)
+            self.assertEqual(by_key[("spark", "1", "a")]["logical_inserts"], "100")
+            spark_b = by_key[("spark", "2", "b")]
+            self.assertEqual((spark_b["logical_updates"], spark_b["logical_deletes"], spark_b["status"]),
+                             ("2", "1", "error:RuntimeError: x"))
+            self.assertEqual(by_key[("spark", "2", "a")]["physical_rows_added"], "3")
+            self.assertEqual(by_key[("duckdb", "2", "b")]["status"], "not_supported")
+            markdown = output.with_suffix(".md").read_text()
+            self.assertIn("- `spark`: 6 → +3 / −0 (error)", markdown)
+            self.assertIn("- `duckdb`: 6 → not_supported", markdown)
+
+    def test_source_input_rows_csv_only_for_ivm_ds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_cli(directory, experiments_text(), run_state())
+            self.assertFalse((Path(directory) / "out/source-input-rows.csv").exists())
+        broken = self.ivm_ds_state()
+        broken["experiments"][0]["source_row_counts"] = {"batches": {"2": {"operation_rows": {"insert": {"a": "x"}}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(coverage.write_input_rows(broken, Path(directory) / "s.csv"), "")
+
     def test_missing_latest_symlink_falls_back_to_the_only_run(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory) / "oat-state/oat-1"
@@ -334,6 +386,9 @@ class CoverageCliTest(unittest.TestCase):
 class ReporterTest(unittest.TestCase):
     def report(self, verdict, outcome="success", extra_env=None):
         with tempfile.TemporaryDirectory() as directory:
+            # Reporter chart paths are relative to its working directory.
+            # Keep fixture charts out of the real CI artifact directory.
+            (Path(directory) / 'tools').symlink_to(REPO / 'tools', target_is_directory=True)
             summary = Path(directory) / "summary.md"
             coverage_file = Path(directory) / "engine-coverage.json"
             if verdict is not None:
@@ -347,7 +402,7 @@ class ReporterTest(unittest.TestCase):
             }
             if extra_env:
                 env.update(extra_env)
-            result = subprocess.run(["bash", str(REPORTER)], text=True, capture_output=True, env=env)
+            result = subprocess.run(["bash", str(REPORTER)], text=True, capture_output=True, env=env, cwd=directory)
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout if extra_env and extra_env.get("DRY_RUN") == "1" else summary.read_text()
 

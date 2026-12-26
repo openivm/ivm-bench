@@ -133,7 +133,7 @@ def append_source_tables(connection, raw_delta_dir: Path, batch_num: int):
     """Apply one batch once; a failed or uncertain write remains claimed."""
     if not connection.autocommit:
         raise ValueError("Materialize source loading requires autocommit for the replay guard")
-    if batch_num not in (2, 3):
+    if batch_num < 2:
         raise ValueError(f"Unsupported Materialize batch: {batch_num}")
     buckets = _mutation_buckets(batch_num)
     paths = {
@@ -146,6 +146,12 @@ def append_source_tables(connection, raw_delta_dir: Path, batch_num: int):
 
     relation = sql.Identifier("tpcdi", "_benchmark_batches").as_string(connection)
     with connection.cursor() as cursor:
+        # Even insert-only batches update the replay guard after COPY. Set the
+        # session limit before claiming the batch, since we cannot retry it.
+        cursor.execute(load_sql(
+            "materialize-emulator", "inline", "dbt_server/services_materialize_fence/set_timeout",
+            seconds=3600,
+        ))
         cursor.execute(load_sql(
             "materialize-emulator", "inline", "dbt_server/services_materialize_sources/read_batch_state",
             relation=relation,

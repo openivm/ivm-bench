@@ -1,7 +1,13 @@
 """Configuration models for benchmark orchestration."""
 
 import os
-from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+import re
+from decimal import Decimal, InvalidOperation
+from datetime import date
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
 from models.refresh import refresh_batch_count, refresh_env, validate_legacy_batch_count, validate_refresh
@@ -42,6 +48,7 @@ class EngineConfig:
     dbt_server_resources: ResourceAllocation
     project_name: str = ""
     staging_dir: str = ""
+    compose_overrides: List[str] = field(default_factory=list)
 
     def __post_init__(self):
         if not self.project_name:
@@ -110,6 +117,14 @@ class EngineConfig:
             env["DUCKDB_OPENIVM_VALIDATE_MEM_LIMIT"] = f"{validate_mem_gb}GB"
             env["DUCKDB_OPENIVM_THREADS"] = str(self.main_resources.cpus)
         return env
+
+
+# Public workload names. IVM-DS (formerly Fabric-DS) keeps its internal key.
+WORKLOAD_ALIASES = {"tpc-di": "standard", "ivm-ds": "extended-tpcds"}
+
+
+def canonical_workload(name):
+    return WORKLOAD_ALIASES.get(name, name)
 
 
 ENGINE_PORTS = {
@@ -194,15 +209,97 @@ def is_cloud_engine(name: str) -> bool:
     return name in CLOUD_ENGINES
 
 
+# Options of the pre-December-2026 generator, rejected in new experiments.
+RETIRED_IVM_DS_OPTIONS = ("profile", "source_size_gb")
+
+
+@dataclass
+class ExtendedTPCDSOptions:
+    skew: str = "normal"  # owner-account concentration: normal (top 25%) or skewed (production 74.7%)
+    mode: str = "mixed"
+    seed: int = 17
+    report_date: str = "2002-12-31"
+    history_months: int = 12
+    batches: int = 3
+    query_cohort: str = "all"
+    mutation_cohort: str = "all"
+    # default, or hot|cold|pNN: one ext_account_profile version of one account
+    # (chosen by customer fanout) replaces the single maintenance batch.
+    change_target: str = "default"
+    fallback_policy: str = "table"  # rejected CREATE MV may use an explicit table fallback
+    statement_timeout_s: float = 300.0
+    validation_timeout_s: float = 14400.0
+    databricks_require_serverless: bool = False
+
+    def __post_init__(self):
+        if type(self.databricks_require_serverless) is not bool:
+            raise ValueError('databricks_require_serverless must be a boolean')
+        if self.skew not in ("normal", "skewed"):
+            raise ValueError("IVM-DS skew must be normal or skewed")
+        if self.mode == "days":
+            raise ValueError("IVM-DS days mode was removed; use insertion")
+        if self.mode not in ("insertion", "updates", "deletes", "repeated_insertions", "mixed"):
+            raise ValueError("unknown Extended TPC-DS mode")
+        if any(type(value) is not int or value < 1 for value in (self.history_months, self.batches)):
+            raise ValueError("history and batches must be positive integers")
+        if type(self.seed) is not int:
+            raise ValueError("extension seed must be an integer")
+        date.fromisoformat(self.report_date)
+        if self.query_cohort not in ("all", "hot", "cold") or self.mutation_cohort not in ("all", "hot", "cold"):
+            raise ValueError("cohort must be all, hot or cold")
+        if not (self.change_target in ("default", "hot", "cold") or re.fullmatch(r"p(\d+(\.\d+)?)", str(self.change_target))
+                and 0 < float(self.change_target[1:]) <= 100):
+            raise ValueError("change target must be default, hot, cold or pNN with 0 < NN <= 100")
+        if self.change_target != "default" and self.batches != 2:
+            raise ValueError("a change target probe needs exactly two batches")
+        if self.fallback_policy not in ("table", "strict"):
+            raise ValueError("fallback policy must be table or strict")
+        if not math.isfinite(self.statement_timeout_s) or self.statement_timeout_s <= 0:
+            raise ValueError("statement timeout must be positive and finite")
+        if (isinstance(self.validation_timeout_s,bool) or not isinstance(self.validation_timeout_s,(int,float))
+                or not math.isfinite(self.validation_timeout_s) or self.validation_timeout_s <= 0):
+            raise ValueError("validation timeout must be positive and finite")
+
+    def steps(self, config):
+        return [{"insert_pct": getattr(config, f"batch_{min(number, 3)}_pct"),
+                 "update_pct": getattr(config, f"batch_{min(number, 3)}_update_pct"),
+                 "delete_pct": getattr(config, f"batch_{min(number, 3)}_delete_pct")}
+                for number in range(2, self.batches + 1)]
+
+
+def workload_cache_key(config):
+    options = asdict(config.extended_tpcds)
+    # Validation policy does not change the immutable source/mutation plan.
+    options.pop('validation_timeout_s')
+    options.pop('databricks_require_serverless')
+    # Default runs keep the cache keys they had before change targets existed.
+    if options['change_target'] == 'default':
+        options.pop('change_target')
+    # The preparation version (prepare_experiment.py) keeps preserved raw caches
+    # from serving plans built with older batch semantics.
+    payload = {"workload": config.workload, "preparation_version": 13, "scale_factor": config.scale_factor,
+               "options": options, "initial_pct": config.batch_1_pct,
+               "steps": config.extended_tpcds.steps(config)}
+    if config.extended_tpcds.mode == "updates":
+        payload["update_selection"] = "consecutive_seeded_buckets"
+    if config.extended_tpcds.skew != "normal":
+        # Skewed datasets no longer change containers or the orphan account.
+        payload["skew_scope"] = "owner_assignment_only"
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
 @dataclass
 class BenchmarkConfig:
     """Top-level benchmark configuration."""
-    scale_factor: int = 3
+    scale_factor: float = 3
+    extended_tpcds: ExtendedTPCDSOptions = field(default_factory=ExtendedTPCDSOptions)
     benchmark_runs: int = 1
     repeated_refresh: bool = False
     workload: str = "standard"
     refresh_count: int = 20
     refresh_pct: str = "1"
+    refresh_rates: tuple[str, ...] = ()
+    refresh_horizon: int = 2
     legacy_batch_count: int = 3
     prebuilt_images: bool = False
     batch_2_days: int = 0
@@ -234,15 +331,42 @@ class BenchmarkConfig:
     repo_dir: str = "/repo"
 
     def __post_init__(self):
-        validate_refresh(self)
+        if self.workload != "extended-tpcds":
+            validate_refresh(self)
         validate_legacy_batch_count(self.legacy_batch_count)
         self.benchmark_runs = max(1, int(self.benchmark_runs))
         self.batch_2_days = int(self.batch_2_days)
         if self.batch_2_days < 0 or self.batch_2_days > 364:
             raise ValueError("batch_2_days must be between 0 and 364")
 
+        sf = float(self.scale_factor)
+        if not math.isfinite(sf) or sf <= 0 or (self.workload != "extended-tpcds" and not sf.is_integer()):
+            raise ValueError("scale factor must be positive; TPC-DI requires an integer")
+        self.scale_factor = int(sf) if sf.is_integer() else sf
+        if self.workload == "extended-tpcds" and set(self.engines) - ENGINE_PORTS.keys():
+            raise ValueError("Extended TPC-DS supports registered benchmark engines only")
+        if self.workload == "extended-tpcds" and (self.repeated_refresh or self.refresh_rates or self.refresh_horizon != 2):
+            raise ValueError("Extended TPC-DS uses its own mutation schedule; repeated_refresh is TPC-DI only")
+
+        if self.workload == "extended-tpcds":
+            try:
+                initial = Decimal(str(self.batch_1_pct))
+                if not initial.is_finite() or not 0 <= initial <= 100:
+                    raise ValueError("initial percentage must be finite and between 0 and 100")
+                for step in self.extended_tpcds.steps(self):
+                    insert, update, delete = [Decimal(str(step[key])) for key in ("insert_pct", "update_pct", "delete_pct")]
+                    if any(not value.is_finite() or not 0 <= value <= 100 for value in (insert,update,delete)) or update+delete > 100:
+                        raise ValueError("invalid mutation percentages")
+                    mode = self.extended_tpcds.mode
+                    if (mode in ("insertion","repeated_insertions") and (update or delete)) or (mode == "updates" and (insert or delete)) or (mode == "deletes" and (insert or update)):
+                        raise ValueError("batch percentages conflict with the selected mutation mode")
+            except InvalidOperation as error:
+                raise ValueError("mutation percentages must be numbers") from error
+
     @property
     def batch_count(self) -> int:
+        if self.workload == "extended-tpcds":
+            return self.extended_tpcds.batches
         return refresh_batch_count(self.repeated_refresh, self.refresh_count, self.legacy_batch_count)
 
     def base_env(self) -> Dict[str, str]:
@@ -265,6 +389,10 @@ class BenchmarkConfig:
             "SCALE_FACTOR": str(self.scale_factor),
             "DATAGEN_CPUS": str(datagen_cpus),
             "DATAGEN_HEAP": f"{datagen_heap_gb}g",
+            "WORKLOAD": self.workload,
+            "EXTENDED_TPCDS_OPTIONS": json.dumps(asdict(self.extended_tpcds)),
+            "EXTENDED_TPCDS_CACHE_KEY": workload_cache_key(self),
+            "EXTENDED_TPCDS_STEPS": json.dumps(self.extended_tpcds.steps(self)),
             "BENCHMARK_RUNS": str(self.benchmark_runs),
             "TPCDI_BATCH_2_DAYS": str(self.batch_2_days),
             "BATCH_1_INSERT_PCT": self.batch_1_pct,

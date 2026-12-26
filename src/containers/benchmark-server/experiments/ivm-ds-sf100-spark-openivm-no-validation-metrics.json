@@ -1,0 +1,46 @@
+{
+  "baseline": {
+    "workload": "ivm-ds",
+    "scale_factor": 100,
+    "engines": [
+      "spark-openivm"
+    ],
+    "schedule": "serial",
+    "parallel": false,
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "batch_2_update_pct": "0",
+    "batch_2_delete_pct": "0",
+    "batch_3_update_pct": "0",
+    "batch_3_delete_pct": "0",
+    "ivm_ds": {
+      "mode": "insertion",
+      "report_date": "2002-12-31",
+      "batches": 3,
+      "statement_timeout_s": 3600,
+      "fallback_policy": "strict",
+      "validation_timeout_s": 14400
+    },
+    "feature_flags": {
+      "openivm_validate": false,
+      "storage_metrics": false,
+      "preserve_raw": true,
+      "spark_metrics_capture": true,
+      "openivm_profile_refresh": true,
+      "extended_spark_profile": true,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true
+    },
+    "spark_tunables": {
+      "shuffle_partitions": 256,
+      "refresh_adaptive_broadcast": false
+    }
+  },
+  "experiments": [
+    {
+      "label": "IVM-DS SF100, production-calibrated, insertion 100/1/0.01, spark-openivm, validation OFF, Spark metrics + extended profile"
+    }
+  ]
+}
