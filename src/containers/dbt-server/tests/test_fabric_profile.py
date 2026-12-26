@@ -229,6 +229,24 @@ class FabricProfileTest(unittest.TestCase):
                 client.execute_read("SELECT COUNT(*) FROM existing_model")
         self.assertEqual(self.post.call_count, 1)
 
+    def test_idempotent_session_ddl_is_reissued_once_after_missing_result(self):
+        statement = self.output([], [])
+        session = self.get.return_value
+        missing = Mock(status_code=404, text='{"message":"Statement not found"}')
+        self.get.side_effect = [session] + [missing] * 21 + [statement]
+        responses = [Mock(status_code=200), Mock(status_code=200)]
+        for response, statement_id in zip(responses, (17, 18)):
+            response.json.return_value = {"id": statement_id}
+        self.post.side_effect = responses
+        with patch("dbt.adapters.fabricspark.livysession.time.sleep"), \
+                patch("services.fabric.logger.warning"), \
+                fabric.ProfileClient(require_tabular=False) as client:
+            client.execute_idempotent("CREATE OR REPLACE TEMPORARY VIEW expected AS SELECT 1")
+        self.assertEqual(self.post.call_count, 2)
+        self.assertTrue(self.get.call_args.args[0].endswith("/statements/18"))
+        self.connect.assert_not_called()
+        self.delete.assert_not_called()
+
     def test_mutating_commands_are_not_reissued_after_missing_result(self):
         from dbt_common.exceptions import DbtRuntimeError
 

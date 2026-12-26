@@ -165,12 +165,15 @@ variants because the batch set is part of both. Parquet written before this fiel
 
 ## Publishing
 
-`tools/dashboard-paired-publish.sh <file> <blob-name>` uploads to the `parquet-openivm-spark` container with the
-shared storage key (`BASE64_ENV` or the three `BENCHMARK_STORAGE_ACCOUNT_*` variables). Blobs carry the metadata
+`openivm-spark` invokes its pinned `tools/dashboard-paired-publish.sh <file> <blob-name>` with **Spark's**
+`BASE64_ENV` or exported `BENCHMARK_STORAGE_ACCOUNT_NAME`, `BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC`
+and `BENCHMARK_STORAGE_CONTAINER_SAS_URL`. Only the `ivmbench/parquet-openivm-spark` [container SAS](benchmark-storage/README.md)
+is accepted. Supply `PAIRED_RUN_ID` and `PAIRED_RUN_ATTEMPT` separately. The upload receipt contains
+`status`, the unsigned public `url`, `etag` and `blob`. Blobs carry the metadata
 `producer=openivm_spark_sf100`, `run_id` and `run_attempt`. Only canonical names are accepted:
 `<sha>.parquet`, `<sha>.manifest.json` and `<sha>.<run>.<attempt>.(main|pr|comparison).png`. An older run or
 attempt never overwrites a newer one (exit 3), an unowned blob is never replaced (exit 4), only the SF100 workload
 (`scale_factor=100`, `tpc-di/standard/sf100`) is accepted, and a manifest is accepted only if its hash, size, executions,
 `input_id`, `config_id`, validation fields and benchmark commit match the Parquet beside it.
 `dashboard-paired-publish.sh cleanup [--days 30] [--dry-run]` deletes only owned canonical blobs older than the
-limit and rejects any other argument before deleting anything. The ordinary `parquet` container publisher and its 365-day history are unchanged.
+limit and rejects any other argument before deleting anything. Bench publishes its separate 365-day history to `parquet-ivm-bench`.

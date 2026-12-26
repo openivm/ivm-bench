@@ -18,6 +18,22 @@ from services.storage_sync import storage_snapshot_barrier  # noqa: E402
 
 
 class EngineFailureIsolationTest(unittest.TestCase):
+    @patch("services.engine_runner.requests.post")
+    def test_feldera_control_requires_a_confirmed_engine_failure(self, post):
+        import requests
+
+        runner = EngineRunner.__new__(EngineRunner)
+        runner._dbt_url = "http://dbt"
+        response = post.return_value
+        response.status_code = 502
+        response.raise_for_status.side_effect = requests.HTTPError("bad gateway")
+        response.json.return_value = {"error": "bad gateway"}
+        with self.assertRaises(requests.HTTPError):
+            runner._feldera_control("resume")
+        response.json.return_value = {"failure_kind": "engine", "error": "Stopped: no storage space"}
+        with self.assertRaisesRegex(EngineExecutionError, "Stopped: no storage space"):
+            runner._feldera_control("resume")
+
     def test_dynamic_dbt_port_updates_the_health_check_url(self):
         runner = EngineRunner.__new__(EngineRunner)
         runner._dynamic_dbt_port = True
@@ -671,6 +687,24 @@ class OpenIvmValidationHookTest(unittest.TestCase):
             post.return_value.json.return_value = {"status": "failed", "validation_method": "count_hash_rounded"}
             with self.assertRaisesRegex(OpenIvmValidationError, "validation failed"):
                 self.runner(repo, 10)._validate_spark_openivm("run", 2)
+
+    def test_lost_statement_is_reported_as_not_compared_rather_than_a_row_diff(self):
+        from tempfile import TemporaryDirectory
+        from services.engine_runner import OpenIvmValidationError
+        failures = [
+            {"schema": "s", "name": "lost", "diff_count": -1,
+             "error": "Runtime Error\n  Livy statement poll failed (HTTP 404)"},
+            {"schema": "s", "name": "wrong", "diff_count": 3},
+        ]
+        with TemporaryDirectory() as repo, patch("services.engine_runner.requests.post") as post:
+            post.return_value = Mock(status_code=500)
+            post.return_value.json.return_value = {"status": "failed", "failures": failures}
+            with self.assertRaises(OpenIvmValidationError) as raised:
+                self.runner(repo, 100)._validate_spark_openivm("run", 2)
+        message = str(raised.exception)
+        self.assertIn("s.lost not compared: Runtime Error Livy statement poll failed (HTTP 404)", message)
+        self.assertNotIn("diff=-1", message)
+        self.assertIn("s.wrong diff=3", message)
 
 
 if __name__ == "__main__":

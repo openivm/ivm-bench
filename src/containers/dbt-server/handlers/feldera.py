@@ -10,6 +10,7 @@ from flask import Blueprint, Flask, jsonify, request
 from handlers.base import BaseHandler
 from services.db import STATE_DIR
 from services.feldera_client import (
+    PipelineFailed,
     get_stats,
     pause_pipeline,
     poll_output_completion,
@@ -17,6 +18,11 @@ from services.feldera_client import (
 )
 
 bp = Blueprint("feldera", __name__)
+
+
+@bp.errorhandler(PipelineFailed)
+def pipeline_failed(exc: PipelineFailed):
+    return jsonify({"error": str(exc), "failure_kind": "engine"}), 502
 
 
 @bp.route("/stats/feldera")

@@ -1340,6 +1340,15 @@ class EngineRunner:
         self._result.batches[batch_num - 1].extra["completion_fence"] = response.json()
         return run_id
 
+    def _feldera_control(self, action: str) -> requests.Response:
+        response = requests.post(f"{self._dbt_url}/{action}/feldera", timeout=60)
+        if response.status_code == 502:
+            data = response.json()
+            if data.get("failure_kind") == "engine" and data.get("error"):
+                raise EngineExecutionError(f"Feldera {action} failed: {data['error']}")
+        response.raise_for_status()
+        return response
+
     def _run_feldera_batch1(self) -> None:
         """Feldera batch 1: compile pipeline (paused), resume, then poll for processing.
 
@@ -1373,8 +1382,7 @@ class EngineRunner:
 
         # Resume pipeline — this is the start of the benchmark measurement
         self._start_cpu_measurement(1)
-        resume_resp = requests.post(f"{self._dbt_url}/resume/feldera", timeout=60)
-        resume_resp.raise_for_status()
+        resume_resp = self._feldera_control("resume")
         start_epoch = resume_resp.json().get("resumed_at_epoch_s", time.time())
 
         self._emit("[feldera] Pipeline resumed — waiting for processing to complete")
@@ -2402,7 +2410,9 @@ class EngineRunner:
         if resp.status_code != 200 or data.get("status") != "passed":
             failures = data.get("failures") or []
             detail = ", ".join(
-                f"{f.get('schema')}.{f.get('name')} diff={f.get('diff_count')}"
+                f"{f.get('schema')}.{f.get('name')} "
+                + (f"not compared: {' '.join(str(f['error']).split())[:300]}" if f.get("error")
+                   else f"diff={f.get('diff_count')}")
                 for f in failures[:5]
             )
             raise OpenIvmValidationError(
@@ -3017,8 +3027,7 @@ class EngineRunner:
         """
         # Pause pipeline before appending new data
         self._emit(f"[feldera] Pausing pipeline before batch {batch_num} append")
-        pause_resp = requests.post(f"{self._dbt_url}/pause/feldera", timeout=60)
-        pause_resp.raise_for_status()
+        self._feldera_control("pause")
 
         # Append data while pipeline is paused
         self._stage = "prepare"
@@ -3029,8 +3038,7 @@ class EngineRunner:
         self._emit(f"[feldera] Resuming pipeline for batch {batch_num}")
         self._start_cpu_measurement(batch_num)
         self._stage = "batch"
-        resume_resp = requests.post(f"{self._dbt_url}/resume/feldera", timeout=60)
-        resume_resp.raise_for_status()
+        resume_resp = self._feldera_control("resume")
         start_epoch = resume_resp.json().get("resumed_at_epoch_s", time.time())
 
         self._emit(f"[feldera] Waiting for pipeline to process batch {batch_num}")

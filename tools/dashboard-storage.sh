@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-for name in BENCHMARK_STORAGE_ACCOUNT_NAME BENCHMARK_STORAGE_ACCOUNT_KEY; do
-  if [[ -z "${!name:-}" ]]; then
-    echo "::error::Missing $name" >&2
-    exit 1
-  fi
-done
-[[ "$BENCHMARK_STORAGE_ACCOUNT_NAME" == ivmbench ]] || { echo "Unexpected dashboard account" >&2; exit 1; }
-export AZURE_STORAGE_ACCOUNT="$BENCHMARK_STORAGE_ACCOUNT_NAME"
-export AZURE_STORAGE_KEY="$BENCHMARK_STORAGE_ACCOUNT_KEY"
+# Service-level CORS maintenance is never a publisher or CI operation.
+: "${AZURE_STORAGE_KEY:?Supply a maintainer-only ivmbench key for CORS}"
+export AZURE_STORAGE_ACCOUNT=ivmbench
+unset AZURE_STORAGE_CONNECTION_STRING AZURE_STORAGE_SAS_TOKEN AZURE_STORAGE_SERVICE_ENDPOINT
 
 case "${1:-}" in
   cors)

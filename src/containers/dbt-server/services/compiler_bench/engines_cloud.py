@@ -20,6 +20,7 @@ from threading import Timer
 from typing import List, Optional, Sequence
 
 from services.compiler_bench.corpus import Corpus
+from services.feldera_client import deployment_failure
 from sql_catalog import load_sql
 from services.compiler_bench.engines import (
     FULL,
@@ -359,14 +360,11 @@ class FelderaAdapter(EngineAdapter):
             ).json()
             status = body.get("deployment_status")
             last = status if isinstance(status, str) else str(status)
-            if last in ("Running", "Provisioned", "Initializing", "Paused"):
-                if last in ("Running", "Paused"):
-                    return
-            if last in ("Failed", "Stopping"):
-                raise EngineCrashed(
-                    f"{self.name}: pipeline deployment {last}: "
-                    f"{str(body.get('deployment_error'))[:600]}"
-                )
+            failure = deployment_failure(body)
+            if failure:
+                raise EngineCrashed(failure)
+            if last in ("Running", "Paused"):
+                return
             time.sleep(self._COMPILE_POLL_S)
 
     # ----- program assembly -----

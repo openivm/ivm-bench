@@ -1214,8 +1214,16 @@ class ProfileClient:
                 raise
             # The adapter already exhausted polling this statement ID. Reads
             # are safe to repeat against the unchanged post-batch state.
-            logger.warning("[fabric] Livy lost a validation read result; reissuing once on the same session")
+            logger.warning("[fabric] Livy lost a validation statement result; reissuing once on the same session")
             return self.execute(sql)
+
+    def execute_idempotent(self, sql: str) -> dict:
+        """Recover one lost result of a statement the caller vouches is repeatable.
+
+        Validation's session-local `CREATE OR REPLACE TEMPORARY VIEW` and
+        `DROP VIEW IF EXISTS` end in the same state however often they run.
+        """
+        return self.execute_read(sql)
 
     def __exit__(self, *_args):
         # The dbt-owned session survives profile export and validation.
