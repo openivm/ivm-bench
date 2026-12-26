@@ -1,21 +1,21 @@
 % !TeX root = ../main.tex
-\par\medskip\noindent\textbf{Spark and Fabric.}
+\par\medskip\noindent\textbf{Apache Spark.}
 OpenIVM-Spark is a Spark SQL extension~\cite{sparkSQL} that supports MVs over Delta Lake tables~\cite{deltaLake}.\footnote{The extension also supports \href{https://github.com/openivm/openivm-spark/blob/main/spark-ext/docs/STREAMING_TABLES.md}{streaming tables}.} Figure~\ref{fig:openivm-spark-architecture} shows how Spark processes the new purchase from Figure~\ref{fig:openivm-compilation}.
 
 \noindent\textbf{Pipeline scheduling.}
-dbt schedules \texttt{regional\_purchases} before \texttt{regional\_totals} and can refresh independent views in parallel. Within a driver, OpenIVM-Spark serializes refreshes of the same MV to avoid applying a delta twice.
+A SQL orchestrator such as dbt schedules \texttt{regional\_purchases} before \texttt{regional\_totals} and can refresh independent views in parallel. Within a driver, OpenIVM-Spark serializes refreshes of the same MV to avoid applying a delta twice.
 
 \noindent\textbf{Change capture.}
-For each input, the adapter reads the changes between the last version consumed by the MV and the version selected for this refresh. Delta Change Data Feed~\cite{deltaCDF} captures even writes made outside Spark. Alternatively, the adapter can intercept Spark writes and stage their deltas.
+For each input, the adapter reads the changes between the last version consumed by the MV and the version selected for this refresh. Delta Change Data Feed~\cite{deltaCDF} captures even writes made outside Spark. Alternatively in the absence of CDF, the adapter can intercept Spark writes and stage their deltas, but this requires all writes to source tables happening via the same Spark Driver running the OpenIVM Spark Extension, which isn't realistic for large-scale production data lakes as there could be multiple Spark Drivers running simultaneously flushing to source tables.
 
 \noindent\textbf{Compiler interface.}
-The driver starts a local DuckDB process and loads OpenIVM. We can build both binaries in Docker and bundle them in the extension's JAR. DuckDB binds the query against empty tables with the Spark schemas. The data remain in Delta Lake. The adapter passes key constraints and information about each delta in \texttt{compile\_facts}. In our example, only the purchase table changes, so a single join suffices.
+The driver starts a local DuckDB process and loads OpenIVM. We can build both binaries and bundle them in the extension's JAR. DuckDB binds the query against empty tables with the Spark schemas. The data remain in Delta Lake. The adapter passes key constraints and information about each delta in \texttt{compile\_facts}. In our example, only the purchase table changes, so a single join suffices.
 
 \noindent\textbf{Execution.}
 In the Spark SQL emitted by LPTS, \texttt{delta\_purchases} refers to the new purchases. Spark replans the query for distributed execution and can broadcast a small join input to avoid a shuffle. The resulting changes feed \texttt{regional\_totals}.
 
 \noindent\textbf{RocksDB.}
-The driver can store MV definitions, dependencies, cached plans and refresh progress in a local RocksDB instance. It advances the input versions only after a successful refresh. Delta Lake stores the MV results and staged deltas. On Microsoft Fabric~\cite{fabricSpark}, the adapter can checkpoint RocksDB to OneLake for recovery.
+The driver can store MV definitions, dependencies, cached plans and refresh progress in a local RocksDB instance which is optionally flushed to persistent distributed storage (such as OneLake/Azure Storage etc). It advances the input versions only after a successful refresh. Delta Lake stores the MV results and staged deltas. For example, the extension running on Microsoft Fabric~\cite{fabricSpark} can checkpoint RocksDB to OneLake for recovery.
 
 \begin{figure}[t]
   \centering
