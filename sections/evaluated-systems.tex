@@ -1,0 +1,47 @@
+% !TeX root = ../main.tex
+\section{Evaluated Systems}
+\label{sec:landscape}
+
+\label{sec:ivm-bench}
+Given a set of SQL models and a sequence of batches, IVM-Bench derives the dependencies between models from the dbt manifest~\cite{dbtManifest}. We implement adapters for DuckDB, Apache Spark, Microsoft Fabric and a commercial cloud platform hereafter referred to as \sysA{}. We also include Feldera, Materialize and RisingWave. Each adapter translates the model definitions into the target SQL dialect and orchestrates execution. Since independent branches can run concurrently, we time the pipeline as a whole (Table~\ref{tab:refresh-semantics}).
+
+\begin{table}[!ht]
+  \caption{Pipeline setup and refresh timing in IVM-DS. All systems process the initial data once. Timing ends when the entire batch is visible [not sure we need this].}
+  \label{tab:refresh-semantics}
+  \centering
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lll@{}}
+    \toprule
+    System & Setup & Timer starts at \\
+    \midrule
+    Full recomputation & Build tables & Execution request \\
+    OpenIVM & Materialize MVs & Refresh request \\
+    \sysAuto{} & Materialize MVs & Refresh request \\
+    \addlinespace
+    Feldera~\cite{budiu2025dbsp} & Compile SQL to Rust & Resume \\
+    \addlinespace
+    Materialize~\cite{mcsherry2020arrangements} & Build arrangements & First source write \\
+    RisingWave~\cite{wang2022risingwave} & Backfill MVs & First source write \\
+    \bottomrule
+  \end{tabular*}
+  \Description{OpenIVM and \sysAuto{} refresh on request. The benchmark resumes Feldera after loading a batch. Materialize and RisingWave can process changes during ingestion.}
+\end{table}
+
+Local resource counters cover the whole batch, including ingestion, compilation and any validation.
+\textbf{[TODO: Record host CPU, memory, disks, engine versions, worker counts, cloud configuration, cache policy and repetitions per series. Use a common run statistic and report the range for repeated runs.]}
+
+\par\medskip\noindent\textbf{Feldera.}
+Feldera compiles the SQL definitions of a pipeline into a DBSP circuit and generates Rust code for the circuit~\cite{budiu2025dbsp}. At each step, the circuit consumes changes to its inputs and produces changes to its outputs. Operators retain state across steps: for instance, a join can look up the matches for a newly inserted tuple in an index on the opposite input. Compiling the circuit incurs a one-time cost even if the first batch contains few tuples.
+
+\medskip\noindent\textbf{Materialize.}
+Materialize translates SQL queries into Differential Dataflow computations, where an \emph{arrangement} indexes a collection of updates by key, retaining the logical time and multiplicity of each update~\cite{mcsherry2020arrangements}. When two views join orders with different relations on the same customer key, both can use the same arrangement of orders. Maintaining the two views together can thus require less state than maintaining each in isolation.
+
+\medskip\noindent\textbf{RisingWave.}
+RisingWave maintains MVs as continuous streaming queries~\cite{wang2022risingwave}. Creating a view over a populated table requires a \emph{backfill} to incorporate the rows already present. For example, a view counting orders per customer must account for orders placed before its creation as well as those arriving during the backfill. The aggregation operator keeps the counts in a persistent state store and updates them as orders arrive.
+
+\medskip\noindent\textbf{\sysA{}.}
+\sysA{} provides native support for IVM. Upon refresh, the system identifies changes to the underlying tables and can skip MVs whose inputs have not changed. Under its automatic policy (\sysAuto{}), the system may maintain some MVs incrementally and recompute others within the same pipeline, depending on the SQL constructs used and the estimated cost of maintenance.
+
+\medskip\noindent\textbf{Full recomputation.}
+We include full recomputation baselines for DuckDB, Apache Spark, Microsoft Fabric and \sysA{} to quantify the benefits of incremental maintenance on each platform.

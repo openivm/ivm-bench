@@ -1,0 +1,15 @@
+% !TeX root = ../main.tex
+\section{Conclusion}
+\label{sec:conclusion}
+
+IVM-DS preserves the dependencies of a production pipeline while allowing us to vary which keys change while holding batch size fixed. Together with TPC-DI and the SQL corpora, it lets us study maintenance at three levels, from the formulation of one query to the propagation of changes through a pipeline and the cumulative cost of refreshing it.
+% TODO: Add the main SF100 IVM-DS result after re-baselining.
+
+\medskip\noindent\textbf{Choosing a refresh strategy.}
+On augmented TPC-DI, the advantage of Feldera over full recomputation in DuckDB narrows as more days of changes accumulate. The refresh interval thus affects both the freshness of the results and the relative performance of the engines. Storage can also constrain the choice. On standard TPC-DI, Feldera's maintenance state occupies over ten times the space of its results.
+
+\medskip\noindent\textbf{Designing an IVM compiler.}
+Both OpenIVM integrations change their eligibility decision for one fifth of the equivalent query pairs. The 40 set-operation pairs alone account for four fifths of these changes. Normalizing such expressions before choosing a maintenance strategy would allow a compiler to consider the same alternatives for both formulations. OpenIVM and LPTS allow us to test such rewrites on DuckDB and Spark.
+
+\medskip\noindent\textbf{Limitations.}
+IVM-DS captures one pipeline and uses statistics from one region to model skew. A fixed reporting date isolates data changes but omits refreshes caused solely by the passage of time. The SQL corpus reflects the generator and its source dialect. Translation errors can lower measured coverage, and a successful comparison on one batch does not establish equivalence for all inputs. Finally, execution resources and timing boundaries differ across deployments. Single observations cannot establish the variability of a service or separate cache effects from differences in maintenance cost.

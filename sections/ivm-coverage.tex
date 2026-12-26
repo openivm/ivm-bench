@@ -1,0 +1,73 @@
+% !TeX root = ../main.tex
+\section{SQL Coverage and Correctness}
+\label{sec:coverage}
+
+In this section, we use two corpora over the TPC-C schema~\cite{tpccSpec}. The first tests coverage and correctness across systems. The second isolates the effect of SQL formulation on refresh decisions and maintenance plans. A system can accept an MV definition yet recompute the view in full. We distinguish whether a definition admits incremental maintenance, which plan the system chooses and whether the result agrees with full recomputation.
+
+\medskip\noindent\textbf{Coverage corpus.}
+Following SQLStorm~\cite{schmidt2025sqlstorm}, we prompt GPT-6.2 Sol with the TPC-C schema to generate 2,505 SQL queries. We combine operators within and across query blocks and classify the queries by the number and combination of SQL constructs they use. This yields 1,019 easy, 801 medium, and 685 hard queries. Figure~\ref{fig:tpcc-feature-prevalence} summarizes the SQL features in the corpus. The queries originate in DuckDB SQL. We translate them to each target dialect and retain translation failures in the denominator. A failure at this stage leaves the engine's ability to maintain that query unknown.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcc_workload_characteristics_features.png}
+  \Description{Horizontal bars show the fraction of the coverage corpus containing each SQL feature.}
+  \caption{Two thirds of the coverage queries use aggregation. A definition can contribute to several bars. The combined \texttt{CAST} or \texttt{CASE} bar counts a definition once if it uses either construct. \emph{Other joins} includes full outer, cross, semi, anti, lateral, ASOF, and positional joins.}
+  \label{fig:tpcc-feature-prevalence}
+\end{figure}
+
+\medskip\noindent\textbf{Paired corpus.}
+We construct 250 pairs of equivalent SQL definitions across six families. The corpus contains 50 pairs with aggregation before a join, 50 with outer or anti joins on nullable keys, 45 with windows over grouped inputs, 40 with duplicate-preserving set operations, 35 with grouping sets, and 30 that target documented engine limitations. We construct the pairs using rewrites that preserve row multiplicities and the treatment of \texttt{NULL} values. For example, we express \texttt{GROUPING SETS} as a \texttt{UNION ALL} of separate aggregations and use grouping flags to distinguish subtotal rows from groups whose keys contain \texttt{NULL}.
+
+We check each pair on the SF3 data in DuckDB 2.0.1, both before and after applying a batch of changes. In all 500 comparisons, \texttt{EXCEPT ALL} returns no rows in either direction.
+
+\medskip\noindent\textbf{Protocol.}
+We use TPC-C at scale factor 3 (SF3) and back DuckDB's OpenIVM tables with DuckLake. A generator seeded with 42 selects the operation, target keys, and values for a pool of 500 insert, update, and delete statements. The runner takes successive batches of ten statements, cycling through the pool. Both formulations in a pair start from the same source state and receive the same batch. After applying the batch, we refresh each MV once or wait for the maintenance engine to process the changes.
+
+We compare each refreshed view with a full recomputation over the same inputs. Row counts and distinct tuples alone would fail to distinguish the bags $\{a,a,b\}$ and $\{a,b,b\}$. We therefore use \texttt{EXCEPT ALL} in both directions where supported. Some adapters instead compare counts and hashes after rounding floating-point values on both sides. A matching digest provides a weaker check than a direct comparison.
+
+\subsection{Coverage and Correctness}
+
+Across the five configurations in Figure~\ref{fig:compiler-bench-incrementalizable}, between 2,004 and 2,345 of the 2,505 queries are eligible for incremental maintenance. For DuckDB-OpenIVM, we verify 2,415 results, more than the 2,345 eligible queries, since the correctness check also covers full refreshes.
+
+\noindent\textbf{Eligibility.}
+We count a query as eligible if the system can maintain it incrementally, including by recomputing affected groups or partitions. We use the compiler's decision for OpenIVM and \texttt{EXPLAIN CREATE MATERIALIZED VIEW} for \sysAuto{}. For engines that support only incremental maintenance, we count accepted definitions. A query is \emph{unclassified} if we cannot determine eligibility, for instance because translation fails or planning times out.
+
+Although both integrations use the same OpenIVM compiler, OpenIVM-Spark classifies 341 fewer queries as incremental than DuckDB-OpenIVM. The gap is almost evenly split. OpenIVM-Spark assigns 171 more queries to full refresh and leaves 170 more unclassified. Of the unclassified queries on Spark, 30 fail during SQL translation.
+
+\noindent\textbf{Correctness.}
+We verify all 2,256 eligible queries on Materialize and 2,041 of 2,078 on RisingWave. The latter gap includes queries for which verification did not complete. In a separate execution sweep on \sysAuto{}, 2,297 results match full recomputation and six differ. Of the remaining 202 queries, the harness flags 103 as potentially nondeterministic. The other 99 fail during translation or base-query evaluation or time out before comparison.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{compiler_bench_coverage_sf3.png}
+  \Description{Two panels show the fraction of the coverage corpus classified as incremental and the fraction verified correct.}
+  \caption{SQL coverage and refresh correctness at TPC-C SF3. Both panels report shares of the 2,505-query corpus. Verified results include incremental and full refreshes. For \sysAuto{}, we measure eligibility with \texttt{EXPLAIN} and correctness in a separate execution sweep. \textbf{TODO:} Feldera, Fabric-OpenIVM, \sysIVM{}.}
+  \label{fig:compiler-bench-incrementalizable}
+\end{figure}
+
+\subsection{Sensitivity to Query Formulation}
+
+\noindent\textbf{Refresh decisions.}
+In 50 of the 250 pairs, only one formulation is eligible for incremental maintenance. Both OpenIVM integrations identify the same 50 pairs. These include all 40 pairs with duplicate-preserving set operations. For example, OpenIVM can maintain a join over grouped multiplicities incrementally when the equivalent \texttt{EXCEPT ALL} formulation requires full refresh.
+
+Eligibility alone does not determine the plan chosen at refresh time. \sysAuto{} chooses different refresh modes for 23 of the 170 pairs for which we could observe both decisions. In 19 of these pairs, both formulations were eligible for incremental refresh.
+
+Consider, for instance, a query that sums order-line amounts by warehouse and district segment. When we first left join the order lines to a district map and then aggregate, \sysAuto{} uses incremental group aggregation. When we first aggregate by warehouse, district, and order, then join and sum the partial totals, \sysAuto{} recomputes the result in full. Both results match full recomputation.
+
+For the other 80 pairs, we could not observe the refresh mode of at least one formulation, although both results verified in 75 pairs. Overall, 495 of the 500 definitions verified. The remaining five use a distinct window aggregate that \sysAuto{} rejected during base-query evaluation.
+
+\medskip\noindent\textbf{Maintenance plans.}
+Figure~\ref{fig:compiler-bench-paired-plans} compares plan signatures within each engine. Depending on the engine, we obtain the signatures from maintenance SQL, execution or dataflow plans, or \texttt{EXPLAIN} output. Feldera's signatures differ in 165 of the 220 pairs for which it maintains both formulations incrementally. Refresh mode can therefore stay the same while the maintenance plan changes.
+
+In a preliminary timing on OpenIVM-Spark at SF3, we found 30 pairs for which a window function and an equivalent correlated subquery yielded different plans. Both formulations refreshed incrementally and correctly. The window formulation was faster in all 30 pairs, with a median speedup of $8.7\times$ over the correlated subquery. We timed each formulation once.
+\textbf{[TODO: Rerun these pairs at SF100 with matched changes and both execution orders.]}
+
+These examples suggest different opportunities for optimization. Rewriting \texttt{EXCEPT ALL} as a join over grouped multiplicities can make a query eligible for incremental refresh. Rewriting a correlated subquery as a window function gives the optimizer an alternative plan even when both formulations admit incremental refresh.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{compiler_bench_paired_plans_sf3.pdf}
+  \Description{Stacked counts of equivalent query pairs with different, identical, or unavailable plan signatures.}
+  \caption{Maintenance plans for 250 pairs of equivalent queries at TPC-C SF3. Each bar stacks one engine's pairs by whether the two formulations yield different or identical signatures. Gray marks pairs where the signature is unavailable for at least one formulation. \textbf{TODO:} \sysAuto{}, Fabric-OpenIVM, \sysIVM{}.}
+  \label{fig:compiler-bench-paired-plans}
+\end{figure}

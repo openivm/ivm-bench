@@ -1,0 +1,111 @@
+% Working draft for PVLDB 2027.
+% Keep claims conservative until the final experiment matrix is complete.
+% Official template: https://vldb.org/2027/formatting-guidelines.html
+
+\documentclass[sigconf,nonacm]{acmart}
+\usepackage[varqu]{zi4}
+\usepackage{listings}
+\usepackage{placeins}
+\graphicspath{{figures/}}
+
+\lstdefinestyle{papersql}{
+  language=SQL,
+  frame=single,
+  breaklines=true,
+  basicstyle=\small\fontencoding{T1}\fontfamily{zi4}\selectfont,
+  keywordstyle=\color{blue},
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  showstringspaces=false
+}
+
+% Paper-specific placeholders for the review draft.
+\newcommand\vldbdoi{XX.XX/XXX.XX}
+\newcommand\vldbpages{XXX--XXX}
+\newcommand\vldbvolume{XX}
+\newcommand\vldbissue{XX}
+\newcommand\vldbyear{2027}
+\newcommand\vldbauthors{\authors}
+\newcommand\vldbtitle{\shorttitle}
+\newcommand\vldbavailabilityurl{https://github.com/mdrakiburrahman/ivm-bench}
+\newcommand\vldbpagestyle{plain}
+
+\newcommand{\sysA}{System~A}
+\newcommand{\sysFull}{\sysA}
+\newcommand{\sysAuto}{\sysA--IVM}
+\newcommand{\sysIVM}{\sysA--OpenIVM}
+
+\begin{document}
+
+\title{IVM-Bench: A Unified Evaluation of Incremental View Maintenance Systems [Experiment, Analysis \& Benchmark]}
+
+% TODO: confirm affiliations, ORCIDs, and email addresses.
+\author{Ilaria Battiston}
+\affiliation{%
+  \institution{CWI}
+  \city{Amsterdam}
+  \country{The Netherlands}
+}
+\author{Raki Rahman}
+\affiliation{%
+  \institution{Microsoft}
+  \city{Toronto}
+  \country{Canada}
+}
+\author{Peter Boncz}
+\affiliation{%
+  \institution{CWI}
+  \city{Amsterdam}
+  \country{The Netherlands}
+}
+
+\begin{abstract}
+[todo]
+\end{abstract}
+
+\maketitle
+
+%%% do not modify the following VLDB block %%%
+%%% VLDB block start %%%
+\pagestyle{\vldbpagestyle}
+\begingroup\small\noindent\raggedright\textbf{PVLDB Reference Format:}\\
+\vldbauthors. \vldbtitle. PVLDB, \vldbvolume(\vldbissue): \vldbpages, \vldbyear.\\
+\href{https://doi.org/\vldbdoi}{doi:\vldbdoi}
+\endgroup
+\begingroup
+\renewcommand\thefootnote{}\footnote{\noindent
+This work is licensed under the Creative Commons BY-NC-ND 4.0 International License. Visit \url{https://creativecommons.org/licenses/by-nc-nd/4.0/} to view a copy of this license. For any use beyond those covered by this license, obtain permission by emailing \href{mailto:info@vldb.org}{info@vldb.org}. Copyright is held by the owner/author(s). Publication rights licensed to the VLDB Endowment. \\
+\raggedright Proceedings of the VLDB Endowment, Vol. \vldbvolume, No. \vldbissue\ %
+ISSN 2150-8097. \\
+\href{https://doi.org/\vldbdoi}{doi:\vldbdoi} \\
+}\addtocounter{footnote}{-1}\endgroup
+%%% VLDB block end %%%
+
+%%% do not modify the following VLDB block %%%
+%%% VLDB block start %%%
+\ifdefempty{\vldbavailabilityurl}{}{
+\vspace{.3cm}
+\begingroup\small\noindent\raggedright\textbf{PVLDB Artifact Availability:}\\
+The source code, data, and/or other artifacts have been made available at \url{\vldbavailabilityurl}.
+\endgroup
+}
+%%% VLDB block end %%%
+
+\input{sections/introduction}
+\input{sections/ivm-ds-design}
+\input{sections/evaluated-systems}
+\input{sections/openivm-duckdb}
+\input{sections/openivm-spark}
+\input{sections/fabric-performance}
+\input{sections/tpcdi-performance}
+\input{sections/ivm-coverage}
+\input{sections/related-work}
+\input{sections/conclusion}
+
+\clearpage
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,33 @@
+% !TeX root = ../main.tex
+\section*{Draft: Experimental TODOs}
+\noindent Internal checklist; remove before submission.
+
+\noindent\textbf{Experiment rerun log.}
+The first reruns cover the SF100 augmented TPC-DI workload in Figure~\ref{fig:tpcdi-augmented-runtime}. Batch~2 accumulates 18, 55, 91, 128, or 164 days of insertions (5\%, 15\%, 25\%, 35\%, or 45\% of the window). Each point has two serial repetitions, with profiling enabled and validation disabled.
+\begin{itemize}
+  \setlength{\itemsep}{2pt}
+  \item \textbf{DuckDB and Spark, full refresh.} Completed 1 December 2026 on Azure runner \texttt{000001}. Both engines completed all five points, with three batches per repetition. \href{https://github.com/openivm/ivm-bench/actions/runs/46509354840}{CI run 46509354840} and \href{https://github.com/openivm/ivm-bench/actions/runs/46509354840/artifacts/15441423487}{results artifact}.
+  \item \textbf{Feldera.} Completed 1 December 2026 on Azure runner \texttt{000000} at benchmark revision \texttt{20e5a83}. All five points completed twice. \href{https://github.com/openivm/ivm-bench/actions/runs/46621800324}{CI run 46621800324} and \href{https://github.com/openivm/ivm-bench/actions/runs/46621800324/artifacts/15487028186}{results artifact}.
+  \item \textbf{Databricks.} Dispatched 1 December 2026 for all five points under \texttt{FULL}, followed by all five under Enzyme \texttt{AUTO}. The benchmark revision \texttt{7fcaedf} adds the experiment configuration to \texttt{20e5a83}. \href{https://github.com/openivm/ivm-bench/actions/runs/46622547330}{CI run 46622547330}.
+\end{itemize}
+
+\noindent\textbf{Remaining work.}
+\begin{itemize}
+  \setlength{\itemsep}{2pt}
+  \item \textbf{Coverage:} run the matched 2,505-query corpus at SF3, distinguishing eligibility, execution, fallback, and validation outcomes. Capture refresh strategies and maintenance plans for the 250 equivalent pairs.
+  \item \textbf{Enzyme translation.} The fixed LPTS pin cleared the \texttt{COUNT()} error in all ten rerun queries. Nine verified. Investigate the unresolved \texttt{scalar\_0} in \texttt{ducklake\_0314} and rerun \texttt{query\_1948} with the fix.
+  \item \textbf{Baselines:} repeat historical baselines under the final frozen pins; the augmented SF100 sweep already includes Databricks FULL. Recover Enzyme AUTO's actual per-model refresh decisions.
+  \item \textbf{OpenIVM versus Enzyme on Databricks.} Databricks creates a separate serverless Lakeflow pipeline for each standalone MV. OpenIVM submits maintenance SQL for the pipeline's models to a shared SQL warehouse. Per-view compute startup and reduced cache reuse across views could explain part of OpenIVM's lower refresh times. Use the Databricks UI and pipeline event logs to verify whether refreshes start fresh compute, measure provisioning and queue time separately from query execution, and check cache reuse where the profiles expose it. \href{https://docs.databricks.com/aws/en/sql/mv-st/materialized}{Databricks documentation}.
+  \item \textbf{Mixed DML:} GCI \#595 completed two runs for seven engines and one for Enzyme AUTO. Recover Enzyme's second run and both Databricks FULL runs; add an insert-only control and update-only/delete-only cases with matched changed-row budgets to isolate mutation costs.
+  \item \textbf{Scale:} compare SF100 and SF1000 for standard TPC-DI and IVM-DS. At SF1000 run only append-only and mixed batches, each with initialization and two refreshes. Skip sweeps and long refresh sequences. Match pins and resource configurations and record resource-limit failures.
+  \item \textbf{Amortization:} measure 10--20 successive refreshes against full recomputation, including initialization, cumulative time, and latency drift.
+  \item \textbf{State and I/O:} pair runtime with retained state, peak disk/memory, and physical reads/writes across that sequence; distinguish local network traffic from remote data-plane I/O.
+  \item \textbf{Per-model costs:} recover existing profiles and attribute dominant costs to planning, delta computation, intermediate writes, view application, and orchestration where observable.
+  \item \textbf{Change locality:} hold changed-row counts fixed; compare concentrated versus dispersed affected groups/partitions, and fact versus dimension updates. Report downstream delta amplification and test the informative case on the full DAG.
+  \item \textbf{OpenIVM ablation:} compare baseline versus affected-ID optimization on the complete pipeline at small and large existing batch sizes and under mixed DML.
+  \item \textbf{Fabric case study:} measure OpenIVM versus native full recomputation for initialization, insertion sizes, and mixed DML; report actual evaluated data scale and anonymized per-model/DAG performance without releasing private inputs.
+  \item \textbf{System breadth:} add Snowflake and Redshift if retained in the evaluation scope; no new RisingWave campaign.
+  \item \textbf{Evidence audit:} recover existing CPU/I/O/storage artifacts, verify actual source and delta counts, and audit the old insertion sweep against percentage fixes. Freeze timing boundaries and pins; retain repetitions, ranges, and retry costs.
+\end{itemize}
+\noindent Prioritize missing controls, existing-artifact analysis, coverage, and Fabric
+results before further sweeps. Smaller deltas, a separate correctness campaign, and completion of the adaptive cost model are not prerequisites for this checklist.

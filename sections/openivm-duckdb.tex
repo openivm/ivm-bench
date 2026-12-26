@@ -1,0 +1,32 @@
+% !TeX root = ../main.tex
+\par\medskip\noindent\textbf{OpenIVM [todo from here].}
+OpenIVM compiles an MV definition into a maintenance program using DuckDB's parser, binder, and optimizer~\cite{battiston2024openivm}. Figure~\ref{fig:openivm-compilation} follows one appended purchase through compilation and execution. OpenIVM (1) analyzes the logical plan, (2) rewrites it to compute the effect of the input deltas, and (3) emits SQL to update the stored result. The compiler uses \emph{query and schema facts}, such as column lineage and key constraints, along with \emph{data-dependent facts}, such as which inputs changed. The program expresses all maintenance computations in SQL. When several statements need the same affected keys or replacement rows, the program can materialize them in intermediate tables and reuse them.
+
+\noindent\textbf{Plan analysis.}
+OpenIVM normalizes the bound plan and identifies the \emph{state} needed to maintain it. Persistent state can reside in hidden columns of the MV's backing table or in separate auxiliary tables. Consider an MV that joins purchases with customers to attach a region to each purchase, and a downstream MV that computes total sales per region. The new purchase rows contain a customer key, but the grouping key comes from the customer table. OpenIVM tracks the \emph{lineage} of these columns through joins and projections so the rewritten plan can obtain the region for each changed row. Initialization computes the first result and populates any auxiliary state.
+
+\noindent\textbf{Identifying deltas.}
+OpenIVM supports native DuckDB tables~\cite{duckdbDocs} and DuckLake~\cite{ducklakeDocs}. DuckLake is our primary setting because snapshot history provides the row deltas and time travel provides the input states to which they apply. For each input, OpenIVM records the snapshot the MV has consumed. At refresh, it selects an upper snapshot and reads the rows inserted and deleted between those versions. Insertions carry multiplicity $+1$ and deletions carry $-1$. An update contributes the old and new row with opposite signs~\cite{budiu2023dbsp}. Since snapshot numbers are catalog-wide, OpenIVM checks for deltas on the individual input before treating it as changed.
+
+\noindent\textbf{Rewriting for the deltas.}
+OpenIVM uses time travel for the example join to derive two terms~\cite{gupta1993maintaining,witkowski2007continuous}. It combines them with \texttt{UNION ALL}. The first joins the purchase delta with the previous customer snapshot. The second joins current purchases with the customer delta. If only purchases changed, OpenIVM omits the second term. If those purchases were all appended, the remaining join produces only insertions, so the maintenance program can append its output directly. With retractions, the program instead consolidates signed changes and applies the required deletions as well. The listing gives the MV definition used in Figure~\ref{fig:openivm-compilation}.
+
+\begin{lstlisting}[style=papersql]
+CREATE MATERIALIZED VIEW regional_purchases AS
+SELECT c.region, p.amount
+FROM purchases p JOIN customers c ON p.cid = c.id;
+\end{lstlisting}
+
+\noindent\textbf{Emitting maintenance SQL.}
+The rewrite operates on a DuckDB logical plan. To run the maintenance in another engine, OpenIVM needs to express that rewritten plan in the engine's SQL dialect. Logical Plan to SQL (LPTS)~\cite{lpts} reconstructs the queries from the plan, preserving column bindings and rendering dialect-specific expressions. OpenIVM assembles these queries with the statements that materialize intermediates and apply the delta. The join above uses an \texttt{INSERT} in the append-only case. The downstream aggregate can use a keyed \texttt{MERGE} to add the incoming amounts to existing regional totals and insert new regions.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{openivm-architecture.pdf}
+  \caption{One append-only refresh of the purchase pipeline. \texttt{delta\_purchases} names the rows returned by DuckLake's change scan between snapshots~10 and~11. The customer delta is empty, so the incremental plan joins those rows with customers at snapshot~10. One possible SQL program appends the resulting row and merges its grouped delta, \texttt{region\_delta}, into the downstream totals. We assume the purchase introduces a new region, so the \texttt{MERGE} shows the insert branch. The figure abbreviates the stored definition and elides internal aggregate state.}
+  \Description{Metadata and DuckLake snapshots feed two plans. OpenIVM rewrites the purchase scan to read its delta and joins it with the previous customer snapshot. Below, an insert and a downstream merge for a new region illustrate one possible SQL program.}
+  \label{fig:openivm-compilation}
+\end{figure}
+
+\noindent\textbf{Refreshing pipelines.}
+OpenIVM records dependencies between MVs and refreshes selected views in dependency order. An \emph{upstream} refresh of regional totals first refreshes the purchase join. A \emph{downstream} refresh of the join propagates its output delta to regional totals. A pipeline refresh visits each selected MV once, even when several targets share a dependency. In DuckDB, OpenIVM runs these refreshes sequentially under a database-wide mutation gate that coordinates tracked writes and refreshes within the same DuckDB instance. In autocommit mode, DuckLake MV refreshes commit individually. External DuckLake writers operate outside the gate.

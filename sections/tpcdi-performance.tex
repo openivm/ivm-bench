@@ -1,0 +1,133 @@
+% !TeX root = ../main.tex
+\section{TPC-DI}
+\label{sec:tpcdi-performance}
+
+In this section, we evaluate a 49-model dbt implementation of TPC-DI~\cite{poess2014tpcdi}. We first compare the cost of building and refreshing the warehouse at SF100, varying the size and composition of the batches. We then measure the cumulative cost of successive refreshes.
+
+\medskip\noindent\textbf{Workload.}
+We load the entire historical batch and sample 1\% of the incoming rows in Batch~2 and 0.01\% of those in Batch~3. Each percentage refers to the corresponding TPC-DI input batch. For example, the SF100 input generated for Feldera comprises 160,873,382 historical rows followed by 6,779 and 72 insertions. We also use Augmented TPC-DI to accumulate changes over longer intervals.
+
+\medskip\noindent\textbf{Measurements.}
+For the standard pipeline, we measure dbt invocation time where available. We use adapter elapsed time for \sysIVM{}, batch wall time for Materialize and processing time from pipeline resumption for Feldera, excluding compilation. We measure storage after initialization, distinguishing materialized results from auxiliary state.
+
+For both append-only and mixed batches, the Materialize timer includes source ingestion and ends once strictly serializable reads confirm that all 49 MVs reflect the batch. After each timed batch, all 49 results matched full recomputation on Materialize using \texttt{EXCEPT ALL} in both directions.
+
+\subsection{Pipeline Performance}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_sf100_batch_duration_by_engine.pdf}
+  \Description{Stacked bars show initialization and two refreshes by engine. Labels give elapsed minutes and seconds.}
+  \caption{Standard TPC-DI at SF100. Bars show initialization and two append-only refreshes. Asterisks mark the engine timers for Materialize and Feldera. We average three runs for DuckDB, Spark, Fabric, \sysFull{} and \sysAuto{}, and two for Feldera~0.399.0 and Materialize. For DuckDB-OpenIVM, OpenIVM-Spark and \sysIVM{} we show the fastest complete run for each. Each remaining bar shows one run. These summaries favor configurations for which we select the fastest run.
+  \textbf{[TODO: Harmonize run selection and highlight the main finding.]}}
+  \label{fig:tpcdi-preliminary-batches}
+\end{figure}
+
+\noindent\textbf{Execution time.}
+Figure~\ref{fig:tpcdi-preliminary-batches} compares the systems on TPC-DI at SF100. Feldera~0.399.0 spends an average of 174.89\,s compiling the pipeline before processing the initial batch in 466.62\,s. Only the latter appears in the figure. The two refreshes take 2.40 and 1.43\,s, respectively. \textbf{[TODO: Repeat the three append-only TPC-DI batches at SF1000 with the same sampling fractions.]}
+
+\textbf{[TODO: Compare dbt invocation time with SQL execution time for the same TPC-DI runs, separating initialization from refreshes and accounting for overlapping queries.]}
+
+% TODO: Add per-model results once the matched runs are available.
+
+\medskip\noindent\textbf{Storage.}
+Figure~\ref{fig:storage-sf100-batch1} breaks down the storage footprint after initialization. In DuckDB, the materialized results alone occupy 22.45\,GB, almost five times the size of the base tables (4.60\,GB). DuckDB-OpenIVM stores a similar volume of materialized results (22.75\,GB). In both cases, the results account for over 80\% of the observed footprint. On Feldera, auxiliary state alone occupies 95.04\,GB, compared with 6.65\,GB for the results and 8.10\,GB for the source tables.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_sf100_batch1_storage_gb.png}
+  \Description{Stacked bars show base data, materialized views, auxiliary state, and metadata.}
+  \caption{Observable storage after initialization under the setup in Figure~\ref{fig:tpcdi-preliminary-batches}, averaged over three snapshots for Spark, Fabric and both native \sysA{} policies, two for DuckDB, Feldera~0.399.0 and Materialize, and one for each remaining configuration. For \sysAuto{}, the backing table can include maintenance state. For Spark and Feldera, we count the shared Delta source files once. \textbf{TODO:} DuckDB-OpenIVM, OpenIVM-Spark, Fabric-OpenIVM, \sysIVM{}.}
+  \label{fig:storage-sf100-batch1}
+\end{figure}
+
+\medskip\noindent\textbf{Network traffic and CPU time.}
+On Fabric, OpenIVM increases remote shuffle reads at initialization from 16.8 to 19.1\,GB. On the two refreshes it reduces these reads by 37\% and 55\%, respectively (Figure~\ref{fig:tpcdi-sf100-network-io}). On local Spark, OpenIVM reduces CPU time in Batch~2 from 78.2 to 17.4 core-minutes (Figure~\ref{fig:tpcdi-sf100-cpu}). The CPU counters cover the entire batch, including ingestion and any validation.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_sf100_container_network_io.png}
+  \Description{Remote shuffle reads for Fabric and bytes sent by maintenance statements for \sysIVM{}. Pipeline counters are unavailable for the two native policies.}
+  \caption{Cloud data transfers on TPC-DI at SF100. Fabric reports remote shuffle reads and \sysIVM{} reports network bytes sent by maintenance statements. These counters measure different transfers. We show the mean and range of three Fabric runs and single runs for OpenIVM. We mark unavailable pipeline counters as n/a.}
+  \label{fig:tpcdi-sf100-network-io}
+\end{figure}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_sf100_container_cpu.pdf}
+  \Description{CPU time summed over local engine and orchestration containers in each batch.}
+  \caption{CPU time across local engine and orchestration containers per TPC-DI batch at SF100. One core-minute represents one CPU core used for one minute. Feldera's Batch~1 CPU time includes compilation. Bars show three-run means for DuckDB and Spark, two-run means for Feldera~0.399.0 and Materialize, and single runs otherwise. Sampling ends 6--14\,s before the end of Batch~3 for DuckDB, DuckDB-OpenIVM and Feldera.}
+  \label{fig:tpcdi-sf100-cpu}
+\end{figure}
+
+\subsection{Sensitivity to Input Changes}
+
+\noindent\textbf{Varying the number of insertions.}
+We first vary the fraction of the TPC-DI Batch~2 input that we insert, from 5\% to 50\% in steps of five percentage points. At each point, we reload the same SF100 history and measure the time to refresh the entire pipeline. Increasing the number of insertions tenfold has little effect on full recomputation (Figure~\ref{fig:tpcdi-sf100-batch2-insert-sweep}). Across the ten points, mean runtime ranges from 144 to 153\,s for DuckDB and from 338 to 364\,s for Spark. Over the same range, Feldera's mean refresh time increases from 3.28 to 5.85\,s. The ten points add 33,882 to 338,793 rows, or just 0.021\% to 0.211\% of the 160,873,382 rows in the historical load. Batch~3 adds the same 72 rows at every point.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_sf100_batch2_insert_sweep.png}
+  \Description{Batch 2 runtime by engine across ten standard TPC-DI insertion fractions.}
+  \caption{Standard TPC-DI insertion sweep at SF100. Percentages select rows from the official Batch~2 input. The logarithmic axis shows mean refresh time over two runs. Whiskers span their range. Solid and dashed lines denote current and earlier measurements, respectively. Gaps indicate missing observations. \textbf{TODO:} \sysAuto{}, Fabric, DuckDB-OpenIVM, OpenIVM-Spark, Fabric-OpenIVM, \sysIVM{}.}
+  \label{fig:tpcdi-sf100-batch2-insert-sweep}
+\end{figure}
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{tpcdi_augmented_sf100_runtime.pdf}
+  \Description{Three panels compare initialization, the accumulated-window refresh, and the next-day refresh.}
+  \caption{Augmented TPC-DI at SF100. Points are two-run means and whiskers show the observed range. Dashed lines show Batch~2 measurements from a previous revision. Solid lines use the current revision. The panels have independent vertical scales. \sysAuto{} can choose full recomputation. \textbf{TODO:} DuckDB-OpenIVM, OpenIVM-Spark, Fabric-OpenIVM, \sysIVM{}.}
+  \label{fig:tpcdi-augmented-runtime}
+\end{figure*}
+
+\medskip\noindent\textbf{Augmented TPC-DI.}
+Following Yadav et al.~\cite{yadav2026enzyme}, we implement the \emph{Augmented Incremental} workload from the Databricks TPC-DI benchmark~\cite{barrow2026tpcdi} in IVM-Bench. We reconstruct daily changes to seven source tables from the TPC-DI history and retain the same 49 models across systems. Starting from a common cutoff of 6~July 2016, we accumulate 18, 55, 91, 128, or 164 consecutive days of insertions in Batch~2. These correspond to 5\%, 15\%, 25\%, 35\%, and 45\% of a year. The corresponding batches contain between 2,210,070 and 20,164,526 insertions. We start each experiment from the same initial materialization and process the next day alone in Batch~3.
+
+Feldera refreshes the pipeline fastest at all five window sizes (Figure~\ref{fig:tpcdi-augmented-runtime}), although its advantage narrows as the window grows. It takes 14.8\,s to process 18 days and 87.5\,s to process 164 days, a $5.9\times$ increase. Over the same range, full recomputation in DuckDB increases by only 16\%, from 119 to 138\,s.
+
+\medskip\noindent\textbf{Updates and deletions.}
+The cost of processing an update depends in part on how the connector exposes changes to the engine. Replacing a file can cause the engine to receive unchanged rows along with the updates. For each refresh on standard TPC-DI, we sample rows in eligible staging tables at rates of 1\% for updates and 0.01\% for deletions. We sample incoming rows for insertion at 1\% in Batch~2 and 2\% in Batch~3. The per-table deletion counts agree across Spark, Fabric, \sysFull{} and Feldera, totaling 7,778 rows in Batch~2 and 7,501 in Batch~3. We lack exact counts of updated rows.
+
+\textbf{[TODO: Repeat both SF100 refreshes with 1\% deletions and 0.01\% updates. Keep insertion sampling at 1\% in Batch~2 and 2\% in Batch~3 to compare the two mixes.]}
+
+% Feldera mixed 51095263135 and 51290905726 vs append-only 51048738969. Difference
+% successive total_input_records counters within each repetition.
+To compare both workloads on Feldera~0.394.0, we use a separate append-only control. Figure~\ref{fig:tpcdi-preliminary-batches} reports results for version~0.399.0. Both workloads append 6,779 rows in Batch~2. In the control, Feldera processes exactly 6,779 input records in 2.77\,s. With updates and deletions, it processes 296.7 million records in each run, taking 225.1\,s on average. The Spark loader enables Delta's change data feed on the source tables. In these runs, however, Feldera~0.394.0 uses \texttt{snapshot\_and\_follow} with \texttt{change\_feed} disabled by default. The connector therefore delivers rows from both removed and added files, including unchanged rows. The $81\times$ slowdown includes the cost of processing this additional input under that configuration.
+
+% Native policy decisions from 51079721172, 51370750202 and 51115928795, per model and refresh.
+On \sysA{}, even the full refresh policy skips the same 19 of 49 models as the automatic policy in both refreshes of every run. Of the remaining 30 models, \sysFull{} recomputes all 30, whereas \sysAuto{} maintains 23 incrementally and recomputes seven. The two refreshes together take 1,141\,s on average with \sysFull{} and 1,062\,s with \sysAuto{}, a reduction of 6.9\%.
+
+% Feldera ad4b2e6cd8196df54f2042ab3c83686cf76cd4f9, crates/feldera-types/src/transport/delta_table.rs L425--447.
+% dbt-projects/feldera/dbt_project.yml specifies snapshot_and_follow and omits change_feed.
+% Exclude the earlier insert-only Fabric-OpenIVM replay.
+In Figure~\ref{fig:tpcdi-mixed-workload}, the two refreshes take approximately the same time on plain DuckDB (141 and 142\,s). In the earlier DuckDB-OpenIVM runs, the second refresh takes 205\,s, up from 151\,s for the first. Since the two batches also differ in their insertions, we cannot attribute the increase to deletions alone. In particular, the relative cost of incremental and full refresh can change between batches even with fixed update and deletion rates.
+\textbf{[TODO: Repeat initialization and both mixed TPC-DI refreshes at SF1000 with the same insertion, update and deletion rates.]}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_mixed_sf100_runtime.pdf}
+  \Description{Stacked bars show initialization and two mixed refreshes per engine. Labels give elapsed minutes and seconds.}
+  \caption{Mixed DML on TPC-DI at SF100. The insertion sampling rate increases from 1\% to 2\% across refreshes. Update and deletion sampling rates remain at 1\% and 0.01\% on eligible staging tables. Bars show mean engine time over three runs for DuckDB, Feldera and \sysFull{}, and two runs otherwise. Feldera's initial batch excludes 185.60\,s of compilation on average. DuckDB, Spark, Fabric, Feldera, Materialize and both native \sysA{} policies use the current revision. \textbf{TODO:} \sysIVM{}, DuckDB-OpenIVM, OpenIVM-Spark, Fabric-OpenIVM.}
+  \label{fig:tpcdi-mixed-workload}
+\end{figure}
+
+\begin{samepage}
+\subsection{Cumulative Cost of Maintenance}
+
+\noindent\textbf{Successive refreshes.}
+We run 20 refreshes without resetting the pipeline. To sustain this growth at SF100, we extend the augmented TPC-DI feed with synthetic trades and the corresponding holdings and cash transactions. Together, these three tables account for over 99\% of the rows appended in both sequences. At each refresh, we append either 1\% or 5\% of the \emph{current} feed size. Thus, after 20 refreshes, the feed has grown by 22\% and 165\%, respectively.
+\par\end{samepage}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{tpcdi_compounded_sf100.pdf}
+  \Description{Two panels show elapsed time accumulated over initialization and twenty refreshes.}
+  \caption{Cumulative elapsed time in minutes on augmented TPC-DI at SF100. Each curve represents one initialization (refresh zero) followed by 20 refreshes. Each batch adds 1\% or 5\% of the current feed. Each curve shows one run. Feldera's cumulative times exclude compilation. \textbf{TODO:} DuckDB, Materialize, \sysFull{}, DuckDB-OpenIVM, OpenIVM-Spark, Fabric-OpenIVM, \sysIVM{}.}
+  \label{fig:tpcdi-compounded}
+\end{figure}
+
+\medskip\noindent\textbf{Cumulative time across engines.}
+Figure~\ref{fig:tpcdi-compounded} sums the measured batch durations. For Feldera, the comparison starts with a compiled pipeline. At 1\%, Feldera initially takes 28\,s longer than Spark to materialize the pipeline. After the first refresh, the cumulative times are 5.54 and 10.91 minutes, respectively. Feldera also overtakes Spark on the first refresh at 5\%. To determine when incremental maintenance pays off on Spark itself, we need to compare the same sequence of refreshes with and without OpenIVM.
+
+\FloatBarrier

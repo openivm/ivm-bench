@@ -1,0 +1,97 @@
+\documentclass[border=2pt]{standalone}
+\usepackage[varqu]{zi4}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{525B66}
+\definecolor{rule}{HTML}{ABB3BF}
+\definecolor{accent}{HTML}{A52243}
+\definecolor{tint}{HTML}{FBEEF1}
+\definecolor{panel}{HTML}{F5F6F8}
+\begin{document}
+\begin{tikzpicture}[
+  text=ink,
+  font=\fontsize{7}{8}\selectfont\ttfamily,
+  frame/.style={draw=rule,fill=panel,line width=.45pt},
+  item/.style={anchor=west,inner sep=0pt},
+  heading/.style={item,font=\fontsize{7.6}{8.5}\selectfont\bfseries\ttfamily},
+  note/.style={item,text=muted,font=\fontsize{6.6}{7.5}\selectfont\ttfamily},
+  schema/.style={item,font=\fontsize{6.1}{7}\selectfont\ttfamily},
+  inner/.style={frame,fill=white},
+  flow/.style={draw=accent,line width=.65pt,-{Stealth[length=3.6pt,width=4.3pt]}},
+  data/.style={flow,densely dashed},
+  link/.style={note,text=accent}
+]
+% The workflow submits both refreshes in dependency order.
+\draw[frame] (0,5.26) rectangle (8.20,5.76);
+\node[heading] at (.18,5.51) {dbt};
+\node[item] at (.86,5.51) {Refresh regional\_purchases};
+\node[item] at (5.31,5.51) {Refresh regional\_totals};
+\draw[flow] (4.22,5.51) -- (5.12,5.51);
+\draw[flow] (2.14,5.26) -- (2.14,4.48);
+
+% The driver passes SQL and facts to the compiler, then plans the result.
+\draw[rule,line width=.45pt] (0,2.05) rectangle (8.20,5.04);
+\node[heading,fill=white,inner xsep=2pt] at (.12,5.04) {Spark driver};
+\draw[frame] (.19,3.69) rectangle (2.69,4.48);
+\node[heading] at (.32,4.16) {Refresh adapter};
+
+\draw[frame] (4.93,3.45) rectangle (8.01,4.90);
+\node[heading] at (5.05,4.70) {DuckDB subprocess};
+\draw[inner] (5.04,3.99) rectangle (6.43,4.47);
+\draw[inner] (6.52,3.99) rectangle (7.90,4.47);
+\draw[rule,line width=.45pt] (5.04,4.23) -- (6.43,4.23)
+  (6.52,4.23) -- (7.90,4.23);
+\node[schema] at (5.12,4.35) {purchases};
+\node[schema,text=muted] at (5.12,4.10) {cid, amount};
+\node[schema] at (6.60,4.35) {customers};
+\node[schema,text=muted] at (6.60,4.10) {id, region};
+\draw[inner] (5.04,3.56) rectangle (6.31,3.90);
+\draw[inner] (6.72,3.56) rectangle (7.90,3.90);
+\node[item] at (5.16,3.73) {OpenIVM};
+\node[item] at (6.89,3.73) {LPTS};
+\draw[flow] (6.31,3.73) -- (6.70,3.73);
+
+\draw[flow] (2.69,4.33) -- (4.91,4.33);
+\node[link] at (2.85,4.76) {SQL, schemas,};
+\node[link] at (2.85,4.55) {compile\_facts};
+\draw[flow] (4.93,3.73) -- (2.71,3.73);
+\node[link] at (2.85,4.04) {Maintenance SQL};
+
+\draw[frame,fill=tint] (.19,2.25) rectangle (3.78,2.91);
+\node[heading] at (.32,2.58) {Spark SQL optimizer};
+\draw[flow] (1.45,3.69) -- (1.45,2.93);
+\node[link] at (1.59,3.44) {Executable SQL};
+
+\draw[frame] (4.17,2.25) rectangle (8.01,3.31);
+\node[heading] at (4.30,3.10) {Local RocksDB};
+\draw[rule,line width=.45pt] (4.17,2.90) -- (8.01,2.90);
+\node[note] at (4.30,2.74) {regional\_purchases / purchases};
+\node[item,text=accent] at (4.30,2.45) {Consumed version: 10 $\to$ 11};
+\draw[flow] (2.36,3.69) -- (2.36,3.59) -- (3.94,3.59)
+  -- (3.94,3.10) -- (4.15,3.10);
+
+% Only Spark reads and writes the Delta tables.
+\draw[frame] (.19,1.21) rectangle (3.78,1.71);
+\node[heading] at (.32,1.46) {Spark executors};
+\draw[flow] (1.45,2.25) -- (1.45,1.73);
+\node[link] at (1.59,1.93) {Distributed physical plan};
+
+\draw[rule,line width=.45pt] (0,-.32) rectangle (8.20,.88);
+\node[heading,fill=white,inner xsep=2pt] at (.12,.88) {Delta Lake};
+\draw[frame] (.19,-.14) rectangle (2.53,.65);
+\node[note,text=ink] at (.32,.50) {purchases};
+\node[note,text=accent] at (.32,.25) {CDF: (7, 20, +1)};
+\node[note,text=ink] at (.32,.01) {customers};
+\draw[frame] (2.76,-.14) rectangle (5.09,.65);
+\node[note,text=ink] at (2.89,.26) {regional\_purchases};
+\draw[frame] (6.00,-.14) rectangle (8.01,.65);
+\node[item] at (6.13,.26) {regional\_totals};
+\draw[data] (5.09,.26) -- (5.98,.26);
+\node[link] at (5.31,.48) {CDF};
+\draw[data] (2.13,.65) -- (2.13,1.19);
+\node[link] at (2.27,1.03) {Reads};
+\draw[data] (3.65,1.21) -- (3.65,.67);
+\node[link] at (3.79,1.03) {Writes};
+\end{tikzpicture}
+\end{document}

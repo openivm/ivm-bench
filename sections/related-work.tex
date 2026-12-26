@@ -1,0 +1,47 @@
+% !TeX root = ../main.tex
+\section{Related Work}
+\label{sec:related-work}
+
+\begin{table}[!ht]
+\caption{Units of evaluation in related benchmarks and IVM-Bench.}
+\label{tab:benchmark-scope}
+\centering\small
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}ll@{}}
+\toprule
+Study & Unit of evaluation \\
+\midrule
+NEXMark~\cite{tucker2008nexmark} & Continuous auction queries \\
+Hu and Miao~\cite{hu2026mvrewrite} & Queries rewritten using MVs \\
+Vandenbrande et al.~\cite{vandenbrande2026evaluation} & SPARQL joins \\
+Yadav et al.~\cite{yadav2026enzyme} & TPC-DI transformations \\
+IVM-Bench & Pipelines and SQL variants \\
+\bottomrule
+\end{tabular*}
+\Description{IVM-Bench combines pipeline refresh experiments with comparisons of equivalent SQL formulations.}
+\end{table}
+
+\noindent\textbf{Benchmarking materialized views.}
+Table~\ref{tab:benchmark-scope} distinguishes the workloads used to study view selection, query rewriting and maintenance. Hu and Miao~\cite{hu2026mvrewrite} compare how database systems enumerate candidate MVs, select a subset under a storage budget and rewrite queries to use the selected views. Our evaluation starts with a given set of MV definitions and measures the cost of keeping their results up to date. Reusing a view can save work across several queries. When the same view supplies input to several other MVs, a change to its contents can also trigger work in all of them.
+
+Vandenbrande et al.~\cite{vandenbrande2026evaluation} compare three strategies for maintaining SPARQL joins within a single engine, varying the join structure and the mix of insertions and deletions. Closest to our evaluation, Yadav et al.~\cite{yadav2026enzyme} compare two cloud systems on TPC-DI~\cite{poess2014tpcdi}. They use the same logical definitions on both systems and exclude datasets that receive no changes in a batch. We adopt their use of TPC-DI for evaluating IVM across engines and extend the evaluation to cover initialization, repeated refreshes and a wider range of delta sizes.
+
+Analyses of the Redshift and Snowflake workloads document differences between production queries and standard benchmarks~\cite{vanrenen2024tpc,szlang2025workload}. Redbench~\cite{wehrstein2026redbench} uses traces from cloud warehouses to synthesize new workloads. For IVM, the dependencies among queries are particularly relevant. In IVM-DS, we retain the boundaries and dependencies of the 96 models in a production pipeline and vary both the distribution of keys and the timing of arrivals.
+
+\medskip\noindent\textbf{Maintaining intermediate results.}
+Early work on IVM derives the changes to a view from updates to its base relations~\cite{shmueli1984maintenance,blakeley1986efficient,gupta1993maintaining,griffin1995duplicates}. Much of the subsequent work addresses which intermediate results to retain to make this computation cheaper~\cite{gupta1995maintenance,olteanu2024recent}. DBToaster recursively derives and materializes higher-order deltas~\cite{ahmad2012dbtoaster}. F-IVM factors the computation into a hierarchy of auxiliary views, allowing several aggregates to share the same join computation~\cite{kara2024fivm}.
+
+For joins, even a single insertion can produce a large intermediate result. The Dynamic Yannakakis algorithm and its extension to inequalities maintain compact representations of join results under updates~\cite{idris2017dynamic,idris2018inequalities}. CROWN avoids materializing intermediate joins during change propagation while supporting enumeration of both the result and its delta~\cite{wang2023crown}. Abo Khamis et al.~\cite{abokhamis2026heavy} combine heavy--light partitioning of the input relations with delta queries and trees of materialized views. Other approaches exploit tuple identifiers~\cite{katsis2015ids} and foreign keys~\cite{wang2020foreign} or specialize maintenance for outer joins~\cite{larson2007outerjoin} and correlated aggregates~\cite{abeysinghe2022rpai}.
+
+\medskip\noindent\textbf{Sharing state across queries.}
+Differential Dataflow represents updates as timestamped changes to collections~\cite{mcsherry2013differential}. DBSP derives incremental programs from computations over streams~\cite{budiu2023dbsp}. When several operators access the same collection by the same key, shared arrangements allow them to reuse a single index~\cite{mcsherry2020arrangements}. Noria reduces memory consumption by evicting parts of the state and reconstructing them on demand~\cite{gjengset2018noria}. Such sharing complicates the attribution of storage costs to individual views.
+
+\medskip\noindent\textbf{Scheduling maintenance.}
+Immediate maintenance updates the view within the transaction that modifies a base table~\cite{sqlServerIndexedViews,pgivm}. Deferring maintenance allows several updates to be processed together~\cite{zhou2007lazy}. The refresh mechanism can also depend on the definition of the view, as in Oracle and Redshift~\cite{bello1998oracle,awsRedshiftRefresh}.
+
+The Dataflow model distinguishes event time from processing time and specifies when to emit results~\cite{akidau2015dataflow}. This separation also arises in continuous SQL processing, where an engine can group records into micro-batches~\cite{armbrust2018structured} or propagate changes through a distributed dataflow~\cite{zhang2025streamingview}. Snowflake combines the ability to query changes between two points in time~\cite{akidau2023difference} with a scheduler that refreshes dependent Dynamic Tables according to a target lag~\cite{sotolongo2025dynamic}.
+
+\medskip\noindent\textbf{Stream processing benchmarks.}
+Stream processing benchmarks commonly measure latency and sustainable throughput as the input rate increases~\cite{karimov2018benchmarking,yue2025survey}. Budiu et al.~\cite{budiu2025dbsp} compare DBSP and Flink on the subset of NEXMark~\cite{tucker2008nexmark} queries supported by both systems. Tahir et al.~\cite{tahir2024streams} additionally check whether systems uphold their processing guarantees under failures. IVM-Bench fixes the input changes for each refresh and measures the time until all dependent results reflect those changes.
+
+\medskip\noindent\textbf{SQL coverage and correctness.}
+SQLStorm uses LLM-generated queries to exercise a broader range of SQL constructs than a fixed set of templates~\cite{schmidt2025sqlstorm}. Database testing techniques such as NoREC and Ternary Logic Partitioning compare the results of equivalent queries to detect optimizer errors~\cite{rigger2020norec,rigger2020partitioning}. Yadav et al.~\cite{yadav2026enzyme} validate their implementation by applying random updates and comparing the maintained results with full recomputation. We use both comparisons. Recomputing a view checks its contents after a refresh. Pairing equivalent definitions also reveals when a rewrite changes the maintenance plan or makes a view eligible for incremental refresh.

@@ -1,0 +1,11 @@
+# LaTeX build output. Rebuild it with latexmk or Overleaf.
+build/
+/main.pdf
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz

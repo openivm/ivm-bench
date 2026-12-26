@@ -1,0 +1,25 @@
+% !TeX root = ../main.tex
+\section{Introduction}
+
+Database systems have long supported incremental view maintenance (IVM) for individual materialized views (MVs)~\cite{bello1998oracle,awsRedshiftRefresh}. Analytical pipelines organize MVs into DAGs in which the result of one view serves as input to several others~\cite{sotolongo2025dynamic,budiu2025dbsp}. A change to a source table can thus reach the same downstream MV along several paths.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{ivm_ds_sf100_batch_duration_by_engine.pdf}
+  \Description{Stacked bars show mean elapsed time per engine for the initial load and two subsequent refreshes of the 96 IVM-DS models.}
+  \caption{A first look at IVM-DS at SF100. Bars show mean initialization and refresh times. For Feldera, we measure each batch from pipeline resumption to completion, excluding compilation. Batches~2 and~3 contain approximately 1\% and 0.01\% of the events in the reporting window. \textbf{[TODO: Replace earlier version-update runs with the append-only baseline and highlight the main finding.]}}
+%   window. Both refreshes take longer than initialization on
+%   OpenIVM-Spark. On Feldera, even the larger refresh takes
+%   less time than initialization, excluding compilation.}
+  \label{fig:ivm-ds-batches}
+\end{figure}
+
+Consider a production pipeline that monitors SQL Server deployments and assesses their readiness for migration to Azure, maintaining monthly inventories of machines and SQL Server instances in \texttt{Machines} and \texttt{Instances}, respectively. Both inventories retrieve each subscription's workload type from the same lookup table, \texttt{Subscriptions}. In one production region, a single subscription accounts for 74.7\% of the registry rows. Changing the workload type in just one row of \texttt{Subscriptions} may thus reclassify every machine and instance associated with it, --- even if only two counts change in a monthly summary grouped by workload type.
+
+The cost of evaluating a query from scratch is, therefore, a poor predictor of the cost of maintaining its result, since two input deltas of equal size may induce vastly different amounts of work. In a pipeline, the changes to each intermediate MV in turn become the input delta for its consumers. A join may amplify a change that a subsequent aggregation absorbs almost entirely. Even when the sources only receive insertions, a view that selects the latest version of each entity must retract the previous version whenever a newer one arrives. To understand when IVM pays off in practice, we therefore need to follow changes through the pipeline, from the source tables to the final MVs. 
+
+In this paper, we introduce \emph{IVM-DS}, a benchmark derived from the Microsoft Fabric pipeline described above. We translate its 96~SQL models to the retail domain of TPC-DS~\cite{tpcdsSpec}, preserving their relational operations and dependencies, and use production statistics to calibrate a data generator that allows us to vary ownership concentration and choose which accounts change. We make the SQL models, dependency graph and data generator publicly available as our \emph{first~contribution}. Figure~\ref{fig:ivm-ds-batches} illustrates an example evaluation of IVM-DS, comparing the cost of initialization with that of two subsequent refreshes. The breakdown allows us to compare incremental with full recomputation within each system, as well as the relative cost of initialization and refresh across systems (Section~\ref{sec:ivm-ds}).
+
+To enable a transparent comparison of existing IVM systems, we ship IVM-DS as part of \emph{IVM-Bench}, our benchmarking harness, alongside TPC-DI~\cite{poess2014tpcdi} and Augmented TPC-DI~\cite{barrow2026tpcdi}. We evaluate initialization and refresh times, resource consumption and storage requirements across systems, varying the size, frequency and composition of changes to the underlying data. We complement these experiments with an evaluation of SQL coverage and correctness using a corpus of ~2,500 LLM-generated queries over the TPC-C schema~\cite{tpccSpec}. This constitutes our \mbox{\emph{second contribution}} and, to our knowledge, the first study to provide a comparison across widely-known incremental engines.
+
+As our \emph{third~contribution}, we present OpenIVM, an open-source IVM compiler that expresses both incremental computations and their auxiliary state entirely in SQL. Building on our earlier prototype~\cite{battiston2024openivm}, we integrate OpenIVM into DuckDB and Apache Spark, spanning single-node and distributed analytical processing, enabling it in IVM-Bench. This allows us to evaluate the same incrementalization techniques across different execution engines, while enabling practitioners to introduce IVM into existing analytical pipelines and researchers to develop and evaluate new techniques without implementing their own execution engine.

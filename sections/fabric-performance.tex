@@ -1,0 +1,122 @@
+% !TeX root = ../main.tex
+\section{IVM-DS Evaluation}
+\label{sec:ivm-ds}
+
+In this section, we compare initialization and refresh times on IVM-DS and study how the distribution of changes across accounts affects maintenance cost.
+
+\medskip\noindent\textbf{Workload.}
+We replay the same arrivals on each engine at a fixed reporting date. At SF100, Batch~1 initializes the pipeline. To size the two refreshes, we pool the events from all five feeds in the selected region and reporting window (Section~\ref{sec:ivm-ds-design}). We choose time cutoffs that assign approximately 1\% of these events to Batch~2 and 0.01\% to Batch~3. We apply the same time cutoffs to all sources.
+
+\medskip\noindent\textbf{Measurements.}
+For systems with explicit refreshes, we start timing after loading the batch. For Feldera, we measure from pipeline resumption until the batch has drained, excluding compilation. For Materialize and RisingWave, we include source writes since maintenance starts during ingestion (Table~\ref{tab:refresh-semantics}). We exclude validation from these times.
+
+\medskip\noindent\textbf{Validation.}
+We check each maintained MV against full recomputation on the same inputs after each batch. At SF1, all 12 engine configurations passed every batch under both ownership distributions and in both single-key experiments (\emph{hot} and \emph{cold}). On all Delta Lake configurations, the append-only refreshes added exactly the rows in the logical input delta, without removing rows or rewriting existing data files.
+% SF1 validation only, PR 84 runs 51096124753 and 51277229633. OpenIVM-Spark 4d7a3b2c, OpenIVM 25f07583.
+
+Our new SF100 protocol requires validation except on DuckDB and DuckDB-OpenIVM, where rebuilding the reference in memory can exceed the four-hour statement limit. Both passed through SF10, and DuckDB also passed a separate SF100 append-only check. The earlier \sysA{} runs in Figure~\ref{fig:ivm-ds-batches} lack validation records.
+% Separate DuckDB validation 51293215505, plan 0620487cf99a5e50. Do not extrapolate to DuckDB-OpenIVM or to the other workloads.
+\textbf{[TODO: Report SF100 correctness checks by engine for append-only, skewed, hot and cold runs.]}
+
+\subsection{Pipeline Performance}
+
+Figure~\ref{fig:ivm-ds-batches} reports initialization and refresh times separately. A system can, for example, index both inputs of a join during initialization to avoid scanning them on each refresh.
+\textbf{[TODO: Rerun the append-only baseline on all engines. Update run counts, batch sizes and timings.]}
+% Separate compact plots for IVM-DS and TPC-DI. Each query gets two dots on the same row, colored by refresh mode. Consider additional panels for System A and DuckDB.
+\textbf{[TODO: Separate IVM-DS and TPC-DI dot plots. Time on x, query on y, color by Spark full vs.\ OpenIVM-Spark.]}
+\textbf{[TODO: Compare SF100 and SF1000 for append-only and mixed IVM-DS batches. Measure initialization and two refreshes per workload.]}
+
+% Earlier feed with in-place version retirement. Preserve for a separate
+% update-mode comparison. Run 51026058161, batch 3: 660,254,171 connector
+% records / (79,403 inserts + 2 x 19,811 updates) = 5,547x. This is
+% connector input amplification, not a physical file or CPU measurement.
+% TODO: Compare amplification by engine and operation for nonempty deltas.
+% At SF100, we report mean times over 13 complete runs for Spark,
+% seven for OpenIVM-Spark and eight each for Fabric and Fabric-OpenIVM.
+% For each remaining configuration in Figure~\ref{fig:ivm-ds-batches},
+% we have one complete run.
+% 
+% Figure~\ref{fig:ivm-ds-batches} compares the engines on the same initial
+% load and two refreshes at SF100. The two refreshes insert 8,184,979 and
+% 79,403 rows, respectively. They also update 2,192,075 and 19,811
+% rows to mark previous versions as no longer current.
+% These updates are specific to IVM-DS. The original workload replay
+% only appends rows to the base tables in the second batch.
+% OpenIVM-Spark takes 186 seconds to initialize the pipeline and
+% 290 and 243 seconds to refresh it. In the single validated Feldera
+% run, these times are 983, 766 and 326 seconds, respectively.
+% For Feldera, we time each batch from the moment the pipeline
+% resumes until it has processed all pending inputs. This excludes
+% 258 seconds of compilation, source writes and result validation.
+% 
+% \medskip\noindent\textbf{Logical changes and connector input.}
+% Despite the difference in batch sizes, Feldera's 18 input connectors
+% reported 663,687,037 and 660,254,171 records across the two refreshes,
+% respectively. For example, the second refresh inserts 9,224 rows
+% into the customer profile history and retires 6,276 versions.
+% The connector reported 260,079,860 records, exactly twice the
+% previous table size plus the inserts. This is consistent with the
+% connector retracting and reinserting rows from files rewritten by
+% a Delta Lake \texttt{MERGE}. These counters measure input to the
+% pipeline. They do not establish how many changes the downstream
+% operators processed.
+% 
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{ivm_ds_sf100_container_cpu.pdf}\par
+  \smallskip
+  \includegraphics[width=\columnwidth]{ivm_ds_sf100_container_network_io.png}
+  \Description{CPU time and network traffic for the earlier IVM-DS workload with in-place version updates.}
+  \caption{IVM-DS at SF100. Local CPU time includes ingestion and excludes validation. The cloud counters measure remote shuffle reads on Fabric and network bytes sent by maintenance statements on \sysIVM{}. Whiskers span the observed range. Partial denotes an incomplete stage history and n/a an unavailable counter.
+  \textbf{[TODO: Replace earlier feed with append-only runs.]}}
+%   \Description{CPU time above and network traffic below for Spark,
+%   DuckDB and Feldera. Between refreshes, CPU time falls from 159
+%   to 97 core-minutes for Feldera and changes little for Spark and DuckDB.}
+%   \caption{Local container CPU time and network traffic on IVM-DS at
+%   SF100. Each interval covers the entire batch, including ingestion
+%   and, for Spark and Feldera, validation. We report the mean of
+%   13 Spark runs and one run each for DuckDB and Feldera.
+%   CPU whiskers span the observed range.
+%   We interpolate network counters at batch boundaries. The last
+%   DuckDB sample precedes the end of Batch~3 by about six seconds.}
+  \label{fig:ivm-ds-resources}
+\end{figure}
+
+\medskip\noindent\textbf{Resource consumption.}
+Figure~\ref{fig:ivm-ds-resources} reports CPU time for the five local configurations and data transfers for the five cloud configurations. We omit byte counts when the retained stage history covers only part of a batch.
+\textbf{[TODO: Update the comparison for the append-only feed.]}
+% The second refresh inserts roughly two orders of magnitude fewer
+% rows than the first (Figure~\ref{fig:ivm-ds-resources}). CPU time
+% falls from 159 to 97 core-minutes for Feldera, but only from 121
+% to 116 for Spark and from 20 to 18 for DuckDB.
+% These measurements include work outside the maintenance intervals
+% in Figure~\ref{fig:ivm-ds-batches}. In particular, the Spark and
+% Feldera runs include validation, so we compare successive batches
+% within each engine.
+% We lack comparable remote counters for Fabric and \sysA{}.
+
+\subsection{Delta Propagation}
+\label{sec:ds-propagation}
+
+An insertion can cause a deletion downstream. Consider an MV that uses an anti join between orders and shipments to list unshipped orders. The first shipment of an order removes it from the view. A second MV counting unshipped orders per customer then decrements the count or removes the group if the customer has no orders left to ship.
+
+A model can depend on a modified source even if none of its immediate inputs change. Conversely, an input change may leave the model's result unchanged. To distinguish these cases, we recompute the IVM-DS and TPC-DI models in DuckDB after each batch, outside the timed runs. For each model we compare consecutive snapshots using \texttt{EXCEPT ALL} in both directions, rounding floating-point values to ten decimal places. This gives the number of insertions and retractions, including duplicates. We measure a model's \emph{amplification} by dividing their sum by the corresponding sum over its immediate inputs. The ratio is zero if the inputs change but the result does not, and undefined if no input changes.
+\textbf{[TODO: At SF100, count reachable and changed models. Report how many absorb all input changes and the share of retractions in the output.]}
+
+\subsection{Sensitivity to Change Distribution}
+
+\noindent\textbf{Effect of account fanout.}
+\textbf{[TODO: Compare output changes and refresh times across account fanouts at SF100. Compare the default and skewed assignments.]}
+
+\medskip\noindent\textbf{Effect of arrival times.}
+\textbf{[TODO: Once the generator supports temporal skew, compare batch sizes and refresh times for uniform and bursty arrivals at SF100 with the same refresh interval.]}
+
+\subsection{Updates and Retention}
+\label{sec:ds-updates}
+
+We compare scattered updates with the expiration of complete months of events (Section~\ref{sec:ivm-ds-design}). An update replaces one row with another. We therefore count it as one retraction and one insertion in the \emph{logical delta}. To measure the corresponding changes on disk, IVM-Bench records, for each engine, batch and source table, the number of data files added and removed and the row counts of these files where available. We obtain these counters from the Delta transaction log on local Spark and Feldera and from the table history on Fabric and \sysA{}. The DuckDB and PostgreSQL wire protocol adapters report these counters as unavailable.
+
+For a nonempty logical delta, we divide the number of rows in added and removed files by the number of logical changes. This ratio measures the effect of file rewrites. A connector that reads a change feed may deliver only a fraction of these rows to the engine. We therefore distinguish connector records from file row counts.
+
+\textbf{[TODO] For IVM-DS updates and deletes, pin the Delta deletion vector setting where possible. Report the effective setting for each source table and engine in every run, including local Spark, Fabric and \sysA{}. Deletion vectors can mark rows as removed without rewriting the affected files. Count changes to deletion vectors separately.}
