@@ -67,7 +67,7 @@ services:
       # [openivm-mv] telemetry lands at logInfo/logError) onto the host so
       # post-mortem analysis can grep per-MV `compiled_refresh_type=` and
       # `reason='...'` tokens after teardown.
-      - ../mount/logs/${SCALE_FACTOR:-3}/spark-openivm/livy-logs:/tmp/livy-logs
+      - ../mount/debug/${SCALE_FACTOR:-3}/spark-openivm:/tmp/livy-logs
     healthcheck:
       test: |
         curl -sf http://localhost:8998/sessions \
