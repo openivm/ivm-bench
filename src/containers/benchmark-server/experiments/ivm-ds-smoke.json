@@ -6,7 +6,7 @@
   ],
   "experiments": [
     {
-      "label": "IVM-DS SF0.01 native mixed DML",
+      "label": "IVM-DS SF0.01 mixed DML",
       "workload": "ivm-ds",
       "scale_factor": 0.01,
       "schedule": "serial",
@@ -21,11 +21,11 @@
         "mode": "mixed",
         "report_date": "2002-12-31",
         "batches": 3,
-        "fallback_policy": "table"
+        "fallback_policy": "strict"
       },
       "feature_flags": {
         "openivm_validate": true,
-        "storage_metrics": false
+        "storage_metrics": true
       }
     }
   ],
