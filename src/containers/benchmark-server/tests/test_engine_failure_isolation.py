@@ -18,6 +18,22 @@ from services.storage_sync import storage_snapshot_barrier  # noqa: E402
 
 
 class EngineFailureIsolationTest(unittest.TestCase):
+    @patch("services.engine_runner.requests.post")
+    def test_feldera_control_requires_a_confirmed_engine_failure(self, post):
+        import requests
+
+        runner = EngineRunner.__new__(EngineRunner)
+        runner._dbt_url = "http://dbt"
+        response = post.return_value
+        response.status_code = 502
+        response.raise_for_status.side_effect = requests.HTTPError("bad gateway")
+        response.json.return_value = {"error": "bad gateway"}
+        with self.assertRaises(requests.HTTPError):
+            runner._feldera_control("resume")
+        response.json.return_value = {"failure_kind": "engine", "error": "Stopped: no storage space"}
+        with self.assertRaisesRegex(EngineExecutionError, "Stopped: no storage space"):
+            runner._feldera_control("resume")
+
     def test_dynamic_dbt_port_updates_the_health_check_url(self):
         runner = EngineRunner.__new__(EngineRunner)
         runner._dynamic_dbt_port = True
