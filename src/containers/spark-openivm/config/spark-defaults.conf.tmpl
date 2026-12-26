@@ -198,3 +198,6 @@ spark.eventLog.rolling.enabled=true
 spark.eventLog.rolling.maxFileSize=128m
 spark.eventLog.logStageExecutorMetrics=true
 
+# Models build concurrently: share task slots between their statements. Same setting for spark and spark-openivm.
+spark.scheduler.mode=FAIR
+spark.scheduler.allocation.file=file:///opt/spark-benchmark/config/fairscheduler.xml

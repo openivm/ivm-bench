@@ -601,6 +601,11 @@ between batches fail the attempt. Serverless pipeline workers cannot be equated
 to warehouse size, so this compares two product execution paths, not equal
 cores. CI serializes Databricks runs against the shared SQL warehouse.
 
+**Spark and Spark OpenIVM** share task slots fairly between concurrently building
+models (`spark.scheduler.mode=FAIR`), so a large model does not hold back small
+ones. Both engines use the same setting, for TPC-DI as well. Earlier Spark results
+used first-in, first-out scheduling and are not comparable.
+
 **DuckDB and DuckDB OpenIVM** keep sources and models in DuckLake, set up as for
 TPC-DI: a SQLite catalog, Parquet data files and no inlined rows. OpenIVM keeps its
 own metadata in a local DuckDB file and publishes views through DuckLake snapshots.
