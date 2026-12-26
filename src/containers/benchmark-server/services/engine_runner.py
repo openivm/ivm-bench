@@ -1184,7 +1184,7 @@ class EngineRunner:
             # before validation can create reference tables or temporary files.
             if os.environ.get("STORAGE_METRICS", "0") == "0":
                 batch.extra["storage"] = {"status": "disabled"}
-            elif name in {"duckdb", "spark", "fabric-jvm-35", "databricks-enzyme", "feldera", "materialize-emulator"}:
+            elif name in {"duckdb", "duckdb-openivm", "spark", "fabric-jvm-35", "databricks-enzyme", "feldera", "materialize-emulator"}:
                 self._capture_storage_metrics(batch_num, batch)
             else:
                 # The other engines in a parallel wave still need both waits.

@@ -341,7 +341,6 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         runner = object.__new__(EngineRunner)
         runner._config = Mock(repo_dir=self.enterContext(tempfile.TemporaryDirectory()), scale_factor=100)
         runner._engine = Mock()
-        runner._engine.name = 'duckdb'
         runner._dbt_url = 'http://local'
         runner._storage_barrier = None
         for name in ('_emit', '_persist_batch_result', '_start_cpu_measurement', '_ensure_cpu_measurement_status'):
@@ -351,9 +350,10 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
                                          model_sql_duration_s={}, profiling={'status':'ok'})
         validate = Mock(status_code=200)
         validate.json.return_value = {'status':'passed'}
-        for enabled in ('0', '1'):
+        for engine, enabled in (('duckdb', '0'), ('duckdb', '1'), ('duckdb-openivm', '1')):
             calls = []
-            runner._result = EngineResult('duckdb')
+            runner._engine.name = engine
+            runner._result = EngineResult(engine)
             runner._finish_cpu_measurement = lambda _: calls.append('finish')
             def post(url, **kwargs):
                 validating = '/validate/' in url
@@ -378,9 +378,9 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
     def test_correctness_failure_is_fatal_and_keeps_classification(self):
         runner=object.__new__(EngineRunner)
         runner._storage_barrier = Mock()
-        runner._engine=Mock();runner._engine.name='duckdb-openivm'
+        runner._engine=Mock();runner._engine.name='spark-openivm'
         from models.result import EngineResult
-        runner._result=EngineResult('duckdb-openivm')
+        runner._result=EngineResult('spark-openivm')
         runner._dbt_url='http://local'
         directory=self.enterContext(tempfile.TemporaryDirectory())
         runner._config=Mock(repo_dir=directory,scale_factor=100)
@@ -402,8 +402,8 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         self.assertEqual(batch.extra['classification_counts'],{'incremental':96})
         self.assertEqual(batch.extra['engine_result']['validation']['differences'],{'m':3})
         root=Path(directory)/'mount/results/100/dbt-server'
-        self.assertEqual((root/'duckdb-openivm-profile-batch1.csv').read_text(),'refresh_id\ncurrent\n')
-        self.assertEqual(json.loads((root/'run-duckdb-openivm-batch1.json').read_text())['validation']['status'],'failed')
+        self.assertEqual((root/'spark-openivm-profile-batch1.csv').read_text(),'refresh_id\ncurrent\n')
+        self.assertEqual(json.loads((root/'run-spark-openivm-batch1.json').read_text())['validation']['status'],'failed')
 
     def test_profile_failure_is_archived_and_fails_before_expensive_validation(self):
         from models.result import EngineResult
