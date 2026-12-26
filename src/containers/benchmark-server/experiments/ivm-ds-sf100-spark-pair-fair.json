@@ -41,7 +41,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100 insert-only 100/1/0.01, FAIR scheduler pool, no validation (spark, spark-openivm)"
+      "label": "IVM-DS SF100 insert-only 100/1/0.01, FAIR scheduler pool, one Delta snapshot partition, no validation (spark, spark-openivm)"
     }
   ]
 }

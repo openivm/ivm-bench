@@ -203,3 +203,5 @@ spark.eventLog.logStageExecutorMetrics=true
 # Bench-only experiment: fair sharing of task slots between concurrent statements.
 spark.scheduler.mode=FAIR
 spark.scheduler.allocation.file=file:///opt/spark-benchmark/config/fairscheduler.xml
+# One partition for Delta log state: the tables here have few files, and 50-task state jobs queue behind data stages.
+spark.databricks.delta.snapshotPartitions=1
