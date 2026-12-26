@@ -14,28 +14,33 @@
     "batch_2_delete_pct": "0",
     "batch_3_update_pct": "0",
     "batch_3_delete_pct": "0",
-    "databricks_refresh_policy": "AUTO",
     "ivm_ds": {
       "mode": "insertion",
       "report_date": "2002-12-31",
       "batches": 3,
       "statement_timeout_s": 3600,
-      "validation_timeout_s": 14400,
       "fallback_policy": "strict",
+      "validation_timeout_s": 14400,
       "databricks_require_serverless": true
     },
     "feature_flags": {
-      "openivm_validate": false,
-      "openivm_profile_refresh": true,
+      "openivm_validate": true,
       "storage_metrics": false,
       "preserve_raw": true,
-      "spark_metrics_capture": false
+      "spark_metrics_capture": false,
+      "openivm_profile_refresh": true,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true
     },
-    "databricks_dbt_threads": 8
+    "spark_tunables": {
+      "shuffle_partitions": 256,
+      "refresh_adaptive_broadcast": false
+    }
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100 databricks-openivm, 100/1/0.01, 8 model workers, serverless verified, validation OFF (performance only)"
+      "label": "IVM-DS SF100 insert-only 100/1/0.01, skew normal, validation ON (databricks-openivm)"
     }
   ]
 }
