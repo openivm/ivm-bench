@@ -42,7 +42,7 @@ Figure~\ref{fig:storage-sf100-batch1} breaks down the storage footprint after in
 \end{figure}
 
 \medskip\noindent\textbf{Network traffic and CPU time.}
-On Fabric, OpenIVM increases remote shuffle reads at initialization from 16.8 to 19.1\,GB. On the two refreshes it reduces these reads by 37\% and 55\%, respectively (Figure~\ref{fig:tpcdi-sf100-network-io}). On local Spark, OpenIVM reduces CPU time in Batch~2 from 78.2 to 17.4 core-minutes (Figure~\ref{fig:tpcdi-sf100-cpu}). The CPU counters cover the entire batch, including ingestion and any validation.
+On Fabric Spark, OpenIVM increases remote shuffle reads at initialization from 16.8 to 19.1\,GB. On the two refreshes it reduces these reads by 37\% and 55\%, respectively (Figure~\ref{fig:tpcdi-sf100-network-io}). On local Spark, OpenIVM reduces CPU time in Batch~2 from 78.2 to 17.4 core-minutes (Figure~\ref{fig:tpcdi-sf100-cpu}). The CPU counters cover the entire batch, including ingestion and any validation.
 
 \begin{figure}[!htbp]
   \centering
@@ -87,7 +87,7 @@ Following Yadav et al.~\cite{yadav2026enzyme}, we implement the \emph{Augmented 
 Feldera refreshes the pipeline fastest at all five window sizes (Figure~\ref{fig:tpcdi-augmented-runtime}), although its advantage narrows as the window grows. It takes 14.8\,s to process 18 days and 87.5\,s to process 164 days, a $5.9\times$ increase. Over the same range, full recomputation in DuckDB increases by only 16\%, from 119 to 138\,s.
 
 \medskip\noindent\textbf{Updates and deletions.}
-The cost of processing an update depends in part on how the connector exposes changes to the engine. Replacing a file can cause the engine to receive unchanged rows along with the updates. For each refresh on standard TPC-DI, we sample rows in eligible staging tables at rates of 1\% for updates and 0.01\% for deletions. We sample incoming rows for insertion at 1\% in Batch~2 and 2\% in Batch~3. The per-table deletion counts agree across Spark, Fabric, \sysFull{} and Feldera, totaling 7,778 rows in Batch~2 and 7,501 in Batch~3. We lack exact counts of updated rows.
+The cost of processing an update depends in part on how the connector exposes changes to the engine. Replacing a file can cause the engine to receive unchanged rows along with the updates. For each refresh on standard TPC-DI, we sample rows in eligible staging tables at rates of 1\% for updates and 0.01\% for deletions. We sample incoming rows for insertion at 1\% in Batch~2 and 2\% in Batch~3. The per-table deletion counts agree across OSS Spark, Fabric Spark, \sysFull{} and Feldera, totaling 7,778 rows in Batch~2 and 7,501 in Batch~3. We lack exact counts of updated rows.
 
 \textbf{[TODO: Repeat both SF100 refreshes with 1\% deletions and 0.01\% updates. Keep insertion sampling at 1\% in Batch~2 and 2\% in Batch~3 to compare the two mixes.]}
 

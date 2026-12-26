@@ -3,7 +3,7 @@
 \label{sec:landscape}
 
 \label{sec:ivm-bench}
-Given a set of SQL models and a sequence of batches, IVM-Bench derives the dependencies between models from the dbt manifest~\cite{dbtManifest}. We implement adapters for DuckDB, Apache Spark, Microsoft Fabric and a commercial cloud platform hereafter referred to as \sysA{}. We also include Feldera, Materialize and RisingWave. Each adapter translates the model definitions into the target SQL dialect and orchestrates execution. Since independent branches can run concurrently, we time the pipeline as a whole (Table~\ref{tab:refresh-semantics}).
+Given a set of SQL models and a sequence of batches, IVM-Bench derives the dependencies between models from the dbt manifest~\cite{dbtManifest}. We implement adapters for DuckDB, OSS Apache Spark, Microsoft Fabric Spark and a commercial cloud platform hereafter referred to as \sysA{}. We also include Feldera, Materialize and RisingWave. Each adapter translates the model definitions into the target SQL dialect and orchestrates execution. Since independent branches can run concurrently, we time the pipeline as a whole (Table~\ref{tab:refresh-semantics}).
 
 \begin{table}[!ht]
   \caption{Pipeline setup and refresh timing in IVM-DS. All systems process the initial data once. Timing ends when the entire batch is visible [not sure we need this].}
@@ -44,4 +44,4 @@ RisingWave maintains MVs as continuous streaming queries~\cite{wang2022risingwav
 \sysA{} provides native support for IVM. Upon refresh, the system identifies changes to the underlying tables and can skip MVs whose inputs have not changed. Under its automatic policy (\sysAuto{}), the system may maintain some MVs incrementally and recompute others within the same pipeline, depending on the SQL constructs used and the estimated cost of maintenance.
 
 \medskip\noindent\textbf{Full recomputation.}
-We include full recomputation baselines for DuckDB, Apache Spark, Microsoft Fabric and \sysA{} to quantify the benefits of incremental maintenance on each platform.
+We include full recomputation baselines for DuckDB, OSS Apache Spark, Microsoft Fabric Spark and \sysA{} to quantify the benefits of incremental maintenance on each platform.
