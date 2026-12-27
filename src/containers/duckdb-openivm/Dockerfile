@@ -23,7 +23,7 @@ FROM toolchain AS builder
 
 WORKDIR /src
 ARG OPENIVM_REPO=https://github.com/openivm/openivm.git
-ARG OPENIVM_COMMIT=8f3774a7d4016c739f732826f64443cc2a9de979
+ARG OPENIVM_COMMIT=6c1e123be6f9cb27d64db8582c58af0518dd8c5a
 RUN git clone "${OPENIVM_REPO}" . && \
     git checkout "${OPENIVM_COMMIT}" && \
     git submodule update --init --recursive
@@ -41,7 +41,7 @@ RUN GEN=ninja EXTRA_EXTENSION_CONFIGS=/tmp/icu_extension_config.cmake make -j$(n
 
 FROM debian:bookworm-slim
 
-ARG OPENIVM_COMMIT=8f3774a7d4016c739f732826f64443cc2a9de979
+ARG OPENIVM_COMMIT=6c1e123be6f9cb27d64db8582c58af0518dd8c5a
 LABEL org.openivm.commit="${OPENIVM_COMMIT}"
 
 ARG DUCKDB_OPENIVM_DOCKERFILE_HASH=""
