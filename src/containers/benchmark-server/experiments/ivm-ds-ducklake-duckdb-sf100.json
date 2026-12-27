@@ -39,10 +39,10 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100 DuckLake insertion 100/1/0.01, validation OFF",
-      "scale_factor": 100,
+      "label": "IVM-DS SF10 DuckLake insertion 100/1/0.01, validation ON",
+      "scale_factor": 10,
       "feature_flags": {
-        "openivm_validate": false,
+        "openivm_validate": true,
         "storage_metrics": true,
         "preserve_raw": true,
         "spark_metrics_capture": false,
