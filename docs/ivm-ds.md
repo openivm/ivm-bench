@@ -310,7 +310,7 @@ omitted provenance fields are reported as unknown, rather than inferred from siz
 /tmp/extended-tpcds-env/bin/python src/workloads/extended-tpcds/generate.py \
   --input-db base.duckdb --output-db extended.duckdb \
   --skew normal --seed 17 --report-date 2002-12-31 \
-  --base-scale-factor 0.01 --base-generator 'DuckDB tpcds extension 1.2.1'
+  --base-scale-factor 0.01 --base-generator 'DuckDB tpcds extension 2.0.1'
 /tmp/extended-tpcds-env/bin/python src/workloads/extended-tpcds/pipeline.py \
   --database extended.duckdb --all-models
 ```
