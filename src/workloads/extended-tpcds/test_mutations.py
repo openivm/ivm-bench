@@ -19,6 +19,20 @@ from test_workload import fixture
 
 
 class MutationTests(unittest.TestCase):
+    def test_monthly_retention_expires_one_month_per_thirty_refreshes(self):
+        with fixture() as connection, tempfile.TemporaryDirectory() as folder:
+            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            before = connection.execute("SELECT count(*) FROM ext_customer_status_events").fetchone()[0]
+            step = {"insert_pct": "0", "update_pct": "0", "delete_pct": mutations.MONTHLY}
+            manifest = mutations.plan(connection, Path(folder) / "plan", mode="deletes", steps=[step] * 31)
+            expiring = [batch["number"] for batch in manifest["batches"] if batch["operations"]]
+            self.assertEqual(expiring, [2, 32])
+            record = next(op for op in manifest["batches"][0]["operations"] if op["table"] == "ext_customer_status_events")
+            self.assertEqual({op["table"] for op in manifest["batches"][0]["operations"]}, set(mutations.EVENT_TABLES))
+            self.assertEqual(record["retention"]["rows_before"], before)
+            self.assertAlmostEqual(record["retention"]["deleted_fraction"], record["before"]["rows"] / before)
+            self.assertLessEqual(record["retention"]["partitions_dropped"], 1)
+
     def test_compute_requirement_does_not_change_preparation_recipe(self):
         from prepare_experiment import preparation_recipe
         a=preparation_recipe(1,{'skew':'skewed'},100,[])
@@ -215,7 +229,7 @@ class MutationTests(unittest.TestCase):
                         # History updates change the latest current version in place.
                         self.assertTrue(read(operation["before"]) <= latest[table], table)
                     if kind == "delete":
-                        self.assertEqual(operation["retention"], {"column": "event_month", "through": batch["retention_through"]})
+                        self.assertEqual({key: operation["retention"][key] for key in ("column", "through")}, {"column": "event_month", "through": batch["retention_through"]})
             self.assertGreater(min(seen.values()), 0)
             self.assertEqual(manifest["settings"]["history_mutations"], {"update": "latest_current_version", "delete": "none"})
 

@@ -84,6 +84,7 @@ def prepare(directory, scale_factor, options, initial_pct, steps):
         try:
             config = generate.prepare(connection, "raw.main", seed=options["seed"], skew=options.get("skew", "normal"),
                                       arrivals=options.get("arrivals", "uniform"),
+                                      history_changes=options.get("history_changes", "observed"),
                                       report_date=options["report_date"], history_months=options["history_months"],
                                       base_scale_factor=scale_factor,
                                       base_generator=f"DuckDB tpcds extension {duckdb.__version__}", source_views=True, validate_source_ids=not full_initial)

@@ -29,6 +29,8 @@ MODES = ("insertion", "updates", "deletes", "repeated_insertions", "mixed")
 ARRIVAL_MODES = ("insertion", "mixed")
 # Insert size of a batch that takes one daily refresh, instead of a percentage.
 DAILY = "daily"
+# Delete size of a monthly expiration: the oldest month, once per 30 refreshes, the last one included.
+MONTHLY = "monthly"
 # Independently arriving event feeds. Repeated insertions copy these rows and
 # give them new physical IDs.
 EVENT_TABLES = ("ext_purchase_usage_events", "ext_engagement_status_events", "ext_customer_status_events",
@@ -40,21 +42,21 @@ RETENTION_COLUMN = "event_month"
 # When each generated row becomes visible to the source system. Every other
 # source (calendar, price catalog, account household) is static.
 ARRIVALS = {
-    "ext_purchase_usage_events": "ingestion_time",
-    "ext_engagement_status_events": "ingestion_time",
-    "ext_customer_status_events": "ingestion_time",
-    "ext_purchase_receipt_events": "ingestion_time",
-    "ext_engagement_observation_events": "ingestion_time",
-    "ext_entity_registry": "effective_start",
-    "ext_account_profile": "effective_start",
-    "ext_customer_policy_history": "effective_start",
-    "ext_engagement_service_history": "effective_start",
-    "ext_engagement_activity_history": "effective_start",
-    "ext_engagement_capacity_history": "effective_start",
-    "ext_engagement_channel_history": "effective_start",
-    "ext_engagement_product_history": "effective_start",
-    "ext_customer_profile_history": "effective_start",
-    "ext_customer_preference_history": "effective_start",
+    "ext_purchase_usage_events": "load_time",
+    "ext_engagement_status_events": "load_time",
+    "ext_customer_status_events": "load_time",
+    "ext_purchase_receipt_events": "load_time",
+    "ext_engagement_observation_events": "load_time",
+    "ext_entity_registry": "load_time",
+    "ext_account_profile": "load_time",
+    "ext_customer_policy_history": "load_time",
+    "ext_engagement_service_history": "load_time",
+    "ext_engagement_activity_history": "load_time",
+    "ext_engagement_capacity_history": "load_time",
+    "ext_engagement_channel_history": "load_time",
+    "ext_engagement_product_history": "load_time",
+    "ext_customer_profile_history": "load_time",
+    "ext_customer_preference_history": "load_time",
 }
 # Attribute histories are append-only: a new version is inserted current and
 # its predecessor is left unchanged. Staging keeps the latest current version
@@ -99,6 +101,11 @@ def percentage(value):
 def inserts(size):
     """Whether a batch of this insert size (a percentage or ``daily``) inserts anything."""
     return size == DAILY or percentage(size) > 0
+
+
+def deletes(size):
+    """Delete size as a percentage; a monthly expiration has no percentage target."""
+    return Decimal(0) if size == MONTHLY else percentage(size)
 
 
 def bucket_boundary(value):
@@ -172,7 +179,7 @@ def retention_cutoff(connection, delete_pct, dropped):
     fewer months."""
     union = " UNION ALL ".join(f"SELECT {RETENTION_COLUMN} AS month FROM {table}" for table in EVENT_TABLES)
     months = connection.execute(f"SELECT month, count(*) FROM ({union}) WHERE month IS NOT NULL GROUP BY month ORDER BY month").fetchall()
-    target = percentage(delete_pct) * sum(rows for _, rows in months) / 100
+    target = deletes(delete_pct) * sum(rows for _, rows in months) / 100
     cutoff, error, cumulative = None, None, 0
     for month, rows in months:
         cumulative += rows
@@ -324,7 +331,7 @@ def change_probe(connection, directory, manifest, configuration, target, seed):
     value = "NULL" if target_usage is None else quote(target_usage)
     stamp = f"TIMESTAMP {quote(probe_time.isoformat(sep=' '))}"
     sql = (f"SELECT {quote(new_id)} AS _source_row_id, * EXCLUDE (_source_row_id) REPLACE ({value} AS usage_type, "
-           f"{stamp} AS effective_start, {stamp} AS ingestion_time, TRUE AS is_current) "
+           f"{stamp} AS effective_start, {stamp} AS ingestion_time, {stamp} AS load_time, TRUE AS is_current) "
            f"FROM {image(PROBE_TABLE)} WHERE _source_row_id = {quote(row_id)}")
     connection.execute("DROP TABLE probe_registry")
     connection.execute("DROP TABLE probe_accounts")
@@ -375,7 +382,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         if any(key not in step for key in default):
             raise ValueError("each batch must specify insert, update and delete percentages")
         insert = inserts(step["insert_pct"])
-        update, delete = percentage(step["update_pct"]), percentage(step["delete_pct"])
+        update, delete = percentage(step["update_pct"]), deletes(step["delete_pct"]) or step["delete_pct"] == MONTHLY
         if update + delete > 100:
             raise ValueError("update and delete percentages must sum to at most 100")
         if mode in ("insertion", "repeated_insertions") and (update or delete):
@@ -403,10 +410,12 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                 "repeat_selection": "same_source_selection_each_round" if mode == "repeated_insertions" else "seeded_per_batch"}
     if mode == "updates":
         settings["update_selection"] = "consecutive_seeded_buckets"
+    if mode in ("updates", "mixed"):
+        settings["update_basis"] = {"measured": targets()["refresh_rates"]["update_measured_on"], "other_tables": "stress"}
     # Updates change a key's latest current version; retention never deletes history.
     settings["history_mutations"] = {"update": "latest_current_version", "delete": "none"}
     settings["deletes"] = {"semantics": "retention", "tables": list(EVENT_TABLES), "column": RETENTION_COLUMN,
-                           "unit": "whole oldest months, at least one; count closest to delete_pct of current event rows",
+                           "unit": "whole oldest months; monthly expires one month per 30 refreshes, a percentage at least one month per batch",
                            "cohort": "all (partitions are not split by mutation cohort)"}
     # Engines with partitioned storage (Delta) partition these sources by month.
     settings["source_partitions"] = {table: [RETENTION_COLUMN] for table in EVENT_TABLES}
@@ -428,7 +437,11 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
         if daily:
             # The benchmark places the daily refresh at midnight; the last one closes the report date.
             end = datetime.combine(date.fromisoformat(configuration["report_date"]), datetime.min.time()) + timedelta(days=1)
-            bounds = [end - timedelta(days=left) for left in range(len(steps), 0, -1)] + [True]
+            # Loads have whole seconds, so a row loaded exactly at midnight belongs to the next refresh.
+            bounds = [end - timedelta(days=left, seconds=1) for left in range(len(steps), 0, -1)] + [True]
+            pattern = targets()["arrivals"]
+            if configuration["arrivals"] == "bursty" and (len(steps) - 1) % pattern["early_load_every_days"] == pattern["early_load_offset_days"]:
+                raise ValueError(f"with {len(steps)} bursty refreshes the first one's load lands in the initial snapshot; use one more or one fewer")
         else:
             cumulative = [Decimal(percentage(initial_pct))]
             for step in steps:
@@ -468,8 +481,8 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             key, pool = VERSION_KEYS[table], pools[table]
             connection.execute(f"""CREATE OR REPLACE TEMP TABLE late_{table} AS
                 SELECT _source_row_id, _arrival,
-                       lead(_arrival) OVER (PARTITION BY _key ORDER BY _arrival, _source_row_id) AS _retired
-                FROM (SELECT _source_row_id, {key} AS _key, {arrival_of(table)} AS _arrival FROM {pool}
+                       lead(_arrival) OVER (PARTITION BY _key ORDER BY _arrival, effective_start, _source_row_id) AS _retired
+                FROM (SELECT _source_row_id, {key} AS _key, {arrival_of(table)} AS _arrival, effective_start FROM {pool}
                       WHERE {key} IN (SELECT {key} FROM {pool} WHERE NOT {arrived(arrival_of(table), bounds[0])}))""")
 
     def snapshot(table, lower, upper):
@@ -540,16 +553,21 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             update_width = bucket_boundary(update_total) - start_bucket
             offset = start_bucket % SCORE_MODULUS
             update_score = f"(({score(seed, 2)} + {SCORE_MODULUS - offset}) % {SCORE_MODULUS})"
-        through = None if probe or not percentage(step["delete_pct"]) else retention_cutoff(connection, step["delete_pct"], dropped)
+        expires = (len(steps) + 1 - number) % 30 == 0 if step["delete_pct"] == MONTHLY else percentage(step["delete_pct"]) > 0
+        through = retention_cutoff(connection, step["delete_pct"], dropped) if expires and not probe else None
         if through is not None:
             # Retention runs first: drop the oldest months of every event feed.
             dropped = summary["retention_through"] = through
             retained = f"{RETENTION_COLUMN} <= {quote(through)}"
             for table in EVENT_TABLES:
+                rows, months, expired = connection.execute(f"""SELECT count(*), count(DISTINCT {RETENTION_COLUMN}),
+                    count(DISTINCT {RETENTION_COLUMN}) FILTER (WHERE {retained}) FROM {table}""").fetchone()
                 before = export_rows(connection, f"SELECT * FROM {table} WHERE {retained}", batch_path / f"{table}.delete.before.parquet", directory)
                 connection.execute(f"DELETE FROM {table} WHERE {retained}")
                 summary["operations"].append({"table": table, "kind": "delete", "before": before, "after": None,
-                                              "retention": {"column": RETENTION_COLUMN, "through": through}})
+                                              "retention": {"column": RETENTION_COLUMN, "through": through, "rows_before": rows,
+                                                            "deleted_fraction": before["rows"] / rows if rows else 0.0,
+                                                            "partitions_before": months, "partitions_dropped": expired}})
         for table, assignments in () if probe else UPDATES.items():
             predicate = cohort_predicate(table, mutation_cohort)
             key = VERSION_KEYS.get(table)
@@ -708,7 +726,7 @@ def main():
     parser.add_argument("--initial-pct", default="100")
     parser.add_argument("--insert-pct", help="a percentage, or daily for one daily refresh per batch")
     parser.add_argument("--update-pct")
-    parser.add_argument("--delete-pct")
+    parser.add_argument("--delete-pct", help="a percentage, or monthly for one expiration per 30 refreshes")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--mutation-cohort", choices=["all", "hot", "cold"], default="all")
     parser.add_argument("--change-target", default="default",

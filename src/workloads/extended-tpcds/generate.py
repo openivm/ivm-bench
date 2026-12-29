@@ -22,6 +22,7 @@ import duckdb
 HERE = Path(__file__).resolve().parent
 SKEWS = ("normal", "skewed")
 ARRIVALS = ("uniform", "bursty")
+HISTORY_CHANGES = ("observed", "sensitivity")
 SALES_TABLES = (("store_sales", "ss"), ("catalog_sales", "cs"), ("web_sales", "ws"))
 ORDINAL_STRIDE = 1 << 40  # region_number * stride + entity ordinal
 METER_SHARES = [72.17, 18.92, 3.65, 1.409, 1.271, 1.098, 0.6214, 0.3991, 0.2949, 0.1042,
@@ -141,11 +142,14 @@ def window_start(report_date):
 
 
 def prepare(connection, base_schema, seed=17, report_date=None, history_months=12, skew="normal", arrivals="uniform",
+            history_changes="observed",
             base_scale_factor=None, base_generator=None, source_views=False, validate_source_ids=True):
     if skew not in SKEWS:
         raise ValueError("skew must be normal or skewed")
     if arrivals not in ARRIVALS:
         raise ValueError("arrivals must be uniform or bursty")
+    if history_changes not in HISTORY_CHANGES:
+        raise ValueError("history changes must be observed or sensitivity")
     if type(history_months) is not int or history_months < 1:
         raise ValueError("history months must be a positive integer")
     if type(seed) is not int:
@@ -201,17 +205,24 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
         """Uniform timestamp in [start, stop), seconds resolution."""
         return f"({start} + INTERVAL 1 SECOND * floor({draw} * date_diff('second', {start}, {stop}))::BIGINT)"
 
+    def change_share(salt):
+        """Share of a history's new rows that change an existing key."""
+        shares = changes["change_share"][history_changes]
+        return shares[salt]["share"] if isinstance(shares, dict) else shares
+
+    def births(entity):
+        """New keys per existing key and day."""
+        return changes["rows_per_day"][entity] * (1 - change_share(changes["birth_reference"][entity]))
+
     def born(entity, draw):
         """First appearance of a key: new keys arrive at a constant share of the existing keys per day."""
-        rate = changes["rows_per_day"][entity] * (1 - changes["existing_key_share"])
+        rate = births(entity)
         return (f"({T_END} - INTERVAL 1 SECOND * least({span * 86400}, "
                 f"1 + floor(-ln(1 - {draw}) * {86400 / rate!r}))::BIGINT)")
 
-    def loaded(moment, feed="daily"):
-        """When a row that is ready at ``moment`` arrives. Bursty feeds load whole days at
-        once, so a load carries the same rows as the uniform arrivals of its day."""
-        if arrivals == "uniform":
-            return moment
+    def burst(moment, feed="daily"):
+        """When production's schedule loads a row whose uniform load is at ``moment``: whole
+        days at once, so a load carries the same rows as the uniform loads of its day."""
         day = f"date_trunc('day', {moment})"
         at_hour = lambda hour: f"{day} + INTERVAL '{round(hour * 3600)} seconds'"
         if feed == "ext_purchase_receipt_events":
@@ -226,10 +237,18 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
         return f"(CASE WHEN {early} THEN {at_hour(-pattern['early_load_hours'])} ELSE {at_hour(pattern['daily_load_hour'])} END)"
 
     def lagged(rows, key, feed):
-        """``rows`` drawn at their arrival; the business event precedes it by the feed's lag."""
+        """``rows`` drawn at their uniform load. The event precedes the bursty load by the
+        measured lag under either schedule, so ``load_time`` is all that ``arrivals`` changes."""
         median, sigma = pattern["lag_seconds"][feed]
-        return f"""SELECT s.* REPLACE (s.ingestion_time - INTERVAL 1 SECOND * floor({lognormal(key + " || ':' || s.idx", 'lag', median, sigma)})::BIGINT AS event_time)
-            FROM (SELECT r.*, {loaded('r.event_time', feed)} AS ingestion_time FROM ({rows}) r) s"""
+        load = "greatest(_uniform, event_time)" if arrivals == "uniform" else "_burst"
+        return f"""SELECT * EXCLUDE (_uniform, _burst), least(greatest(_uniform, event_time), _burst) AS ingestion_time, {load} AS load_time
+            FROM (SELECT s.* REPLACE (s._burst - INTERVAL 1 SECOND * floor({lognormal(key + " || ':' || s.idx", 'lag', median, sigma)})::BIGINT AS event_time)
+                  FROM (SELECT r.*, r.event_time AS _uniform, {burst('r.event_time', feed)} AS _burst FROM ({rows}) r) s)"""
+
+    def snapshot(moment):
+        """(effective_start, load_time) of a history row whose uniform load is at ``moment``."""
+        return (f"({moment} - INTERVAL {pattern['snapshot_delay_hours']} HOUR)",
+                moment if arrivals == "uniform" else burst(moment))
 
     def lognormal(key, salt, median, sigma):
         return (f"exp(ln({median}) + {sigma} * sqrt(-2 * ln(greatest({u(key, salt + 'a')}, 1e-12)))"
@@ -415,19 +434,21 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
 
         A key's first version arrives when it is born. During the last
         ``change_window_days`` existing keys also receive new versions, so that
-        ``existing_key_share`` of the daily rows change existing keys. Capacity
+        ``change_share`` of the daily rows change existing keys. Capacity
         and product read one observed stream that repeats keys, so their older
         versions are spread evenly before that window."""
         days = changes["change_window_days"]
-        rate = changes["rows_per_day"][population] * changes["existing_key_share"]
+        share = change_share(salt)
+        rate = births(population) * share / (1 - share)
         observed = salt in ("capacity", "product")
         stable = f"{T_END} - INTERVAL {days} DAY"
         older = (f"CASE WHEN x.born < {stable} - INTERVAL 1 DAY THEN "
                  f"floor({quantile(u('x.' + key, 'observed-versions'), changes['observed_attribute_versions'])})::BIGINT ELSE 1 END") if observed else "1::BIGINT"
         moment = at(stable, T_END, u("x." + key, salt + "t"))
         spread = (f"h.born + INTERVAL 1 SECOND * (date_diff('second', h.born, {stable}) * v.version // h._older)" if observed else "h.born")
+        effective, load = snapshot(f"(CASE WHEN v.version < h._older THEN {spread} ELSE h._moment END)")
         return f"""SELECT h.*, v.version AS _version,
-                {loaded(f"(CASE WHEN v.version < h._older THEN {spread} ELSE h._moment END)")} + INTERVAL 1 SECOND * v.version AS effective_start,
+                {effective} + INTERVAL 1 SECOND * v.version AS effective_start, {load} AS load_time,
                 v.version = h._older - 1 + h._changed::INT AS is_current,
                 CASE WHEN v.version = 0 OR {u('h.' + key + " || ':' || v.version", salt + 'change')} >= {changes['value_change_probability'][salt]}
                      THEN 0 ELSE v.version END AS _av
@@ -464,7 +485,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     source("ext_entity_registry", f"""
         SELECT {row_identity('r.family', 'r.ordinal')} AS _row_identity, 'r' AS row_key,
                r.registry_key, r.account_id, r.entity_path, r.entity_type,
-               {loaded('r.born')} AS effective_start, r.region AS region_partition
+               {snapshot('r.born')[0]} AS effective_start, {snapshot('r.born')[1]} AS load_time, r.region AS region_partition
         FROM ({registry_entities}) r""")
 
     # Accounts (no region predicate): profile history and household lookup ----
@@ -498,7 +519,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
                CASE WHEN {attribute('named')} < 0.6946 THEN 'Household ' || h.household_id END AS household_name_translated,
                CASE WHEN {attribute('named')} < 0.6946 THEN 'Household ' || h.household_id END AS household_name_raw,
                CASE WHEN {attribute('named')} < 0.6906 THEN 'Cloud ' || h.household_id END AS household_name_secondary,
-               'Household ' || h.household_id AS household_name, h.is_current
+               'Household ' || h.household_id AS household_name, h.is_current, h.load_time
         FROM ({history(account_entities, '_account_number', 'account', 'accounts')}) h""")
     source("ext_account_household", f"""SELECT {row_identity(5, '_account_number')} AS _row_identity, 'a' AS row_key, account_id,
         'household:' || household_id AS loyalty_household_id FROM xt_accounts WHERE _account_number <> {orphan}""")
@@ -532,7 +553,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     # Engagement attribute histories (current versions are the staged rows) --
     live = "SELECT * FROM xt_engagements WHERE is_live"
     engagement_attribute = lambda salt: u("h._engagement_key || ':' || h._av", salt)
-    common = "h.effective_start, h.is_current, h.region AS region_partition"
+    common = "h.effective_start, h.is_current, h.region AS region_partition, h.load_time"
     engagement_id = row_identity(2, 'h._engagement_key', 'h._version')
     units = lambda draw: choose(engagement_attribute(draw), [(0.983, '30'), (0.99, '8'), (0.996, '4'), (0.99801, '1')])
     source("ext_engagement_capacity_history", f"""
@@ -613,7 +634,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
                strftime(s.event_time, '%Y%m%d') AS event_date_key,
                date_diff('second', date_trunc('day', s.event_time), s.event_time)::VARCHAR AS event_second_key,
                CASE WHEN {draw('inventory')} >= 0.5769 THEN s.event_time - INTERVAL 1 SECOND * floor({draw('inventory-age')} * 43200)::BIGINT END AS observation_time,
-               s.ingestion_time,
+               s.ingestion_time, s.load_time,
                CASE WHEN {draw('orphan')} < {settings['orphan_assessment_fraction']} THEN md5('orphan:' || s._engagement_key || ':' || s.idx)
                     ELSE md5('assessment:' || s.engagement_path) END AS assessment_key,
                strftime(s.event_time, '%Y%m%d') AS event_date, strftime(s.event_time, '%Y%m') AS event_month, s.region AS region_partition
@@ -628,14 +649,14 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
                date_diff('second', date_trunc('day', s.event_time), s.event_time)::VARCHAR AS event_second_key,
                CASE WHEN s.is_container THEN {choose(draw('status'), [(0.70, "'active'"), (0.95, "'disconnected'")], "'inactive'")}
                     ELSE {choose(draw('status'), [(0.5719, "'inactive'"), (0.8624, "'disconnected'")], "'active'")} END AS customer_status,
-               s.ingestion_time, strftime(s.event_time, '%Y%m') AS event_month, s.region AS region_partition
+               s.ingestion_time, s.load_time, strftime(s.event_time, '%Y%m') AS event_month, s.region AS region_partition
         FROM ({lagged(machine, 's._customer_key', 'ext_customer_status_events')}) s""")
     observed = events("ext_engagement_observation_events",
                       "SELECT region_number, region, _engagement_key, engagement_path, customer_path, born FROM xt_engagements WHERE has_observations",
                       "k._engagement_key")
     draw = lambda salt: u("s._engagement_key || ':' || s.idx", salt)
     source("ext_engagement_observation_events", f"""
-        SELECT {row_identity(2, 's._engagement_key', 's.idx')} AS _row_identity, 'o' AS row_key, s.event_time AS observation_time, s.ingestion_time,
+        SELECT {row_identity(2, 's._engagement_key', 's.idx')} AS _row_identity, 'o' AS row_key, s.event_time AS observation_time, s.load_time,
                s.engagement_path, CASE WHEN {draw('container')} >= 0.2268 THEN s.customer_path END AS customer_path,
                CASE WHEN {draw('units')} >= 0.469 THEN {choose(draw('units-value'), [(0.5, "'2'"), (0.8, "'4'"), (0.95, "'8'")], "'16'")} END AS reported_units,
                s.region AS region, strftime(s.event_time, '%Y%m') AS event_month
@@ -668,7 +689,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     source("ext_purchase_usage_events", f"""
         SELECT {row_identity(2, 'b._engagement_key', 'b.idx')} AS _row_identity, 'u' AS row_key, md5(b.engagement_path) AS registry_key,
                strftime(b.event_time, '%Y%m%d') AS purchase_date_key,
-               date_diff('second', date_trunc('day', b.event_time), b.event_time)::VARCHAR AS purchase_second_key, b.ingestion_time,
+               date_diff('second', date_trunc('day', b.event_time), b.event_time)::VARCHAR AS purchase_second_key, b.load_time,
                m.price_catalog_id, {quantity} AS purchase_quantity, strftime(b.event_time, '%Y%m') AS event_month, b.region AS region_partition
         FROM ({billed_events('ext_purchase_usage_events', '_usage')}) b
         JOIN xt_meters m ON m.meter = CASE WHEN {draw('meter')} < 0.9 THEN b.primary_meter ELSE b.secondary_meter END""")
@@ -678,7 +699,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     older_ratio = connection.execute(f"""SELECT sum({receipts}) * (1 / {fraction} - 1) / nullif(sum({receipts}) FILTER (WHERE born < {W0}), 0)
         FROM xt_billed""").fetchone()[0] or 0
     source("ext_purchase_receipt_events", f"""
-        SELECT {row_identity(2, 'b._engagement_key', 'b.idx')} AS _row_identity, 'r' AS row_key, b.event_time AS receipt_time, b.ingestion_time,
+        SELECT {row_identity(2, 'b._engagement_key', 'b.idx')} AS _row_identity, 'r' AS row_key, b.event_time AS receipt_time, b.load_time,
                b.engagement_path,
                to_json(struct_pack(CustomerPath := b.customer_path, ReportedUnits := CASE WHEN {draw('receipt-units')} < 0.5 THEN 4 ELSE 8 END))::VARCHAR AS receipt_payload,
                b.region AS region, strftime(b.event_time, '%Y%m') AS event_month
@@ -692,7 +713,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     for table, _ in SALES_TABLES:
         base_signature[table] = {"rows": connection.execute(f"SELECT count(*) FROM {base_schema}.{table}").fetchone()[0]}
     configuration = {"generator_version": 5, "workload_name": "IVM-DS", "duckdb_version": duckdb.__version__,
-                     "skew": skew, "arrivals": arrivals, "base_scale_factor": base_scale_factor, "base_generator": base_generator,
+                     "skew": skew, "arrivals": arrivals, "history_changes": history_changes, "base_scale_factor": base_scale_factor, "base_generator": base_generator,
                      "sales_lines": lines, "scale": scale,
                      "benchmark_region": settings["benchmark_region"], "regions": settings["regions"],
                      "benchmark_region_share": settings["benchmark_share"],
@@ -800,12 +821,27 @@ def statistics(connection):
                  "top10_owner_customer_share": round(owners[4] / owners[1], 9) if owners[1] else None,
                  "largest_container_engagement_share": round(containers, 9) if containers is not None else None,
                  "orphan_account_rank": config["orphan_account_rank"]}
+    # Achieved event-to-load lags and daily load sizes, benchmark region.
+    keyed_time = lambda prefix: f"strptime({prefix}_date_key, '%Y%m%d') + INTERVAL 1 SECOND * {prefix}_second_key::BIGINT"
+    loads = {}
+    for table, event, column in (("ext_engagement_status_events", keyed_time("event"), "region_partition"),
+                                 ("ext_customer_status_events", keyed_time("event"), "region_partition"),
+                                 ("ext_purchase_usage_events", keyed_time("purchase"), "region_partition"),
+                                 ("ext_purchase_receipt_events", "receipt_time", "region"),
+                                 ("ext_engagement_observation_events", "observation_time", "region")):
+        lags = connection.execute(f"""SELECT quantile_disc(lag, [0.1, 0.5, 0.9, 0.99]), min(lag) FROM
+            (SELECT date_diff('second', {event}, load_time) AS lag FROM {table} WHERE {column} = {quote(region)})""").fetchone()
+        daily = dict(connection.execute(f"""SELECT date_diff('day', load_time, TIMESTAMP {quote(config['timeline_end'])} - INTERVAL 1 SECOND) AS age, count(*)
+            FROM {table} WHERE {column} = {quote(region)} GROUP BY age HAVING age < 14""").fetchall())
+        loads[table] = {"lag_seconds": dict(zip(("p10", "p50", "p90", "p99"), lags[0] or [None] * 4)), "min_lag_seconds": lags[1],
+                        "target_median_lag_seconds": targets()["arrivals"]["lag_seconds"][table][0],
+                        "last_14_refreshes_rows": [daily.get(age, 0) for age in range(13, -1, -1)]}
     references = json.loads((HERE / "profiles.json").read_text())["measured_reference_targets"]
     calibration = {entry["metric"]: {"target": entry["value"], "observed": measured.get(entry["metric"]),
                                      "reference_population": entry["population"]} for entry in references}
     return {"extension_rows": tables, "staged_rows": staged,
             "staging_selectivity": {table: staged[table] / tables[table] if tables[table] else None for table in tables},
-            "calibration": calibration, "skew": config["skew"], "ownership": ownership, "scale": config["scale"],
+            "calibration": calibration, "arrivals": {"schedule": config["arrivals"], "feeds": loads}, "skew": config["skew"], "ownership": ownership, "scale": config["scale"],
             "status_event_rows": status_rows, "status_registry_keys": keys,
             "status_events_per_registry_key": status_rows / keys if keys else None,
             "cohorts": [{"cohort": c, "events": n, "registry_keys": k} for c, n, k in cohorts]}
@@ -817,6 +853,7 @@ def main():
     parser.add_argument("--output-db", required=True, type=Path)
     parser.add_argument("--skew", choices=SKEWS, default="normal")
     parser.add_argument("--arrivals", choices=ARRIVALS, default="uniform")
+    parser.add_argument("--history-changes", choices=HISTORY_CHANGES, default="observed")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--report-date", type=date.fromisoformat)
     parser.add_argument("--history-months", type=int, default=12)
@@ -829,7 +866,7 @@ def main():
         connection.execute("ATTACH " + quote(args.input_db.resolve()) + " AS raw (READ_ONLY)")
         connection.execute("BEGIN")
         try:
-            config = prepare(connection, "raw.main", args.seed, args.report_date, args.history_months, args.skew, args.arrivals,
+            config = prepare(connection, "raw.main", args.seed, args.report_date, args.history_months, args.skew, args.arrivals, history_changes=args.history_changes,
                              base_scale_factor=args.base_scale_factor, base_generator=args.base_generator)
             achieved = statistics(connection)
             connection.execute("COMMIT")

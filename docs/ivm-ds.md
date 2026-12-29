@@ -14,8 +14,8 @@ comparable with current runs.
 **Generator version 5 (December 2026).** Source data is sized and shaped from
 production measurements of November 28 to December 26, 2026; see
 [Production-calibrated generation](#production-calibrated-generation-generator-version-5)
-for what was measured and what was chosen. The generation options are `skew` and
-`arrivals`. Results of earlier generator versions are not comparable.
+for what was measured and what was chosen. The generation options are `skew`,
+`history_changes` and `arrivals`. Results of earlier generator versions are not comparable.
 
 **Refresh batches.** The default is the initial load plus one daily refresh.
 `batches` sets the number of snapshots, and each refresh is either `daily` or a
@@ -30,7 +30,7 @@ version is inserted current (`is_current=TRUE`) with its original physical ID,
 and its predecessor is not updated. The nine history staging models keep the
 latest current version of each key (`ROW_NUMBER()` by `effective_start`, then
 `_source_row_id`), as dbt-insights derives current state from append-only feeds.
-Half of the new history rows change an existing key and half belong to a new key.
+`history_changes` sets how many new history rows change an existing key.
 Updates stay in place: an update changes a key's latest current version.
 Deletes are retention: each delete batch drops the oldest whole months of the
 five event feeds and never touches histories, the registry or static sources.
@@ -181,11 +181,26 @@ and a maximum of 8,620. Each usage event has 1.30 receipts.
 
 **Histories.** The first version of a key arrives when the key is born. New history
 rows per day follow the measured totals: 0.94% of engagement keys, 0.145% of
-customer keys and 0.104% of accounts. During the last 28 days half of these rows
-are new versions of existing keys and half are new keys. This split is a benchmark
-choice, not a measurement: production's late-December sample had about 0.2% on
-existing keys for most engagement histories. Capacity and product histories also
-hold older versions (3.2 rows per key on average).
+customer keys and 0.104% of accounts. `history_changes` sets which of them are new
+versions of existing keys, during the last 28 days:
+
+| History | Observed: rows on existing keys / new rows | Share |
+| --- | ---: | ---: |
+| activity, service | 56 / 28,386 | 0.20% |
+| channel | 8 / 28,338 | 0.03% |
+| capacity, product | 2,010 / 31,217 | 6.4% |
+| customer profile | 92 / 14,076 | 0.65% |
+| customer preference | 90 / 14,074 | 0.64% |
+| customer policy | 0 / 1 | 0% |
+| account profile | 193,380 / 359,132 | 53.8% |
+
+`observed` (default) uses these shares. They cover six refresh intervals, 7.1 days in
+total, that still had their files in late December 2026 (policy: five intervals, 6.1
+days, one row). They count the benchmark region, except accounts, which cover all
+regions and which production replaces in place. The sample is short and must not be
+extrapolated to other feeds. `sensitivity` puts 25% of every history's new rows on
+existing keys and 75% on new keys. It is a chosen comparison point, not a measurement.
+Capacity and product histories also hold older versions (3.2 rows per key on average).
 
 **Skew.** `skew` sets how concentrated ownership is:
 
@@ -205,30 +220,43 @@ metrics. Before December 22, 2026, `skewed` also used explicit top-six container
 shares and owner rank 47 as the orphan; those datasets carry no `skew_scope` and
 have different cache identities. `normal` datasets are unchanged.
 
-**Arrivals.** Every event arrives after a lag drawn per feed (medians from 2.6 hours
-for observations to 51 hours for customer status). `arrivals` sets when the rows of
-a day load:
+**Arrivals.** Event times, payloads, identifiers and keys are generated once.
+`arrivals` changes only `load_time`, the moment a row reaches the sources. No model
+reads that column.
 
 | `arrivals` | Behaviour |
 | --- | --- |
-| `uniform` (default) | Rows load continuously |
+| `uniform` (default) | Rows load continuously during the day |
 | `bursty` | Daily feeds, histories and the registry load once a day; receipts load three times a day and observations every two hours |
 
-Under `bursty`, one daily load in nine lands six hours before the previous refresh.
-That refresh takes two days and the next one takes none, as on 3 of 27 production
-days. The most recent refreshes are ordinary days, so a single refresh has about the
-same size under both settings; use ten or more batches to see the effect. `bursty` needs
-`daily` insertion batches. Event feeds carry the load time in `ingestion_time`.
+Every timestamp uses one benchmark clock, UTC minus 10 hours, so production's 10:00
+UTC refresh falls at midnight. An event precedes its bursty load by a lag drawn per
+feed (medians from 2.6 hours for observations to 51 hours for customer status). Under
+`uniform` the same event loads at another time of the same day, so its lag differs.
+Under `bursty`, one daily load in nine lands before the previous refresh, as on 3 of 27
+production days. That refresh takes two days and the next has no daily load. The last
+14 refreshes hold two such pairs; the last 3 are ordinary days.
 
-Because status events arrive about two days after they happen, no status event is
-dated on the report date, and the daily point-in-time models can be empty.
+Both schedules have the same rows before the first refresh and after the last one, and
+the same model outputs then. The planner rejects a number of bursty refreshes that
+would break this (4, 13, 22, ...). `bursty` needs `daily` insertion batches. Preparation
+records the achieved lags and the rows of the last 14 refreshes per feed (`arrivals`).
+
+**Empty models.** Status events load about two days after they happen, so none is dated
+on the report date. The five models `int_pit_active_daily`, `int_pit_unpivoted_daily`,
+`fact_engagement_status_active_daily`, `fact_engagement_status_evaluated_daily` and
+`fact_engagement_status_channel_eligibility_daily` are therefore always empty, 5 of 96;
+`fact_engagement_status_evaluated_7d_rolling` can be empty at SF1. This follows from the
+measured lag. It cannot be compared with production, whose current pipeline no longer
+has these models. Report them separately: they cost an engine almost nothing.
 `mutations.plan` slices the timeline as described under
 [Mutation modes](#mutation-modes-and-batch-replay).
 
-**Refresh rates.** Updates and deletes default to one day at production rates:
-0.056% updates, measured on accounts and applied to every updatable source, and a
-0.27% delete target (one day of a 365-day window). Retention still drops at least
-one whole month.
+**Refresh rates.** Updates default to 0.056% per refresh, the measured daily rate of
+in-place account changes. Applying that rate to the other updatable sources is a stress
+test, not a measurement. Deletes default to `monthly`: the oldest month expires once per
+30 refreshes, the last one included, and histories are never deleted. A percentage
+instead drops at least one whole month in every batch.
 
 Removed options: `profile` (`native`, `calibrated`, `jcc_stress`) and
 `source_size_gb`. Experiments that still set them are rejected with an error;
@@ -447,9 +475,8 @@ test multiplicity and deduplication. Ordinary insertions withhold the end of eac
 feed's timeline, so no row is duplicated. Original TPC-DS remains unchanged. Repeated source-image delivery with the same physical
 IDs is a retry scenario and is rejected, rather than counted as another insertion.
 
-Every generated row has an arrival time: `ingestion_time` for the five event
-feeds, and
-`effective_start` for the registry and the nine attribute histories. For
+Every generated row of an event feed, the registry or an attribute history has a
+`load_time`. For
 insertion and mixed plans with percentages the cutoffs are the quantiles, at cumulative share
 (initial + inserted so far) / (initial + all inserts), of the arrival times of
 the in-window, benchmark-region rows of the five event feeds. Every timeline
@@ -464,7 +491,9 @@ rows arrive later; other households load their final state initially. Repeated
 insertions instead take a hash-bucket fraction of the frozen event-feed pool. Update percentages sample existing rows in nine mutable sources.
 Metadata histories are sampled by the latest current version of each key, and an
 update changes that version. Delete percentages are retention shares (above).
-Actual affected row counts are recorded per source and operation. Update and
+Actual affected row counts are recorded per source and operation, and each delete also
+records the deleted fraction and the partitions dropped. `source_input_rows` telemetry
+reports the physical rows and files written and whether deletion vectors were used. Update and
 delete percentages must still sum to at most 100. Fractional percentages are supported.
 
 The `ivm-ds-sf1-update-sweep.json` preset compares one 0.25% refresh,
@@ -549,6 +578,7 @@ Experiments set `"workload": "ivm-ds"` with options under `ivm_ds`:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `skew` | `normal` | Owner-account concentration, `normal` or `skewed` (see above) |
+| `history_changes` | `observed` | `observed`, or `sensitivity` for 25% of new history rows on existing keys |
 | `arrivals` | `uniform` | `uniform`, or `bursty` for whole-day loads; needs `daily` insertion batches |
 | `mode` | `mixed` | `insertion`, `updates`, `deletes`, `repeated_insertions` or `mixed` |
 | `seed` | 17 | Generation and mutation seed |
@@ -564,7 +594,8 @@ Experiments set `"workload": "ivm-ds"` with options under `ivm_ds`:
 
 Batch sizes use the existing `batch_N_pct`, `batch_N_update_pct` and
 `batch_N_delete_pct` names. `batch_N_pct` is `daily` (the default for insertions) or a
-percentage; one plan cannot mix the two. Scale factors may be fractional; TPC-DI still
+percentage; one plan cannot mix the two. `batch_N_delete_pct` is `monthly` or a
+percentage. Scale factors may be fractional; TPC-DI still
 requires integers. Unsupported engines are rejected before preparation.
 
 **Preparation.** One container generates TPC-DS at the requested scale, the
@@ -777,15 +808,14 @@ seed. Production rows and original seed CSVs are not inputs to the extension.
 production reference statistics and, in its `generation` section, every target
 the generator uses. The `native`, `calibrated` and `jcc_stress` profiles of
 generator versions 1–3 were removed; one generator now targets production, with
-the `skew` and `arrivals` options (above).
+the `skew`, `history_changes` and `arrivals` options (above).
 
 `generate.statistics` reports, for every reference metric, the observed value
 in the benchmark region next to its target, plus raw rows, staged rows and
 staging selectivity for each source. Metrics the generated data cannot express
 (for example raw registry fanout tails) report `null` rather than a fabricated
 value. Joint distributions that production does not identify remain
-assumptions, among them uniform event times within the window, the even split
-between new and existing history keys, and the attribute-change probabilities.
+assumptions, among them uniform event times within the window, and the attribute-change probabilities.
 
 Hot and cold household cohorts split households by parity of the household
 number; engagements inherit their container's cohort. Under `skew: skewed` the

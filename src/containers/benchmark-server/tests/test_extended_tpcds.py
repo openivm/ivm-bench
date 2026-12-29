@@ -260,7 +260,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         e=self.experiment(extended_tpcds={'mode':'updates'})
         self.assertEqual(e.batch_2_pct,'0')
         self.assertEqual(e.batch_2_update_pct,'0.056')
-        self.assertEqual(self.experiment(extended_tpcds={'mode':'deletes'}).batch_2_delete_pct,'0.27')
+        self.assertEqual(self.experiment(extended_tpcds={'mode':'deletes'}).batch_2_delete_pct,'monthly')
         with self.assertRaisesRegex(ValueError,'percentages'):
             self.experiment(batch_2_update_pct='60',batch_2_delete_pct='60')
 
@@ -289,6 +289,9 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
             config('daily',mode='repeated_insertions')
         with self.assertRaisesRegex(ValueError,'arrivals'):
             ExtendedTPCDSOptions(arrivals='hourly')
+        with self.assertRaisesRegex(ValueError,'history changes'):
+            ExtendedTPCDSOptions(history_changes='half')
+        self.assertEqual(len({workload_cache_key(config('daily',history_changes=h)) for h in ('observed','sensitivity')}),2)
         e=self.experiment(extended_tpcds={'mode':'insertion'})
         self.assertEqual((e.batch_count,e.batch_2_pct),(2,'daily'))
 

@@ -216,6 +216,7 @@ RETIRED_IVM_DS_OPTIONS = ("profile", "source_size_gb")
 @dataclass
 class ExtendedTPCDSOptions:
     skew: str = "normal"  # owner-account concentration: normal (top 25%) or skewed (production 83.4%)
+    history_changes: str = "observed"  # share of new history rows on existing keys: observed, or sensitivity (25%)
     arrivals: str = "uniform"  # uniform, or bursty: feeds load whole days at once, as in production
     mode: str = "mixed"
     seed: int = 17
@@ -239,6 +240,8 @@ class ExtendedTPCDSOptions:
             raise ValueError("IVM-DS skew must be normal or skewed")
         if self.arrivals not in ("uniform", "bursty"):
             raise ValueError("IVM-DS arrivals must be uniform or bursty")
+        if self.history_changes not in ("observed", "sensitivity"):
+            raise ValueError("IVM-DS history changes must be observed or sensitivity")
         if self.mode == "days":
             raise ValueError("IVM-DS days mode was removed; use insertion")
         if self.mode not in ("insertion", "updates", "deletes", "repeated_insertions", "mixed"):
@@ -363,7 +366,7 @@ class BenchmarkConfig:
                 if self.extended_tpcds.arrivals == "bursty" and self.extended_tpcds.mode in ("insertion", "mixed") and not all(daily):
                     raise ValueError("bursty arrivals need daily batches")
                 for step in steps:
-                    insert, update, delete = [Decimal("0" if step[key] == "daily" else str(step[key])) for key in ("insert_pct", "update_pct", "delete_pct")]
+                    insert, update, delete = [Decimal({"daily": "0", "monthly": "1"}.get(step[key], str(step[key]))) for key in ("insert_pct", "update_pct", "delete_pct")]
                     if any(not value.is_finite() or not 0 <= value <= 100 for value in (insert,update,delete)) or update+delete > 100:
                         raise ValueError("invalid mutation percentages")
                     mode = self.extended_tpcds.mode

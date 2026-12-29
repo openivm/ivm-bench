@@ -111,7 +111,10 @@ class CardinalityTests(unittest.TestCase):
         self.assertEqual(set(generation["skew"]), {"normal", "skewed"})
         self.assertEqual(generation["skew"]["normal"]["largest_owner_share"], 0.25)
         self.assertEqual(generation["skew"]["skewed"]["largest_owner_share"], 0.834)
-        self.assertEqual(generation["history"]["existing_key_share"], 0.5)
+        self.assertEqual(generation["history"]["change_share"]["sensitivity"], 0.25)
+        self.assertEqual({name: value["share"] for name, value in generation["history"]["change_share"]["observed"].items()},
+                         {"activity": 0.001973, "service": 0.001973, "capacity": 0.064388, "product": 0.064388, "channel": 0.000282,
+                          "profile": 0.006536, "preference": 0.006395, "policy": 0.0, "account": 0.538465})
         self.assertEqual(set(generation["arrivals"]["lag_seconds"]), {name for name in json.loads((HERE / "source-schema.json").read_text()) if name.endswith("_events")})
         self.assertEqual(generation["benchmark_share"], 0.025)
         self.assertEqual(generation["sales_lines_sf100"], 503995326)

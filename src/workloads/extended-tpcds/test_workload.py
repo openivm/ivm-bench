@@ -3,11 +3,13 @@
 import json
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date
+from pathlib import Path
 
 import duckdb
 
 import generate
+import mutations
 import pipeline
 
 
@@ -293,35 +295,62 @@ class WorkloadTests(unittest.TestCase):
             rows, keys = connection.execute("SELECT count(*), count(DISTINCT registry_key) FROM ext_entity_registry").fetchone()
             self.assertEqual(rows, keys)
 
-    def test_new_history_rows_split_evenly_between_new_and_existing_keys(self):
-        with fixture() as connection:
-            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
-            # Service history covers every live engagement; use all regions for a stable share.
-            existing, rows = connection.execute("""SELECT count(*) FILTER (WHERE rn > 1), count(*) FROM (
-                SELECT effective_start, row_number() OVER (PARTITION BY engagement_path ORDER BY effective_start) AS rn
-                FROM ext_engagement_service_history) WHERE effective_start >= TIMESTAMP '2002-12-08'""").fetchone()
-            self.assertGreater(rows, 100)
-            self.assertAlmostEqual(existing / rows, 0.5, delta=0.12)
-
-    def test_bursty_arrivals_load_whole_days_with_occasional_double_and_empty_refreshes(self):
-        loads = {}
-        for arrivals in generate.ARRIVALS:
+    def test_history_changes_follow_the_observed_or_the_sensitivity_share(self):
+        # Channel history: 8 of 28,338 new rows observed on existing keys. Use all regions for a stable share.
+        shares = {}
+        for changes in generate.HISTORY_CHANGES:
             with fixture() as connection:
-                generate.prepare(connection, "base", arrivals=arrivals, report_date=date(2002, 12, 31))
-                loads[arrivals] = {feed: [connection.execute(f"""SELECT count(*), count(DISTINCT ingestion_time) FROM {feed}
-                        WHERE ingestion_time >= TIMESTAMP '{day}' AND ingestion_time < TIMESTAMP '{day}' + INTERVAL 1 DAY""").fetchone()
-                        for day in ("2002-12-25", "2002-12-26", "2002-12-27", "2002-12-28", "2002-12-31")]
-                    for feed in ("ext_customer_status_events", "ext_engagement_observation_events")}
-                self.assertEqual(connection.execute("""SELECT count(*) FROM ext_customer_status_events
-                    WHERE strptime(event_date_key, '%Y%m%d') > ingestion_time""").fetchone()[0], 0)
-                self.assertLess(connection.execute("SELECT max(ingestion_time) FROM ext_customer_status_events").fetchone()[0], datetime(2003, 1, 1))
-        uniform, bursty = loads["uniform"]["ext_customer_status_events"], loads["bursty"]["ext_customer_status_events"]
-        # The same rows arrive in one load per day; December 27 loads the evening before.
-        rows = [count for count, _ in uniform]
-        self.assertEqual(bursty, [(rows[0], 1), (rows[1] + rows[2], 2), (0, 0), (rows[3], 1), (rows[4], 1)])
-        # Feeds that load during the day keep every day's volume.
-        self.assertEqual([rows for rows, _ in loads["bursty"]["ext_engagement_observation_events"]],
-                         [rows for rows, _ in loads["uniform"]["ext_engagement_observation_events"]])
+                generate.prepare(connection, "base", history_changes=changes, report_date=date(2002, 12, 31))
+                existing, rows = connection.execute("""SELECT count(*) FILTER (WHERE rn > 1), count(*) FROM (
+                    SELECT load_time, row_number() OVER (PARTITION BY assessment_key ORDER BY effective_start) AS rn
+                    FROM ext_engagement_channel_history) WHERE load_time >= TIMESTAMP '2002-12-08'""").fetchone()
+                self.assertGreater(rows, 100)
+                shares[changes] = existing / rows
+        self.assertLess(shares["observed"], 0.02)
+        self.assertAlmostEqual(shares["sensitivity"], 0.25, delta=0.1)
+        with fixture() as connection, self.assertRaisesRegex(ValueError, "history changes"):
+            generate.prepare(connection, "base", history_changes="half")
+
+    def test_schedules_are_paired_and_drain_to_the_same_outputs(self):
+        steps = [mutations.default_percentages("insertion")] * 14
+        sources, sizes, outputs = {}, {}, {}
+        with tempfile.TemporaryDirectory() as folder:
+            for arrivals in generate.ARRIVALS:
+                with fixture() as connection:
+                    generate.prepare(connection, "base", arrivals=arrivals, report_date=date(2002, 12, 31))
+                    directory = Path(folder) / arrivals
+                    manifest = mutations.plan(connection, directory, steps=steps)
+                    feeds = generate.statistics(connection)["arrivals"]["feeds"]
+                    self.assertTrue(all(feed["min_lag_seconds"] >= 0 for feed in feeds.values()))
+                with duckdb.connect() as engine:
+                    mutations.load_initial(engine, manifest, directory)
+                    content = lambda: {table: engine.execute(f"SELECT count(*), bit_xor(md5_number(to_json(t)))::VARCHAR FROM (SELECT COLUMNS(lambda c: c <> 'load_time') FROM {table}) t").fetchone()
+                                       for table in mutations.sources()}
+                    initial = content()
+                    for batch in manifest["batches"]:
+                        mutations.apply_batch(engine, manifest, directory, batch)
+                    sources[arrivals] = initial, content()
+                    pipeline.build(engine)
+                    outputs[arrivals] = {model: engine.execute(f"SELECT count(*), bit_xor(md5_number(to_json(t)))::VARCHAR FROM {model} t").fetchone()
+                                         for model in pipeline.selected_models()}
+                sizes[arrivals] = [sum(op["after"]["rows"] for op in batch["operations"] if op["table"] == "ext_customer_status_events")
+                                   for batch in manifest["batches"]]
+        # Same logical rows before the first and after the last refresh, and equal model outputs.
+        self.assertEqual(sources["uniform"], sources["bursty"])
+        self.assertEqual(outputs["uniform"], outputs["bursty"])
+        uniform, bursty = sizes["uniform"], sizes["bursty"]
+        expected = list(uniform)
+        for early in (1, 10):
+            expected[early - 1] += expected[early]
+            expected[early] = 0
+        self.assertEqual(bursty, expected)
+        self.assertGreater(min(uniform), 0)
+
+    def test_a_bursty_schedule_never_moves_a_load_into_the_initial_snapshot(self):
+        with fixture() as connection, tempfile.TemporaryDirectory() as folder:
+            generate.prepare(connection, "base", arrivals="bursty", report_date=date(2002, 12, 31))
+            with self.assertRaisesRegex(ValueError, "one more or one fewer"):
+                mutations.plan(connection, Path(folder) / "plan", steps=[mutations.default_percentages("insertion")] * 4)
         with fixture() as connection, self.assertRaisesRegex(ValueError, "arrivals"):
             generate.prepare(connection, "base", arrivals="daily")
 
@@ -333,7 +362,7 @@ class WorkloadTests(unittest.TestCase):
                 path, parent = connection.execute("SELECT engagement_path,customer_path FROM int_engagement_observation_latest LIMIT 1").fetchone()
                 values = [3, 9] if not reverse else [9, 3]
                 for units in values:
-                    connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',TIMESTAMP '2002-12-31 23:59:59',?,?,?,'r00','200212')", [str(units), path, parent, str(units)])
+                    connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',?,?,?,'r00','200212',TIMESTAMP '2002-12-31 23:59:59')", [str(units), path, parent, str(units)])
                 pipeline.build(connection, ["int_engagement_observation_latest"])
                 self.assertEqual(connection.execute("SELECT engagement_reported_units FROM int_engagement_observation_latest WHERE engagement_path=?", [path]).fetchone()[0], 9)
 
@@ -370,7 +399,7 @@ class WorkloadTests(unittest.TestCase):
             # An appended version leaves its predecessor current; the later arrival wins.
             connection.execute("""INSERT INTO ext_engagement_channel_history
                 SELECT 'new-null',assessment_key,NULL,catalog_eligibility,web_eligibility,
-                       ingestion_time+INTERVAL 1 DAY,effective_start+INTERVAL 1 DAY,is_current,region_partition
+                       ingestion_time+INTERVAL 1 DAY,effective_start+INTERVAL 1 DAY,is_current,region_partition,load_time
                 FROM ext_engagement_channel_history WHERE assessment_key=? AND is_current""", [key])
             pipeline.build(connection, ["int_channel_status_latest"])
             self.assertEqual(connection.execute("SELECT count(*) FROM stg_engagement_channel_history WHERE assessment_key=?", [key]).fetchone()[0], 1)
@@ -383,7 +412,7 @@ class WorkloadTests(unittest.TestCase):
             registry_key, old_key = connection.execute("SELECT engagement_registry_key,assessment_key FROM int_hist_active_28d WHERE report_as_of_date=DATE '2002-12-31' LIMIT 1").fetchone()
             connection.execute("""INSERT INTO ext_engagement_status_events
                 SELECT 'new-observation',engagement_registry_key,'20021231','86399',TIMESTAMP '2002-12-31 23:59:59',
-                       TIMESTAMP '2003-01-01 00:59:59','new-assessment','20021231','200212','r00'
+                       TIMESTAMP '2003-01-01 00:59:59','new-assessment','20021231','200212','r00',TIMESTAMP '2003-01-01 00:59:59'
                 FROM ext_engagement_status_events WHERE engagement_registry_key=? LIMIT 1""", [registry_key])
             result = pipeline.build(connection, pipeline.PILOT_TARGETS + ["int_pit_active_28d"])
             pipeline.validate(connection, result["model_rows"])

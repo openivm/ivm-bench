@@ -432,6 +432,7 @@ class ExperimentInputs:
             "batch_2_days": self.batch_2_days,
             "extended_tpcds_skew": self.extended_tpcds.skew,
             "extended_tpcds_arrivals": self.extended_tpcds.arrivals,
+            "extended_tpcds_history_changes": self.extended_tpcds.history_changes,
             "extended_tpcds_mode": self.extended_tpcds.mode,
             "batch_1_pct": self.batch_1_pct,
             "batch_2_pct": self.batch_2_pct,
@@ -469,6 +470,7 @@ class ExperimentInputs:
             "batch_2_days": "b2 days",
             "extended_tpcds_skew": "Skew",
             "extended_tpcds_arrivals": "Arrivals",
+            "extended_tpcds_history_changes": "History changes",
             "extended_tpcds_mode": "Mode",
             "batch_1_pct": "b1%",
             "batch_2_pct": "b2%",
@@ -502,7 +504,7 @@ class ExperimentInputs:
         requested = d.get("ivm_ds") or d.get("extended_tpcds") or {}
         retired = sorted(set(requested) & set(RETIRED_IVM_DS_OPTIONS))
         if retired:
-            raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew and arrivals are the generation options")
+            raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew, arrivals and history_changes are the generation options")
         # Recorded inputs from before days mode was removed still carry its unused day count.
         requested = {key: value for key, value in requested.items() if key != "days"}
         options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **requested})
@@ -602,7 +604,7 @@ class ExperimentInputs:
             if workload == "extended-tpcds" and (workload != base.workload or options.mode != base.extended_tpcds.mode):
                 if options.mode == {"update":"updates", "delete":"deletes"}[operation]:
                     # One day at production rates (refresh_rates in the workload's profiles.json).
-                    default = {"update": "0.056", "delete": "0.27"}[operation]
+                    default = {"update": "0.056", "delete": "monthly"}[operation]
             return str(d.get(key,default))
 
         # Scheduling: an explicit `schedule` wins; else the legacy `parallel`

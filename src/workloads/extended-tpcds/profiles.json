@@ -330,8 +330,7 @@
       }
     },
     "history": {
-      "description": "rows_per_day is new history rows per existing key and day. existing_key_share of them are new versions of existing keys, the rest are the first versions of new keys. Production measured about 0.002; the benchmark uses 0.5.",
-      "existing_key_share": 0.5,
+      "description": "rows_per_day is new history rows per existing key and day; the change share of them are new versions of existing keys and the rest first versions of new keys. observed: rows_on_prior_keys / added over 6 retained refresh intervals (7.1 days, late December 2026) of the benchmark region; policy has 5 intervals (6.1 days) and a single row, accounts cover all regions and production replaces them in place. sensitivity is a chosen comparison point, not a measurement.",
       "change_window_days": 28,
       "rows_per_day": {
         "engagements": 0.0094,
@@ -366,7 +365,62 @@
           1.0,
           315
         ]
-      ]
+      ],
+      "change_share": {
+        "observed": {
+          "activity": {
+            "rows_on_prior_keys": 56,
+            "added": 28386,
+            "share": 0.001973
+          },
+          "service": {
+            "rows_on_prior_keys": 56,
+            "added": 28386,
+            "share": 0.001973
+          },
+          "capacity": {
+            "rows_on_prior_keys": 2010,
+            "added": 31217,
+            "share": 0.064388
+          },
+          "product": {
+            "rows_on_prior_keys": 2010,
+            "added": 31217,
+            "share": 0.064388
+          },
+          "channel": {
+            "rows_on_prior_keys": 8,
+            "added": 28338,
+            "share": 0.000282
+          },
+          "profile": {
+            "rows_on_prior_keys": 92,
+            "added": 14076,
+            "share": 0.006536
+          },
+          "preference": {
+            "rows_on_prior_keys": 90,
+            "added": 14074,
+            "share": 0.006395
+          },
+          "policy": {
+            "rows_on_prior_keys": 0,
+            "added": 1,
+            "share": 0.0
+          },
+          "account": {
+            "rows_on_prior_keys": 193380,
+            "added": 359132,
+            "share": 0.538465
+          }
+        },
+        "sensitivity": 0.25
+      },
+      "birth_reference": {
+        "engagements": "activity",
+        "customers": "profile",
+        "accounts": "account"
+      }
     },
     "usage_weight_quantiles": [
       [
@@ -393,7 +447,7 @@
     "units_correlation": 0.96,
     "orphan_assessment_fraction": 0.004253,
     "arrivals": {
-      "description": "Event-to-arrival lag per feed (lognormal) and, for bursty arrivals, when a day's rows load. Hours count from the daily refresh, which the benchmark places at midnight (10:00 UTC in production). Daily feeds load once per refresh, daily_load_hour after the previous refresh. Every early_load_every_days-th load (production: 3 of 27) lands early_load_hours before that previous refresh instead, which then takes two days and leaves the next refresh empty. The offset keeps the last refreshes ordinary.",
+      "description": "Event-to-load lag per feed (lognormal) and, for bursty arrivals, when a day's rows load. The benchmark clock is UTC minus 10 hours for every timestamp, so the 10:00 UTC production refresh falls at midnight. Daily feeds load daily_load_hour after the refresh that opens the day (17:20 UTC). Every early_load_every_days-th load (production: 3 of 27) lands early_load_hours before that refresh instead (04:00 UTC), which then takes two days and leaves the next refresh without a load. The offset puts two such pairs inside the last 14 refreshes. Histories and the registry load snapshot_delay_hours after a row becomes effective under uniform arrivals: a daily load carries the previous UTC day.",
       "lag_seconds": {
         "ext_engagement_status_events": [
           156077,
@@ -418,7 +472,7 @@
       },
       "daily_load_hour": 7.333,
       "early_load_every_days": 9,
-      "early_load_offset_days": 4,
+      "early_load_offset_days": 3,
       "early_load_hours": 6,
       "receipt_loads": [
         [
@@ -434,12 +488,16 @@
           19.25
         ]
       ],
-      "observation_load_every_hours": 2
+      "observation_load_every_hours": 2,
+      "snapshot_delay_hours": 34
     },
     "refresh_rates": {
-      "description": "Default sizes of one daily refresh in percent of existing rows. update: accounts, the only source with measured in-place changes (193,380 of 48.6 million keys in 7.1 days). delete: one day of the 365-day window; retention still drops whole months.",
+      "description": "update: percent of existing rows changed in place per day, measured on accounts only (193,380 of 48.6 million keys in 7.1 days); applying it to other sources is a stress test. delete: monthly expiration, the oldest month once per 30 refreshes.",
       "update_pct": "0.056",
-      "delete_pct": "0.27"
+      "update_measured_on": [
+        "ext_account_profile"
+      ],
+      "delete_pct": "monthly"
     }
   }
 }
