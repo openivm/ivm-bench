@@ -12,7 +12,8 @@ jobs:
       - name: "Free Docker space"
         run: |
           df -h / | tail -1
-          docker builder prune -af --filter until=72h | tail -1
-          docker image prune -f | tail -1
+          docker builder prune -af --keep-storage 60GB | tail -1
           docker system df
           df -h / | tail -1
+          echo "== saved folder"; sudo ls -ld --time-style=long-iso "$(dirname "$GITHUB_WORKSPACE")"/saved-* | awk '{print $6,$7,$8}'
+          sudo find "$(dirname "$GITHUB_WORKSPACE")"/saved-*/mount -maxdepth 1 -mindepth 1 -exec du -sh {} + | awk '{n=split($2,a,"/"); print $1, a[n]}'
