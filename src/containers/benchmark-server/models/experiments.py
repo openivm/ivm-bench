@@ -431,6 +431,7 @@ class ExperimentInputs:
             "scale_factor": self.scale_factor,
             "batch_2_days": self.batch_2_days,
             "extended_tpcds_skew": self.extended_tpcds.skew,
+            "extended_tpcds_arrivals": self.extended_tpcds.arrivals,
             "extended_tpcds_mode": self.extended_tpcds.mode,
             "batch_1_pct": self.batch_1_pct,
             "batch_2_pct": self.batch_2_pct,
@@ -467,6 +468,7 @@ class ExperimentInputs:
             "scale_factor": "SF",
             "batch_2_days": "b2 days",
             "extended_tpcds_skew": "Skew",
+            "extended_tpcds_arrivals": "Arrivals",
             "extended_tpcds_mode": "Mode",
             "batch_1_pct": "b1%",
             "batch_2_pct": "b2%",
@@ -500,7 +502,7 @@ class ExperimentInputs:
         requested = d.get("ivm_ds") or d.get("extended_tpcds") or {}
         retired = sorted(set(requested) & set(RETIRED_IVM_DS_OPTIONS))
         if retired:
-            raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew is the only generation option")
+            raise ValueError(f"IVM-DS options {', '.join(retired)} were removed; sizes follow the TPC-DS scale factor and skew and arrivals are the generation options")
         # Recorded inputs from before days mode was removed still carry its unused day count.
         requested = {key: value for key, value in requested.items() if key != "days"}
         options = ExtendedTPCDSOptions(**{**asdict(base.extended_tpcds), **requested})
@@ -591,13 +593,16 @@ class ExperimentInputs:
         def _pct(key: str, base_v: str) -> str:
             if workload == "extended-tpcds" and key != "batch_1_pct" and options.mode in ("updates", "deletes"):
                 base_v = "0"
+            elif workload == "extended-tpcds" and workload != base.workload and key != "batch_1_pct" and options.mode != "repeated_insertions":
+                base_v = "daily"
             return str(d.get(key, d.get(key.replace("_pct", "_insert_pct"), base_v)))
 
         def _mutation_pct(key, operation):
             default = getattr(base, key)
             if workload == "extended-tpcds" and (workload != base.workload or options.mode != base.extended_tpcds.mode):
                 if options.mode == {"update":"updates", "delete":"deletes"}[operation]:
-                    default = "1"
+                    # One day at production rates (refresh_rates in the workload's profiles.json).
+                    default = {"update": "0.056", "delete": "0.27"}[operation]
             return str(d.get(key,default))
 
         # Scheduling: an explicit `schedule` wins; else the legacy `parallel`

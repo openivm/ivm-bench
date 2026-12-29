@@ -33,6 +33,7 @@
     "registry_key": "VARCHAR",
     "purchase_date_key": "VARCHAR",
     "purchase_second_key": "VARCHAR",
+    "ingestion_time": "TIMESTAMP",
     "price_catalog_id": "VARCHAR",
     "purchase_quantity": "DOUBLE",
     "event_month": "VARCHAR",
@@ -188,6 +189,7 @@
   },
   "ext_purchase_receipt_events": {
     "receipt_time": "TIMESTAMP",
+    "ingestion_time": "TIMESTAMP",
     "engagement_path": "VARCHAR",
     "receipt_payload": "VARCHAR",
     "region": "VARCHAR",
@@ -195,6 +197,7 @@
   },
   "ext_engagement_observation_events": {
     "observation_time": "TIMESTAMP",
+    "ingestion_time": "TIMESTAMP",
     "engagement_path": "VARCHAR",
     "customer_path": "VARCHAR",
     "reported_units": "VARCHAR",

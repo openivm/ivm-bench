@@ -8,8 +8,8 @@
     "schedule": "serial",
     "parallel": false,
     "batch_1_pct": "100",
-    "batch_2_pct": "1",
-    "batch_3_pct": "0.01",
+    "batch_2_pct": "daily",
+    "batch_3_pct": "daily",
     "batch_2_update_pct": "0",
     "batch_2_delete_pct": "0",
     "batch_3_update_pct": "0",
@@ -18,7 +18,7 @@
     "ivm_ds": {
       "mode": "insertion",
       "report_date": "2002-12-31",
-      "batches": 3,
+      "batches": 2,
       "statement_timeout_s": 3600,
       "validation_timeout_s": 14400,
       "fallback_policy": "strict",
@@ -35,7 +35,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100 databricks-enzyme, refresh policy FULL, 100/1/0.01, 8 model workers, serverless verified, validation OFF (performance only)"
+      "label": "IVM-DS SF100 databricks-enzyme, refresh policy FULL, one daily refresh, 8 model workers, serverless verified, validation OFF (performance only)"
     }
   ]
 }

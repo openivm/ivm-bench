@@ -215,12 +215,13 @@ RETIRED_IVM_DS_OPTIONS = ("profile", "source_size_gb")
 
 @dataclass
 class ExtendedTPCDSOptions:
-    skew: str = "normal"  # owner-account concentration: normal (top 25%) or skewed (production 74.7%)
+    skew: str = "normal"  # owner-account concentration: normal (top 25%) or skewed (production 83.4%)
+    arrivals: str = "uniform"  # uniform, or bursty: feeds load whole days at once, as in production
     mode: str = "mixed"
     seed: int = 17
     report_date: str = "2002-12-31"
     history_months: int = 12
-    batches: int = 3
+    batches: int = 2  # the initial load plus the refreshes
     query_cohort: str = "all"
     mutation_cohort: str = "all"
     # default, or hot|cold|pNN: one ext_account_profile version of one account
@@ -236,6 +237,8 @@ class ExtendedTPCDSOptions:
             raise ValueError('databricks_require_serverless must be a boolean')
         if self.skew not in ("normal", "skewed"):
             raise ValueError("IVM-DS skew must be normal or skewed")
+        if self.arrivals not in ("uniform", "bursty"):
+            raise ValueError("IVM-DS arrivals must be uniform or bursty")
         if self.mode == "days":
             raise ValueError("IVM-DS days mode was removed; use insertion")
         if self.mode not in ("insertion", "updates", "deletes", "repeated_insertions", "mixed"):
@@ -277,7 +280,7 @@ def workload_cache_key(config):
         options.pop('change_target')
     # The preparation version (prepare_experiment.py) keeps preserved raw caches
     # from serving plans built with older batch semantics.
-    payload = {"workload": config.workload, "preparation_version": 13, "scale_factor": config.scale_factor,
+    payload = {"workload": config.workload, "preparation_version": 14, "scale_factor": config.scale_factor,
                "options": options, "initial_pct": config.batch_1_pct,
                "steps": config.extended_tpcds.steps(config)}
     if config.extended_tpcds.mode == "updates":
@@ -353,8 +356,14 @@ class BenchmarkConfig:
                 initial = Decimal(str(self.batch_1_pct))
                 if not initial.is_finite() or not 0 <= initial <= 100:
                     raise ValueError("initial percentage must be finite and between 0 and 100")
-                for step in self.extended_tpcds.steps(self):
-                    insert, update, delete = [Decimal(str(step[key])) for key in ("insert_pct", "update_pct", "delete_pct")]
+                steps = self.extended_tpcds.steps(self)
+                daily = [step["insert_pct"] == "daily" for step in steps]
+                if any(daily) and (not all(daily) or self.extended_tpcds.mode not in ("insertion", "mixed")):
+                    raise ValueError("daily batches need insertion or mixed mode and cannot be combined with percentages")
+                if self.extended_tpcds.arrivals == "bursty" and self.extended_tpcds.mode in ("insertion", "mixed") and not all(daily):
+                    raise ValueError("bursty arrivals need daily batches")
+                for step in steps:
+                    insert, update, delete = [Decimal("0" if step[key] == "daily" else str(step[key])) for key in ("insert_pct", "update_pct", "delete_pct")]
                     if any(not value.is_finite() or not 0 <= value <= 100 for value in (insert,update,delete)) or update+delete > 100:
                         raise ValueError("invalid mutation percentages")
                     mode = self.extended_tpcds.mode

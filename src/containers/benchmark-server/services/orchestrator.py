@@ -734,7 +734,7 @@ class Orchestrator(PairedRunMixin):
             self.emit(
                 f"  [datagen] Batch {batch_num} loaded source insert rows="
                 f"{batch['total_rows']:,} (configured="
-                f"{counts['configured_insert_pct'][str(batch_num)]}%; {tables})"
+                f"{str(counts['configured_insert_pct'][str(batch_num)]) + '%':s}; {tables})".replace("daily%", "daily refresh")
             )
         manifest = None
         # IVM-DS sources come from its own plan, not from DIGen.

@@ -104,13 +104,15 @@ class CardinalityTests(unittest.TestCase):
             self.assertTrue(row["cardinality_rule"])
             self.assertGreaterEqual(int(row["original_seed_rows"]), 1)
 
-    def test_generation_has_one_skew_knob_and_production_sizes(self):
+    def test_generation_has_two_skew_modes_and_production_sizes(self):
         profiles = json.loads((HERE / "profiles.json").read_text())
         self.assertNotIn("profiles", profiles)
         generation = profiles["generation"]
         self.assertEqual(set(generation["skew"]), {"normal", "skewed"})
         self.assertEqual(generation["skew"]["normal"]["largest_owner_share"], 0.25)
-        self.assertEqual(generation["skew"]["skewed"]["largest_owner_share"], 0.7474)
+        self.assertEqual(generation["skew"]["skewed"]["largest_owner_share"], 0.834)
+        self.assertEqual(generation["history"]["existing_key_share"], 0.5)
+        self.assertEqual(set(generation["arrivals"]["lag_seconds"]), {name for name in json.loads((HERE / "source-schema.json").read_text()) if name.endswith("_events")})
         self.assertEqual(generation["benchmark_share"], 0.025)
         self.assertEqual(generation["sales_lines_sf100"], 503995326)
 

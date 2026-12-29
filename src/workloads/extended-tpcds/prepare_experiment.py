@@ -40,7 +40,7 @@ def source_storage(connection, directory, manifest):
 def preparation_recipe(scale_factor, options, initial_pct, steps):
     options = {key:value for key,value in options.items() if key != 'databricks_require_serverless'
                and not (key == 'change_target' and value == 'default')}
-    recipe = {"preparation_version": 13, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
+    recipe = {"preparation_version": 14, "scale_factor": scale_factor, "options": options, "initial_pct": initial_pct,
               "steps": steps, "duckdb_generator_version": duckdb.__version__}
     if options.get("skew", "normal") != "normal":
         # Skewed sources now vary only owner assignment (generate.py).
@@ -83,6 +83,7 @@ def prepare(directory, scale_factor, options, initial_pct, steps):
         connection.execute("BEGIN")
         try:
             config = generate.prepare(connection, "raw.main", seed=options["seed"], skew=options.get("skew", "normal"),
+                                      arrivals=options.get("arrivals", "uniform"),
                                       report_date=options["report_date"], history_months=options["history_months"],
                                       base_scale_factor=scale_factor,
                                       base_generator=f"DuckDB tpcds extension {duckdb.__version__}", source_views=True, validate_source_ids=not full_initial)

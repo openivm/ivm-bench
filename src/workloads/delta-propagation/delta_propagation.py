@@ -381,7 +381,7 @@ class IvmDs:
         source = self.manifest["source_configuration"]
         return {"plan_id": self.manifest["plan_id"], "dataset_id": source.get("dataset_id"),
                 "scale": source.get("scale"), "base_scale_factor": source.get("base_scale_factor"),
-                "skew": source.get("skew"), "mode": settings.get("mode"), "steps": settings.get("steps"),
+                "skew": source.get("skew"), "arrivals": source.get("arrivals"), "mode": settings.get("mode"), "steps": settings.get("steps"),
                 "change_target": settings.get("change_target", "default"), "query_cohort": self.cohort,
                 "mutation_cohort": settings.get("mutation_cohort")}
 

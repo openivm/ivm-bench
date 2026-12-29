@@ -5,174 +5,156 @@
   "reference": {
     "repository": "https://github.com/mdrakiburrahman/dbt-insights",
     "commit": "54711257f95d561e00305be33272daba87988da1",
-    "production_profile_month": "2026-08",
+    "production_profile_month": "2026-12",
     "seed_report_date": "2025-11-03",
     "production_intermediate_counts": "unknown",
     "table_counts": [
       {
         "extension_source": "ext_entity_registry",
         "reference_staging_model": "stg_arm_collection_dim",
-        "full_source_rows": 97435870,
-        "predicate_slice_rows": 2046109
+        "predicate_slice_rows": 2646473
       },
       {
         "extension_source": "ext_price_catalog",
         "reference_staging_model": "stg_billing_meter_dim",
-        "full_source_rows": 1436,
-        "predicate_slice_rows": 1436
+        "predicate_slice_rows": 1444
       },
       {
         "extension_source": "ext_purchase_usage_events",
         "reference_staging_model": "stg_billing_usage_summary_fact",
-        "full_source_rows": 4047833163,
-        "predicate_slice_rows": 158353
+        "predicate_slice_rows": 1036206
       },
       {
         "extension_source": "ext_account_profile",
         "reference_staging_model": "stg_customer_subscription_effective_mat_view",
-        "full_source_rows": 18832802,
-        "predicate_slice_rows": 18832802
+        "predicate_slice_rows": 48649326
       },
       {
         "extension_source": "ext_calendar",
         "reference_staging_model": "stg_date_dim",
-        "full_source_rows": 10958,
         "predicate_slice_rows": 10958
       },
       {
         "extension_source": "ext_customer_policy_history",
         "reference_staging_model": "stg_extension_configuration_dim",
-        "full_source_rows": 43929177,
-        "predicate_slice_rows": 1248
+        "predicate_slice_rows": 275
       },
       {
         "extension_source": "ext_engagement_service_history",
         "reference_staging_model": "stg_instance_hadr_dim",
-        "full_source_rows": 229212520,
-        "predicate_slice_rows": 138099
+        "predicate_slice_rows": 514728
       },
       {
         "extension_source": "ext_engagement_activity_history",
         "reference_staging_model": "stg_instance_health_dim",
-        "full_source_rows": 228616139,
-        "predicate_slice_rows": 138099
+        "predicate_slice_rows": 514728
       },
       {
         "extension_source": "ext_engagement_capacity_history",
         "reference_staging_model": "stg_instance_infrastructure_dim",
-        "full_source_rows": 231752548,
-        "predicate_slice_rows": 138088
+        "predicate_slice_rows": 514782
       },
       {
         "extension_source": "ext_engagement_channel_history",
         "reference_staging_model": "stg_instance_migration_dim",
-        "full_source_rows": 91676867,
-        "predicate_slice_rows": 138097
+        "predicate_slice_rows": 514728
       },
       {
         "extension_source": "ext_engagement_status_events",
         "reference_staging_model": "stg_instance_status_fact",
-        "full_source_rows": 2983994619,
-        "predicate_slice_rows": 515886
+        "predicate_slice_rows": 766286
       },
       {
         "extension_source": "ext_engagement_product_history",
         "reference_staging_model": "stg_instance_version_dim",
-        "full_source_rows": 230496047,
-        "predicate_slice_rows": 138098
+        "predicate_slice_rows": 514782
       },
       {
         "extension_source": "ext_customer_profile_history",
         "reference_staging_model": "stg_machine_infrastructure_dim",
-        "full_source_rows": 56641479,
-        "predicate_slice_rows": 1603182
+        "predicate_slice_rows": 1610431
       },
       {
         "extension_source": "ext_customer_preference_history",
         "reference_staging_model": "stg_machine_os_dim",
-        "full_source_rows": 242231468,
-        "predicate_slice_rows": 1603179
+        "predicate_slice_rows": 1610431
       },
       {
         "extension_source": "ext_customer_status_events",
         "reference_staging_model": "stg_machine_status_fact",
-        "full_source_rows": 3892549712,
-        "predicate_slice_rows": 10469131
+        "predicate_slice_rows": 8316983
       },
       {
         "extension_source": "ext_purchase_receipt_events",
         "reference_staging_model": "stg_silver_billing_usage",
-        "full_source_rows": 16876164161,
-        "predicate_slice_rows": 149059
+        "predicate_slice_rows": 1342804
       },
       {
         "extension_source": "ext_engagement_observation_events",
         "reference_staging_model": "stg_silver_sqlserverinstance_global",
-        "full_source_rows": 15017100930,
-        "predicate_slice_rows": 1482764
+        "predicate_slice_rows": 2502239
       },
       {
         "extension_source": "ext_account_household",
         "reference_staging_model": "stg_subscription_tenant_mat_view",
-        "full_source_rows": 18832802,
-        "predicate_slice_rows": 18832802
+        "predicate_slice_rows": 48649326
       }
     ]
   },
   "measured_reference_targets": [
     {
       "metric": "status_events_per_engagement_collection_key",
-      "value": 3.741856399915862,
+      "value": 1.506157,
       "population": "status predicate slice",
       "role": "density reference; not an eligibility probability"
     },
     {
       "metric": "customer_status_to_engagement_status_rows",
-      "value": 20.293497012905952,
+      "value": 10.853628,
       "population": "source predicate slices",
       "role": "relative input volume"
     },
     {
       "metric": "purchase_usage_to_engagement_status_rows",
-      "value": 0.306953474217172,
+      "value": 1.352244,
       "population": "source predicate slices",
       "role": "relative input volume"
     },
     {
       "metric": "receipt_to_purchase_usage_rows",
-      "value": 0.941308342753216,
+      "value": 1.295885,
       "population": "source predicate slices",
       "role": "relative input volume"
     },
     {
       "metric": "secondary_observation_to_status_rows",
-      "value": 2.87420864299477,
+      "value": 3.265411,
       "population": "source predicate slices",
       "role": "relative input volume"
     },
     {
       "metric": "purchase_relationship_metadata_fraction",
-      "value": 0.010587451480215514,
+      "value": 0.078907188,
       "population": "current capacity predicate slice",
-      "role": "dimension predicate frequency; event selectivity unknown"
+      "role": "40,620 of 514,782 latest-known engagements"
     },
     {
       "metric": "channel_assessment_nonnull_fraction",
-      "value": 0.0009268847259534964,
+      "value": 0.0006,
       "population": "current assessment predicate slice",
       "role": "nullable store/catalog assessment frequency; conditional distribution unknown"
     },
     {
       "metric": "third_channel_assessment_nonnull_fraction",
-      "value": 0.0010210214559331484,
+      "value": 0.000659,
       "population": "current assessment predicate slice",
       "role": "nullable web assessment frequency; conditional distribution unknown"
     },
     {
       "metric": "largest_account_share",
-      "value": 0.7474,
-      "population": "registry predicate slice",
-      "role": "skewed ownership target; the default normal skew caps the largest in-region account share at 0.25"
+      "value": 0.834013,
+      "population": "benchmark-region customers",
+      "role": "skewed ownership target, share of distinct customers; normal uses 0.25, close to 0.236 across all regions"
     },
     {
       "metric": "raw_registry_fanout_p99",
@@ -182,19 +164,19 @@
     },
     {
       "metric": "raw_registry_fanout_max",
-      "value": 94,
+      "value": 1,
       "population": "raw join references in predicate slices",
-      "role": "tail size; tail frequency unknown"
+      "role": "one registry version per key"
     },
     {
       "metric": "parent_capacity_limit_pearson_r",
-      "value": 0.977062,
+      "value": 0.923376,
       "population": "current parent metadata predicate slice",
       "role": "joint numeric reference"
     },
     {
       "metric": "engagement_reported_allocated_units_pearson_r",
-      "value": -0.389847,
+      "value": 0.958383,
       "population": "current capacity predicate slice",
       "role": "joint numeric reference"
     },
@@ -202,23 +184,23 @@
       "metric": "largest_container_share",
       "value": 0.2427,
       "population": "current capacity predicate slice",
-      "role": "engagement hosting concentration (container_resource_id)"
+      "role": "kept from August 2026; December measured 0.29 with low confidence"
     },
     {
       "metric": "capacity_fallback_fraction",
-      "value": 7.97e-05,
+      "value": 0.0,
       "population": "live engagements without a capacity row",
-      "role": "capacity fallback frequency (11 of 138,099)"
+      "role": "no latest-known engagement lacks capacity; the generator keeps one so the fallback is exercised"
     },
     {
       "metric": "policy_rows_per_container",
-      "value": 1.1064,
+      "value": 0.038014929,
       "population": "policy predicate slice",
-      "role": "1,248 policy rows over 1,128 container customers"
+      "role": "275 policy rows over 7,234 container customers"
     },
     {
       "metric": "registry_rows_per_key",
-      "value": 1.0044,
+      "value": 1.0,
       "population": "registry predicate slice",
       "role": "registry versions per key"
     }
@@ -257,13 +239,12 @@
     "base_and_extension_bytes"
   ],
   "implementation": {
-    "engine": "DuckDB 1.2.1",
+    "engine": "DuckDB 2.0.1",
     "execution": "full_recomputation",
     "materialized_models": 96,
     "extension_sources": 18,
-    "registration_incarnations_per_engagement": "1 (0.4% two, one hot key 94)",
-    "metadata_versions": 2,
-    "primary_capacity_omission": "rank quota of 11 per 138,099 live engagements",
+    "registration_incarnations_per_engagement": "1",
+    "primary_capacity_omission": "one live engagement (benchmark minimum)",
     "base_reassignment": "not_implemented",
     "maintenance_streams": "arrival-time slices of one generated timeline (insertion, mixed), plus in-place updates, month-retention deletes of the event feeds and repeated_insertions",
     "required_generation_inputs": "future experiment requirements; current CLI records a subset",
@@ -273,7 +254,7 @@
     "scale": "f = sales lines / 503,995,326; SF100 staged rows equal the production predicate slice"
   },
   "generation": {
-    "description": "IVM-DS generator inputs. Populations are production predicate-slice counts at SF100; every count scales by f = L(SF)/L(100), L = TPC-DS store+catalog+web sales lines.",
+    "description": "IVM-DS generator inputs, calibrated to production in December 2026 (docs/ivm-ds.md lists what was measured and what was chosen). Populations are benchmark-region counts at SF100; every count scales by f = L(SF)/L(100), L = TPC-DS store+catalog+web sales lines.",
     "sales_lines_sf100": 503995326,
     "regions": 40,
     "benchmark_region": "r00",
@@ -282,34 +263,33 @@
     "registry_span_days": 1042,
     "out_of_window_history_days": 730,
     "populations_sf100": {
-      "accounts": 18832802,
-      "households": 8214940,
-      "owner_accounts": 162,
-      "customers": 1686751,
-      "live_customers": 1205993,
-      "profile_customers": 1603182,
-      "status_customers": 1197559,
-      "containers": 1128,
-      "policy_containers": 1114,
-      "policy_null_rows": 134,
-      "engagements": 176041,
-      "live_engagements": 138099,
+      "accounts": 48649326,
+      "households": 18415149,
+      "owner_accounts": 99,
+      "customers": 1616373,
+      "live_customers": 1610431,
+      "profile_customers": 1610431,
+      "status_customers": 1610429,
+      "containers": 7234,
+      "policy_containers": 275,
+      "engagements": 526514,
+      "live_engagements": 514782,
       "relationships": {
-        "purchase": 1462,
-        "rental": 157,
-        "return": 152,
-        "gift": 21,
-        "subscription": 4
+        "purchase": 40620,
+        "rental": 3247,
+        "return": 3319,
+        "gift": 505,
+        "subscription": 72
       },
-      "capacity_omitted": 11,
-      "status_unkeyed": 230,
-      "observation_unkeyed": 34,
-      "billed": 273,
-      "assessed": 141,
-      "order_lines": 164809,
-      "other_children": 18508,
-      "price_catalog": 1436,
-      "meters": 19
+      "capacity_omitted": 0,
+      "status_unkeyed": 5959,
+      "observation_unkeyed": 5959,
+      "billed": 12966,
+      "assessed": 339,
+      "order_lines": 503473,
+      "other_children": 113,
+      "price_catalog": 1444,
+      "meters": 29
     },
     "benchmark_minimums": {
       "accounts": 24,
@@ -323,44 +303,21 @@
       "billed": 1,
       "assessed": 1,
       "order_lines": 10,
-      "other_children": 2,
-      "policy_null_rows": 1
+      "other_children": 2
     },
     "events_per_key": {
-      "ext_engagement_status_events": 3.741856399915862,
-      "ext_customer_status_events": 8.742138,
-      "ext_engagement_observation_events": 10.739601,
-      "ext_purchase_usage_events": 580.047619
+      "ext_engagement_status_events": 1.506157,
+      "ext_customer_status_events": 5.164452,
+      "ext_engagement_observation_events": 4.565805,
+      "ext_purchase_usage_events": 79.917168
     },
     "in_window_fraction": {
-      "ext_engagement_status_events": 0.7835,
-      "ext_customer_status_events": 0.6526,
-      "ext_engagement_observation_events": 0.7237,
-      "ext_purchase_usage_events": 0.4,
-      "ext_purchase_receipt_events": 0.4
+      "ext_engagement_status_events": 1.0,
+      "ext_customer_status_events": 1.0,
+      "ext_engagement_observation_events": 0.6724,
+      "ext_purchase_receipt_events": 0.4677
     },
-    "receipts_per_usage": 0.941308342753216,
-    "metadata_versions": 2,
-    "churn_per_day": {
-      "ext_engagement_service_history": 0.01,
-      "ext_engagement_activity_history": 0.01,
-      "ext_engagement_capacity_history": 0.01,
-      "ext_engagement_channel_history": 0.01,
-      "ext_engagement_product_history": 0.01,
-      "ext_customer_profile_history": 0.004,
-      "ext_customer_preference_history": 0.004,
-      "ext_customer_policy_history": 0.012,
-      "ext_account_profile": 0.001
-    },
-    "churn_window_days": 7,
-    "value_change_probability": 0.015,
-    "registry_two_version_fraction": 0.004,
-    "registry_hot_key_versions": 94,
-    "ingestion_lag_seconds": {
-      "median": 17000,
-      "sigma": 0.8
-    },
-    "usage_weight_sigma": 0.8,
+    "receipts_per_usage": 1.295885,
     "skew": {
       "normal": {
         "largest_owner_share": 0.25,
@@ -368,9 +325,121 @@
         "largest_container_share": 0.2427
       },
       "skewed": {
-        "largest_owner_share": 0.7474,
+        "largest_owner_share": 0.834,
         "container": "same_as_normal"
       }
+    },
+    "history": {
+      "description": "rows_per_day is new history rows per existing key and day. existing_key_share of them are new versions of existing keys, the rest are the first versions of new keys. Production measured about 0.002; the benchmark uses 0.5.",
+      "existing_key_share": 0.5,
+      "change_window_days": 28,
+      "rows_per_day": {
+        "engagements": 0.0094,
+        "customers": 0.00145,
+        "accounts": 0.00104
+      },
+      "value_change_probability": {
+        "activity": 0.0,
+        "service": 0.0,
+        "capacity": 0.977,
+        "product": 0.0,
+        "channel": 1.0,
+        "profile": 0.033,
+        "preference": 0.033,
+        "policy": 0.015,
+        "account": 0.015
+      },
+      "observed_attribute_versions": [
+        [
+          0.0,
+          1
+        ],
+        [
+          0.5,
+          1
+        ],
+        [
+          0.99,
+          11
+        ],
+        [
+          1.0,
+          315
+        ]
+      ]
+    },
+    "usage_weight_quantiles": [
+      [
+        0.0,
+        1
+      ],
+      [
+        0.5,
+        6
+      ],
+      [
+        0.95,
+        49
+      ],
+      [
+        0.99,
+        2906
+      ],
+      [
+        1.0,
+        8620
+      ]
+    ],
+    "units_correlation": 0.96,
+    "orphan_assessment_fraction": 0.004253,
+    "arrivals": {
+      "description": "Event-to-arrival lag per feed (lognormal) and, for bursty arrivals, when a day's rows load. Hours count from the daily refresh, which the benchmark places at midnight (10:00 UTC in production). Daily feeds load once per refresh, daily_load_hour after the previous refresh. Every early_load_every_days-th load (production: 3 of 27) lands early_load_hours before that previous refresh instead, which then takes two days and leaves the next refresh empty. The offset keeps the last refreshes ordinary.",
+      "lag_seconds": {
+        "ext_engagement_status_events": [
+          156077,
+          0.195
+        ],
+        "ext_customer_status_events": [
+          184465,
+          0.167
+        ],
+        "ext_purchase_usage_events": [
+          47056,
+          0.594
+        ],
+        "ext_purchase_receipt_events": [
+          14917,
+          0.43
+        ],
+        "ext_engagement_observation_events": [
+          9397,
+          0.479
+        ]
+      },
+      "daily_load_hour": 7.333,
+      "early_load_every_days": 9,
+      "early_load_offset_days": 4,
+      "early_load_hours": 6,
+      "receipt_loads": [
+        [
+          0.336,
+          3.233
+        ],
+        [
+          0.693,
+          11.233
+        ],
+        [
+          1.0,
+          19.25
+        ]
+      ],
+      "observation_load_every_hours": 2
+    },
+    "refresh_rates": {
+      "description": "Default sizes of one daily refresh in percent of existing rows. update: accounts, the only source with measured in-place changes (193,380 of 48.6 million keys in 7.1 days). delete: one day of the 365-day window; retention still drops whole months.",
+      "update_pct": "0.056",
+      "delete_pct": "0.27"
     }
   }
 }

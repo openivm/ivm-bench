@@ -103,7 +103,8 @@ class ChangeProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, fixture() as connection:
             generate.prepare(connection, "base", report_date=date(2002, 12, 31))
             with self.assertRaisesRegex(ValueError, "exactly one maintenance batch"):
-                mutations.plan(connection, Path(folder) / "plan", change_target="hot")
+                mutations.plan(connection, Path(folder) / "plan", change_target="hot",
+                               steps=[mutations.default_percentages("insertion")] * 2)
             self.assertFalse((Path(folder) / "plan").exists())
 
 

@@ -17,8 +17,8 @@
     "schedule": "serial",
     "parallel": false,
     "batch_1_pct": "100",
-    "batch_2_pct": "1",
-    "batch_3_pct": "0.01",
+    "batch_2_pct": "daily",
+    "batch_3_pct": "daily",
     "batch_2_update_pct": "0",
     "batch_2_delete_pct": "0",
     "batch_3_update_pct": "0",
@@ -47,7 +47,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF1, production-calibrated, insertion 100/1/0.01, serial engines"
+      "label": "IVM-DS SF1, production-calibrated, insertion, two daily refreshes, serial engines"
     }
   ]
 }

@@ -8,15 +8,16 @@ import argparse
 import hashlib
 import json
 import re
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 import duckdb
 
 if __package__:
-    from .generate import HERE, quote, key_counts
+    from .generate import HERE, quote, key_counts, targets
 else:
-    from generate import HERE, quote, key_counts
+    from generate import HERE, quote, key_counts, targets
 
 SCORE_MODULUS = 1_000_000
 # A non-default change target replaces the maintenance batch with one new
@@ -26,6 +27,8 @@ MODES = ("insertion", "updates", "deletes", "repeated_insertions", "mixed")
 # Inserts in these modes are the next arrival-time slice of the generated
 # timeline: the planner withholds later arrivals and replays them in order.
 ARRIVAL_MODES = ("insertion", "mixed")
+# Insert size of a batch that takes one daily refresh, instead of a percentage.
+DAILY = "daily"
 # Independently arriving event feeds. Repeated insertions copy these rows and
 # give them new physical IDs.
 EVENT_TABLES = ("ext_purchase_usage_events", "ext_engagement_status_events", "ext_customer_status_events",
@@ -37,11 +40,11 @@ RETENTION_COLUMN = "event_month"
 # When each generated row becomes visible to the source system. Every other
 # source (calendar, price catalog, account household) is static.
 ARRIVALS = {
-    "ext_purchase_usage_events": "(try_strptime(purchase_date_key, '%Y%m%d') + INTERVAL 1 SECOND * try_cast(purchase_second_key AS BIGINT))",
+    "ext_purchase_usage_events": "ingestion_time",
     "ext_engagement_status_events": "ingestion_time",
     "ext_customer_status_events": "ingestion_time",
-    "ext_purchase_receipt_events": "receipt_time",
-    "ext_engagement_observation_events": "observation_time",
+    "ext_purchase_receipt_events": "ingestion_time",
+    "ext_engagement_observation_events": "ingestion_time",
     "ext_entity_registry": "effective_start",
     "ext_account_profile": "effective_start",
     "ext_customer_policy_history": "effective_start",
@@ -91,6 +94,11 @@ def percentage(value):
     if not number.is_finite() or number < 0 or number > 100:
         raise ValueError("percentage must be finite and between 0 and 100")
     return number
+
+
+def inserts(size):
+    """Whether a batch of this insert size (a percentage or ``daily``) inserts anything."""
+    return size == DAILY or percentage(size) > 0
 
 
 def bucket_boundary(value):
@@ -180,13 +188,15 @@ def complete_initial(mode, initial_pct, steps):
     """True when the initial load is the whole generated source population."""
     if bucket_width(initial_pct) != SCORE_MODULUS:
         return False
-    return not (mode in ARRIVAL_MODES and any(percentage(step["insert_pct"]) for step in steps))
+    return not (mode in ARRIVAL_MODES and any(inserts(step["insert_pct"]) for step in steps))
 
 
 def default_percentages(mode):
-    return {"insert_pct": "1" if mode in ("insertion", "repeated_insertions", "mixed") else "0",
-            "update_pct": "1" if mode in ("updates", "mixed") else "0",
-            "delete_pct": "1" if mode in ("deletes", "mixed") else "0"}
+    """One daily refresh at production rates (profiles.json, refresh_rates)."""
+    rates = targets()["refresh_rates"]
+    return {"insert_pct": DAILY if mode in ARRIVAL_MODES else "1" if mode == "repeated_insertions" else "0",
+            "update_pct": rates["update_pct"] if mode in ("updates", "mixed") else "0",
+            "delete_pct": rates["delete_pct"] if mode in ("deletes", "mixed") else "0"}
 
 
 def cohort_predicate(table, cohort):
@@ -351,8 +361,9 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     probe = change_target != "default"
     initial_width = bucket_width(initial_pct)
     default = default_percentages(mode)
-    steps = [dict(default) for _ in range(2)] if steps is None else steps
-    arrival = mode in ARRIVAL_MODES and any(percentage(step.get("insert_pct", 0)) for step in steps)
+    steps = [dict(default)] if steps is None else steps
+    arrival = mode in ARRIVAL_MODES and any(inserts(step.get("insert_pct", 0)) for step in steps)
+    daily = any(step.get("insert_pct") == DAILY for step in steps)
     reuse_initial_pool = not arrival and initial_width == SCORE_MODULUS
     if expected_initial_rows is not None and (not reuse_initial_pool or set(expected_initial_rows) != set(sources())):
         raise ValueError("deferred identity validation requires a complete initial snapshot")
@@ -363,7 +374,8 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             raise ValueError("unknown batch percentage field")
         if any(key not in step for key in default):
             raise ValueError("each batch must specify insert, update and delete percentages")
-        insert, update, delete = [percentage(step[key]) for key in default]
+        insert = inserts(step["insert_pct"])
+        update, delete = percentage(step["update_pct"]), percentage(step["delete_pct"])
         if update + delete > 100:
             raise ValueError("update and delete percentages must sum to at most 100")
         if mode in ("insertion", "repeated_insertions") and (update or delete):
@@ -372,10 +384,16 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             raise ValueError("updates mode cannot insert or delete; use mixed")
         if mode == "deletes" and (insert or update):
             raise ValueError("deletes mode cannot insert or update; use mixed")
+    if daily and mode not in ARRIVAL_MODES:
+        raise ValueError("daily batches need insertion or mixed mode")
+    if daily and any(step["insert_pct"] != DAILY for step in steps):
+        raise ValueError("batches must be all daily or all percentages")
     directory = Path(directory)
     if directory.exists():
         raise ValueError("plan output must be a new directory")
     configuration = json.loads(connection.execute("SELECT configuration FROM xt_run").fetchone()[0])
+    if arrival and not daily and configuration["arrivals"] == "bursty":
+        raise ValueError("bursty arrivals need daily batches: a small percentage can fall between two loads")
     settings = {"mode": mode, "initial_pct": str(initial_pct), "steps": steps,
                 "seed": seed, "mutation_cohort": mutation_cohort, "clock": "fixed_report_date",
                 "insert_semantics": ("arrival_time_slices_with_original_physical_ids" if arrival
@@ -407,15 +425,21 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
             pools[table] = f"pool_{table}"
     bounds = []
     if arrival:
-        cumulative = [Decimal(percentage(initial_pct))]
-        for step in steps:
-            cumulative.append(cumulative[-1] + percentage(step["insert_pct"]))
-        bounds = arrival_cutoffs(connection, pools, configuration, [value / cumulative[-1] for value in cumulative])
+        if daily:
+            # The benchmark places the daily refresh at midnight; the last one closes the report date.
+            end = datetime.combine(date.fromisoformat(configuration["report_date"]), datetime.min.time()) + timedelta(days=1)
+            bounds = [end - timedelta(days=left) for left in range(len(steps), 0, -1)] + [True]
+        else:
+            cumulative = [Decimal(percentage(initial_pct))]
+            for step in steps:
+                cumulative.append(cumulative[-1] + percentage(step["insert_pct"]))
+            bounds = arrival_cutoffs(connection, pools, configuration, [value / cumulative[-1] for value in cumulative])
         settings["arrival"] = {"cutoffs": [None if b is None else "end" if b is True else b.isoformat() for b in bounds],
-                               "shares": "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals",
+                               "shares": "one daily refresh per batch" if daily else
+                                         "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals",
                                "expressions": ARRIVALS, "version_keys": VERSION_KEYS,
                                "versions": "insert_only_latest_current_per_key", "version_order": VERSION_ORDER}
-    identity = {"mutation_version": 3, "source_configuration": configuration, "settings": settings,
+    identity = {"mutation_version": 4, "source_configuration": configuration, "settings": settings,
                 "update_assignments": UPDATES}
     manifest = {**identity, "workload": "extended-tpcds",
                 "plan_id": hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:16],
@@ -680,9 +704,9 @@ def main():
     parser.add_argument("--database", type=Path, required=True, help="generated extension database, read-only")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=MODES, default="insertion")
-    parser.add_argument("--batches", type=int, default=3, help="including initial construction")
+    parser.add_argument("--batches", type=int, default=2, help="including initial construction")
     parser.add_argument("--initial-pct", default="100")
-    parser.add_argument("--insert-pct")
+    parser.add_argument("--insert-pct", help="a percentage, or daily for one daily refresh per batch")
     parser.add_argument("--update-pct")
     parser.add_argument("--delete-pct")
     parser.add_argument("--seed", type=int, default=17)
@@ -703,6 +727,8 @@ def main():
             if len(experiment["experiments"]) != 1:
                 parser.error("choose one experiment per mutation plan")
             experiment = experiment["experiments"][0]
+        options = experiment.get("ivm_ds") or experiment.get("extended_tpcds") or {}
+        steps = [dict(step) for _ in range(options.get("batches", args.batches) - 1)]
         initial_pct = experiment.get("batch_1_pct", experiment.get("batch_1_insert_pct", initial_pct))
         for number, batch in enumerate(steps, 2):
             for key in defaults:

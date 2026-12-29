@@ -3,7 +3,7 @@
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 
 import duckdb
 
@@ -100,7 +100,7 @@ class WorkloadTests(unittest.TestCase):
                 self.assertLess(staged / rows, 0.25)
 
     def test_zipf_exponent_hits_the_requested_top_share(self):
-        for count, share in [(4, 0.25), (162, 0.25), (162, 0.7474), (1128, 0.2427)]:
+        for count, share in [(4, 0.25), (162, 0.25), (99, 0.834), (1128, 0.2427)]:
             exponent = generate.zipf_exponent(count, share)
             self.assertAlmostEqual(1 / sum(rank ** -exponent for rank in range(1, count + 1)), share, places=6)
         self.assertEqual(generate.zipf_exponent(3, 0.25), 0.0)
@@ -279,20 +279,51 @@ class WorkloadTests(unittest.TestCase):
             # Channel assessments exist only for assessed purchase engagements.
             self.assertGreater(stats["calibration"]["channel_assessment_nonnull_fraction"]["observed"], 0)
 
-    def test_attribute_histories_have_one_current_version_and_mostly_restamps(self):
+    def test_attribute_histories_have_one_current_version(self):
         with fixture() as connection:
-            config = generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
             for table, key in [("ext_engagement_capacity_history", "engagement_path"), ("ext_customer_profile_history", "customer_path"),
                                ("ext_account_profile", "account_id"), ("ext_engagement_channel_history", "assessment_key")]:
                 keys, current, versions = connection.execute(f"""SELECT count(DISTINCT {key}), count(*) FILTER (WHERE is_current), count(*)
                     FROM {table}""").fetchone()
                 self.assertEqual(keys, current, table)
-                self.assertGreaterEqual(versions, config["metadata_versions"] * keys, table)
+                self.assertGreaterEqual(versions, keys, table)
                 self.assertEqual(connection.execute(f"""SELECT count(*) FROM {table} c WHERE is_current AND effective_start <
                     (SELECT max(effective_start) FROM {table} h WHERE h.{key} = c.{key})""").fetchone()[0], 0, table)
-            # Registry keys are mostly single-version.
             rows, keys = connection.execute("SELECT count(*), count(DISTINCT registry_key) FROM ext_entity_registry").fetchone()
-            self.assertLess(rows / keys, 1.1)
+            self.assertEqual(rows, keys)
+
+    def test_new_history_rows_split_evenly_between_new_and_existing_keys(self):
+        with fixture() as connection:
+            generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            # Service history covers every live engagement; use all regions for a stable share.
+            existing, rows = connection.execute("""SELECT count(*) FILTER (WHERE rn > 1), count(*) FROM (
+                SELECT effective_start, row_number() OVER (PARTITION BY engagement_path ORDER BY effective_start) AS rn
+                FROM ext_engagement_service_history) WHERE effective_start >= TIMESTAMP '2002-12-08'""").fetchone()
+            self.assertGreater(rows, 100)
+            self.assertAlmostEqual(existing / rows, 0.5, delta=0.12)
+
+    def test_bursty_arrivals_load_whole_days_with_occasional_double_and_empty_refreshes(self):
+        loads = {}
+        for arrivals in generate.ARRIVALS:
+            with fixture() as connection:
+                generate.prepare(connection, "base", arrivals=arrivals, report_date=date(2002, 12, 31))
+                loads[arrivals] = {feed: [connection.execute(f"""SELECT count(*), count(DISTINCT ingestion_time) FROM {feed}
+                        WHERE ingestion_time >= TIMESTAMP '{day}' AND ingestion_time < TIMESTAMP '{day}' + INTERVAL 1 DAY""").fetchone()
+                        for day in ("2002-12-25", "2002-12-26", "2002-12-27", "2002-12-28", "2002-12-31")]
+                    for feed in ("ext_customer_status_events", "ext_engagement_observation_events")}
+                self.assertEqual(connection.execute("""SELECT count(*) FROM ext_customer_status_events
+                    WHERE strptime(event_date_key, '%Y%m%d') > ingestion_time""").fetchone()[0], 0)
+                self.assertLess(connection.execute("SELECT max(ingestion_time) FROM ext_customer_status_events").fetchone()[0], datetime(2003, 1, 1))
+        uniform, bursty = loads["uniform"]["ext_customer_status_events"], loads["bursty"]["ext_customer_status_events"]
+        # The same rows arrive in one load per day; December 27 loads the evening before.
+        rows = [count for count, _ in uniform]
+        self.assertEqual(bursty, [(rows[0], 1), (rows[1] + rows[2], 2), (0, 0), (rows[3], 1), (rows[4], 1)])
+        # Feeds that load during the day keep every day's volume.
+        self.assertEqual([rows for rows, _ in loads["bursty"]["ext_engagement_observation_events"]],
+                         [rows for rows, _ in loads["uniform"]["ext_engagement_observation_events"]])
+        with fixture() as connection, self.assertRaisesRegex(ValueError, "arrivals"):
+            generate.prepare(connection, "base", arrivals="daily")
 
     def test_equal_timestamp_observations_have_deterministic_winners(self):
         for reverse in [False, True]:
@@ -302,7 +333,7 @@ class WorkloadTests(unittest.TestCase):
                 path, parent = connection.execute("SELECT engagement_path,customer_path FROM int_engagement_observation_latest LIMIT 1").fetchone()
                 values = [3, 9] if not reverse else [9, 3]
                 for units in values:
-                    connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',?,?,?,'r00','200212')", [str(units), path, parent, str(units)])
+                    connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',TIMESTAMP '2002-12-31 23:59:59',?,?,?,'r00','200212')", [str(units), path, parent, str(units)])
                 pipeline.build(connection, ["int_engagement_observation_latest"])
                 self.assertEqual(connection.execute("SELECT engagement_reported_units FROM int_engagement_observation_latest WHERE engagement_path=?", [path]).fetchone()[0], 9)
 

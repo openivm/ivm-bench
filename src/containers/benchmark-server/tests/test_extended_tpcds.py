@@ -259,7 +259,8 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
     def test_pure_update_defaults_and_invalid_mixed_percentages(self):
         e=self.experiment(extended_tpcds={'mode':'updates'})
         self.assertEqual(e.batch_2_pct,'0')
-        self.assertEqual(e.batch_2_update_pct,'1')
+        self.assertEqual(e.batch_2_update_pct,'0.056')
+        self.assertEqual(self.experiment(extended_tpcds={'mode':'deletes'}).batch_2_delete_pct,'0.27')
         with self.assertRaisesRegex(ValueError,'percentages'):
             self.experiment(batch_2_update_pct='60',batch_2_delete_pct='60')
 
@@ -276,6 +277,21 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
             keys.append(workload_cache_key(c))
         self.assertEqual(len(set(keys)),len(keys))
 
+    def test_bursty_arrivals_and_daily_batches_are_validated_and_change_the_cache(self):
+        def config(size,**options):
+            return BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],batch_1_pct='100',
+                                   extended_tpcds=ExtendedTPCDSOptions(**options),batch_2_pct=size,batch_3_pct=size)
+        self.assertEqual(len({workload_cache_key(config('daily',arrivals=a)) for a in ('uniform','bursty')}),2)
+        self.assertEqual([step['insert_pct'] for step in config('daily',batches=4).extended_tpcds.steps(config('daily',batches=4))],['daily']*3)
+        with self.assertRaisesRegex(ValueError,'bursty arrivals need daily'):
+            config('1',arrivals='bursty')
+        with self.assertRaisesRegex(ValueError,'daily batches'):
+            config('daily',mode='repeated_insertions')
+        with self.assertRaisesRegex(ValueError,'arrivals'):
+            ExtendedTPCDSOptions(arrivals='hourly')
+        e=self.experiment(extended_tpcds={'mode':'insertion'})
+        self.assertEqual((e.batch_count,e.batch_2_pct),(2,'daily'))
+
     def test_change_target_keeps_default_cache_identity_and_needs_one_probe_batch(self):
         def config(**options):
             return BenchmarkConfig(workload='extended-tpcds',scale_factor=.01,engines=['duckdb'],
@@ -283,7 +299,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
         c=config()
         options={key:value for key,value in asdict(c.extended_tpcds).items()
                  if key not in ('validation_timeout_s','databricks_require_serverless','change_target')}
-        legacy={"workload":c.workload,"preparation_version":13,"scale_factor":c.scale_factor,"options":options,
+        legacy={"workload":c.workload,"preparation_version":14,"scale_factor":c.scale_factor,"options":options,
                 "initial_pct":c.batch_1_pct,"steps":c.extended_tpcds.steps(c)}
         self.assertEqual(workload_cache_key(c),hashlib.sha256(json.dumps(legacy,sort_keys=True).encode()).hexdigest()[:16])
         keys={workload_cache_key(config(batches=2,change_target=target)) for target in ('default','hot','cold','p90')}
@@ -292,7 +308,7 @@ class ExtendedTPCDSConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'change target'):
                 config(batches=2,change_target=target)
         with self.assertRaisesRegex(ValueError,'two batches'):
-            config(change_target='hot')
+            config(batches=3,change_target='hot')
 
     def test_rejects_unsupported_engine_and_invalid_scale(self):
         with self.assertRaisesRegex(ValueError,'supports'):

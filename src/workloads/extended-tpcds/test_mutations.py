@@ -295,7 +295,7 @@ class MutationTests(unittest.TestCase):
             path = root / "experiment.json"
             path.write_text(json.dumps({"experiments":[experiment]}))
             command = [sys.executable,str(mutations.HERE / "mutations.py"),"--database",str(root / "input.duckdb"),
-                       "--output-dir",str(root / "plan"),"--mode","mixed","--experiment",str(path)]
+                       "--output-dir",str(root / "plan"),"--mode","mixed","--batches","3","--experiment",str(path)]
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             manifest = json.loads((root / "plan/manifest.json").read_text())
