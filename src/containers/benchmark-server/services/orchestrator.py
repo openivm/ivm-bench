@@ -563,7 +563,7 @@ class Orchestrator(PairedRunMixin):
                     mgr.up(detach=False, timeout=86400, stream_callback=self.emit)
                 code = mgr.get_exit_code("extended-tpcds-datagen")
                 if code != "0":
-                    raise RuntimeError(f"Extended TPC-DS preparation failed ({code}): {mgr.logs()[-2000:]}")
+                    raise RuntimeError(f"IVM-DS preparation failed ({code}): {mgr.logs()[-2000:]}")
             finally:
                 mgr.down()
             return

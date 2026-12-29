@@ -1,4 +1,4 @@
-"""SQL-engine execution of the immutable Extended TPC-DS row-image plan.
+"""SQL-engine execution of the immutable IVM-DS row-image plan.
 
 The workload owns ordering, checkpoints and validation. Connections own dialect,
 remote file placement and engine materialization commands.
@@ -192,7 +192,7 @@ class Connection:
             return rows
         except Exception as error:
             record['error'] = str(error)
-            logging.exception('Extended TPC-DS %s SQL failed: %s', self.engine, sql)
+            logging.exception('IVM-DS %s SQL failed: %s', self.engine, sql)
             raise
         finally:
             record['duration_s'] = time.monotonic() - start
@@ -212,7 +212,7 @@ class Connection:
             )
         for label, sql in diagnostics.items():
             try:
-                logging.error('Extended TPC-DS %s %s after failure: %s', self.engine, label, self.execute(sql))
+                logging.error('IVM-DS %s %s after failure: %s', self.engine, label, self.execute(sql))
             except Exception:
                 logging.exception('Could not inspect workload %s', label)
 

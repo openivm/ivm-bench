@@ -1,4 +1,4 @@
-"""Extended TPC-DS engine batches over the shared immutable mutation plan.
+"""IVM-DS engine batches over the shared immutable mutation plan.
 
 Both engines use the same DuckDB CLI build and keep sources and models in DuckLake,
 set up as TPC-DI sets it up. OpenIVM
@@ -225,7 +225,7 @@ def engine_module(engine):
 
 def context(engine, manifest_path=None, work_dir=None, binary=None, options=None):
     if engine not in ("duckdb", "duckdb-openivm") and engine_module(engine) is None:
-        raise ValueError("unsupported Extended TPC-DS engine")
+        raise ValueError("unsupported IVM-DS engine")
     options = options or json.loads(os.environ["EXTENDED_TPCDS_OPTIONS"])
     manifest_path = Path(manifest_path or (Path("/data/raw/extended-tpcds") / os.environ["EXTENDED_TPCDS_CACHE_KEY"] / "plan/manifest.json"))
     manifest = json.loads(manifest_path.read_text())

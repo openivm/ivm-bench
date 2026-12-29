@@ -1,4 +1,4 @@
-"""Extended TPC-DS HTTP and CLI execution contract."""
+"""IVM-DS HTTP and CLI execution contract."""
 
 import json
 import os

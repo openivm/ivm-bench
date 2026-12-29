@@ -1143,7 +1143,7 @@ class EngineRunner:
             self._start_cpu_measurement(batch_num)
             response = requests.post(f"{self._dbt_url}/workloads/extended-tpcds/{name}/batch/{batch_num}", timeout=86400)
             if response.status_code != 200:
-                raise RuntimeError(f"{name} Extended TPC-DS batch {batch_num}: {response.json()}")
+                raise RuntimeError(f"{name} IVM-DS batch {batch_num}: {response.json()}")
             data = response.json()
             batch.duration_s = data["duration_s"]
             self._finish_cpu_measurement(batch_num)
@@ -1197,9 +1197,9 @@ class EngineRunner:
                 with open(path,'w') as handle:
                     json.dump(artifact,handle,indent=2)
                 if details.get("status") != "passed":
-                    raise OpenIvmValidationError(f"{name} Extended TPC-DS batch {batch_num} validation failed: {details}")
+                    raise OpenIvmValidationError(f"{name} IVM-DS batch {batch_num} validation failed: {details}")
             batch.status = "completed"
-            self._emit(f"[{name}] Extended TPC-DS batch {batch_num}: {data['classification_counts']}")
+            self._emit(f"[{name}] IVM-DS batch {batch_num}: {data['classification_counts']}")
         except Exception as error:
             batch.status = "failed"
             batch.error = str(error)

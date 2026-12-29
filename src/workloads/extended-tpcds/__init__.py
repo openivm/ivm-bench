@@ -1,1 +1,1 @@
-"""Extended TPC-DS source preparation, SQL and replay contract."""
+"""IVM-DS source preparation, SQL and replay contract."""

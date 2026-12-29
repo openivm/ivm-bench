@@ -1,4 +1,4 @@
-"""Batch execution for the Extended TPC-DS OAT workload."""
+"""Batch execution for the IVM-DS OAT workload."""
 import logging
 from flask import Blueprint, Flask, jsonify
 from handlers.base import BaseHandler
@@ -13,7 +13,7 @@ def run(engine, batch_num):
             result = run_batch(engine, batch_num, validate_results=False)
         return jsonify(result), 200 if result["status"] == "completed" else 422
     except Exception as error:
-        logging.exception("Extended TPC-DS batch failed")
+        logging.exception("IVM-DS batch failed")
         return jsonify({"status":"failed", "error":str(error)}), 500
 
 @bp.route("/workloads/extended-tpcds/<engine>/validate/<int:batch_num>", methods=["POST"])
@@ -24,7 +24,7 @@ def validate(engine, batch_num):
             result = validate_batch(engine, batch_num)
         return jsonify(result), 200 if result["status"] == "passed" else 422
     except Exception as error:
-        logging.exception("Extended TPC-DS validation failed")
+        logging.exception("IVM-DS validation failed")
         return jsonify({"status":"failed", "error":str(error)}), 500
 
 
@@ -45,7 +45,7 @@ def cleanup(engine):
         with _LOCK:
             return jsonify(cleanup_sql(engine, manifest_path, work_dir, options))
     except Exception as error:
-        logging.exception("Extended TPC-DS cleanup failed")
+        logging.exception("IVM-DS cleanup failed")
         return jsonify({"status":"failed", "error":str(error)}), 500
 
 class ExtendedTPCDSHandler(BaseHandler):

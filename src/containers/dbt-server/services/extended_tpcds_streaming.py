@@ -1,4 +1,4 @@
-"""Feldera/DBSP.NET execution over the shared Extended TPC-DS mutation plan.
+"""Feldera/DBSP.NET execution over the shared IVM-DS mutation plan.
 
 Every model is a materialized, observable output. Delta sources keep their identity
 across batches; source mutation and compile spans remain separate from drain time.

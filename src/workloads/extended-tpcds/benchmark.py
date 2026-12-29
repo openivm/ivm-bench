@@ -1,4 +1,4 @@
-"""Replay an Extended TPC-DS mutation plan with DuckDB full recomputation.
+"""Replay an IVM-DS mutation plan with DuckDB full recomputation.
 
 The same immutable plan is the input contract for incremental engine adapters.
 Every batch is checked against a fresh replay and full-DAG recomputation.

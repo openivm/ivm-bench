@@ -245,7 +245,7 @@ class ExtendedTPCDSOptions:
         if self.mode == "days":
             raise ValueError("IVM-DS days mode was removed; use insertion")
         if self.mode not in ("insertion", "updates", "deletes", "repeated_insertions", "mixed"):
-            raise ValueError("unknown Extended TPC-DS mode")
+            raise ValueError("unknown IVM-DS mode")
         if any(type(value) is not int or value < 1 for value in (self.history_months, self.batches)):
             raise ValueError("history and batches must be positive integers")
         if type(self.seed) is not int:
@@ -350,9 +350,9 @@ class BenchmarkConfig:
             raise ValueError("scale factor must be positive; TPC-DI requires an integer")
         self.scale_factor = int(sf) if sf.is_integer() else sf
         if self.workload == "extended-tpcds" and set(self.engines) - ENGINE_PORTS.keys():
-            raise ValueError("Extended TPC-DS supports registered benchmark engines only")
+            raise ValueError("IVM-DS supports registered benchmark engines only")
         if self.workload == "extended-tpcds" and (self.repeated_refresh or self.refresh_rates or self.refresh_horizon != 2):
-            raise ValueError("Extended TPC-DS uses its own mutation schedule; repeated_refresh is TPC-DI only")
+            raise ValueError("IVM-DS uses its own mutation schedule; repeated_refresh is TPC-DI only")
 
         if self.workload == "extended-tpcds":
             try:

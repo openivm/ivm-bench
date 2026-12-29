@@ -58,7 +58,7 @@ def load_config() -> BenchmarkConfig:
 
     # An OAT file owns workload, scale and batch settings. Validate its first
     # experiment before constructing a TPC-DI bootstrap configuration; otherwise
-    # a fractional Extended TPC-DS scale fails before the sweep can even start.
+    # a fractional IVM-DS scale fails before the sweep can even start.
     experiments_file = os.environ.get("BENCHMARK_EXPERIMENTS_FILE")
     if experiments_file:
         from models.experiments import parse_experiments_json

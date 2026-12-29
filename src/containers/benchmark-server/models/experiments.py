@@ -349,7 +349,7 @@ class ExperimentInputs:
                                   **{key:value for key,value in vars(self).items() if key.startswith("batch_")})
         self.scale_factor = checked.scale_factor
         if self.workload == "extended-tpcds" and self.feature_flags.compiler_bench:
-            raise ValueError("Extended TPC-DS records its own model classification; compiler_bench selects TPC-C")
+            raise ValueError("IVM-DS records its own model classification; compiler_bench selects TPC-C")
 
     # ------------------------------------------------------------------
     # Serialization
