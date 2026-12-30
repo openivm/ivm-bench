@@ -301,11 +301,20 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                  patch.object(fabric, 'resolve_cache_lakehouse', return_value='cache'), \
                  patch.object(fabric, '_azcopy'), \
                  patch.object(fabric, 'onelake_abfss', side_effect=lambda path, lakehouse_id=None: 'abfss://'+(lakehouse_id or 'compute')+'/'+path), \
+                 patch.object(module, 'DriverSessions') as driver, \
                  patch('dbt.adapters.fabricspark.connections.FabricSparkConnectionManager.open') as open_connection:
-                open_connection.return_value.handle.cursor.return_value.description = None
+                handle = open_connection.return_value.handle
+                handle.cursor.return_value.description = None
+                # The driver program is compiled before the session runs any SQL.
+                driver.side_effect = lambda *_: handle.cursor.assert_not_called()
+                module.Connection(engine, Path('/plan'), {'plan_id':'p'}, {'validation_timeout_s':9}, validation=True)
+                driver.assert_not_called()
+                handle.cursor.reset_mock()
                 c = module.Connection(engine, Path('/plan'), {'plan_id':'p'},
                                       {'statement_timeout_s':123}, initialize=True)
+                driver.assert_called_once_with(handle.handle, 123)
                 provision.assert_called_once_with(openivm='openivm' in engine, enable_schemas=True)
+                self.assertEqual(open_connection.call_args.args[0].credentials.spark_config['conf']['spark.scheduler.mode'], 'FAIR')
                 self.assertEqual(c.catalog, 'compute_lake')
                 self.assertEqual(open_connection.call_args.args[0].credentials.schema, 'dbo')
                 self.assertTrue(c.namespace.startswith('compute_lake.xt_p_'))

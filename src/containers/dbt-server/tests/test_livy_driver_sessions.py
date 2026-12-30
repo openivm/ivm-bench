@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import sys
 import threading
 import unittest
@@ -32,6 +33,8 @@ class FakeLivy:
         self.seen, self.done, self.cancelled, self.codes, self.outputs = set(), {}, [], [], []
         self.faults = lambda method, count: None
         self.calls = {'POST': 0, 'GET': 0}
+        self.batch, self.batches, self.threads = None, set(), []
+        self.functions, self.broken_compiles, self.programs = set(), 0, []
 
     def get_connect_url(self):
         return 'http://livy'
@@ -68,8 +71,24 @@ class FakeLivy:
 
     def statement(self, kind, code):
         if kind == 'spark':
+            self.programs.append(re.match('object (\\w+) ', code)[1])
+            if self.broken_compiles:
+                self.broken_compiles -= 1
+                return {'status': 'error', 'ename': 'Error', 'evalue': 'illegal cyclic reference'}
+            self.functions.add(code.split('"')[-2])
             return {'status': 'ok', 'data': {'text/plain': 'defined object x\n'}}
-        message = json.loads(base64.b64decode(code.split("'")[1]))
+        name, encoded = re.match("SELECT (\\w+)[(]'([^']*)', [0-9]+L[)] AS reply FROM VALUES [(]1[)]$", code).groups()
+        if name not in self.functions:
+            return {'status': 'error', 'ename': 'Error', 'evalue': '[UNRESOLVED_ROUTINE] ' + name}
+        if not encoded:
+            return {'status': 'ok', 'data': {'application/json': {'data': [['[]']]}}}
+        message = json.loads(base64.b64decode(encoded))
+        if message['batch'] not in self.batches:
+            self.batches.add(message['batch'])
+            self.batch, self.done = message['batch'], {}
+            self.threads.append(message['threads'])
+        if message['batch'] != self.batch:
+            return {'status': 'error', 'ename': 'Error', 'evalue': 'a later batch replaced this one'}
         with self.changed:
             for request in message['ack']:
                 self.done.pop(request, None)
@@ -94,7 +113,8 @@ class DriverSessionsTest(unittest.TestCase):
     def open(self, run, threads=8, timeout=60):
         livy = FakeLivy(run)
         self.enterContext(patch.object(sessions.requests, 'Session', return_value=livy))
-        driver = sessions.DriverSessions(livy, threads, timeout)
+        driver = sessions.DriverSessions(livy, timeout)
+        driver.start(threads)
         return livy, driver
 
     def connection(self, run, engine='fabric-openivm-jvm-35', threads=8):
@@ -105,6 +125,7 @@ class DriverSessionsTest(unittest.TestCase):
         connection.engine, connection.schema, connection.catalog = engine, 'xt', 'lake'
         connection.timeout, connection.statements, connection.phase = 60, [], 'maintenance'
         connection.handle = Mock(handle=livy)
+        connection.driver = sessions.DriverSessions(livy, 60)
         connection.start_workers(threads)
         self.addCleanup(connection.close)
         return livy, connection
@@ -205,7 +226,7 @@ class DriverSessionsTest(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         livy, driver = self.open(lambda worker, statement: release.wait(5) and [])
-        livy.faults = lambda method, n: response(400, {'message': 'session is dead'}) if n > 4 else None
+        livy.faults = lambda method, n: response(400, {'message': 'session is dead'}) if n > 5 else None
         for _ in range(2):
             with self.assertLogs(level='ERROR') if not driver.failure else patch.object(sessions.logging, 'debug'), \
                     self.assertRaisesRegex(RuntimeError, 'session is dead'):
@@ -227,7 +248,7 @@ class DriverSessionsTest(unittest.TestCase):
         livy, driver = self.open(lambda worker, statement: [])
         livy.faults = lambda method, n: response(200, {'state': 'available', 'output': {
             'status': 'error', 'ename': 'Error', 'evalue': 'Internal Error:\n  ' + 'scala.Name '*500}}) if method == 'GET' else None
-        with self.assertLogs(level='WARNING'), self.assertRaisesRegex(RuntimeError, 'failed twice: Error: Internal') as caught:
+        with self.assertLogs(level='WARNING'), self.assertRaisesRegex(RuntimeError, 'failed: Error: Internal') as caught:
             driver.worker().execute('INSERT 1')
         self.assertLess(len(str(caught.exception)), 500)
         with self.assertLogs(level='ERROR'):
@@ -242,15 +263,57 @@ class DriverSessionsTest(unittest.TestCase):
                 livy, driver = self.open(lambda worker, statement: release.wait(5) and [], threads)
                 model = threading.Thread(target=driver.worker().execute, args=('INSERT 1',))
                 model.start()
-                while len(livy.codes) < 7:
+                while len(livy.codes) < 9:
                     release.wait(0.01)
                 release.set()
                 model.join()
                 driver.close()
-                self.assertFalse(livy.codes[0].startswith('SELECT'))
-                for code in livy.codes[1:]:
-                    self.assertRegex(code, "^SELECT ivm_ds_[0-9a-f]+[(]'[A-Za-z0-9+/=]+', [0-9]+L[)] AS reply FROM VALUES [(]1[)]$")
-                self.assertEqual([int(code.rsplit(', ', 1)[1].split('L')[0]) for code in livy.codes[2:6]], expected)
+                # Probe, program, probe, start, then the statement's own polls.
+                self.assertEqual([code.startswith('SELECT') for code in livy.codes], [True, False]+[True]*(len(livy.codes)-2))
+                self.assertEqual([int(code.rsplit(', ', 1)[1].split('L')[0]) for code in livy.codes[4:8]], expected)
+
+    def test_batches_and_restarted_clients_share_one_compiled_program(self):
+        ran = []
+        livy, driver = self.open(lambda worker, statement: ran.append((worker, statement)) or [[statement]], threads=8)
+        for batch, threads in enumerate((8, 3, 8)):
+            if batch:
+                # A new client knows nothing about the one before.
+                driver = sessions.DriverSessions(livy, 60)
+                driver.start(threads)
+            worker = driver.worker()
+            worker.execute(f'REFRESH {batch}')
+            self.assertEqual(worker.fetchall(), [[f'REFRESH {batch}']])
+            driver.close()
+        self.assertEqual(len(livy.programs), 1)
+        self.assertEqual(livy.threads, [8, 3, 8])
+        self.assertEqual(len({worker for worker, _ in ran}), 3)
+        another, driver = self.open(lambda worker, statement: [])
+        driver.close()
+        self.assertEqual(len(another.programs), 1)
+
+    def test_client_of_a_replaced_batch_fails(self):
+        livy, old = self.open(lambda worker, statement: [])
+        new = sessions.DriverSessions(livy, 60)
+        new.start(8)
+        with self.assertLogs(), self.assertRaisesRegex(RuntimeError, 'later batch replaced'):
+            old.worker().execute('REFRESH')
+        with self.assertLogs(level='ERROR'):
+            old.close()
+        new.worker().execute('REFRESH')
+        new.close()
+
+    def test_failed_compile_is_tried_once_more_under_another_name(self):
+        for broken in (1, 2):
+            with self.subTest(broken=broken):
+                livy = FakeLivy(lambda worker, statement: [])
+                livy.broken_compiles = broken
+                with patch.object(sessions.requests, 'Session', return_value=livy), self.assertLogs(level='ERROR'):
+                    if broken == 1:
+                        sessions.DriverSessions(livy, 60)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'illegal cyclic reference'):
+                            sessions.DriverSessions(livy, 60)
+                self.assertEqual(len(set(livy.programs)), 2)
 
     def test_large_sql_arrives_unchanged(self):
         statement = "SELECT 'é" + 'x'*150000 + "'"
