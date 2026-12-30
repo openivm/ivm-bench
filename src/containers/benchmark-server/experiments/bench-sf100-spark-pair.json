@@ -40,7 +40,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100, production-calibrated, insertion, one daily refresh, spark pair, validation OFF, profiling OFF"
+      "label": "IVM-DS SF100, production-calibrated, insertion, one daily refresh, spark pair, openivm-spark PR 658 25f77fd4, validation OFF, profiling OFF"
     }
   ]
 }
