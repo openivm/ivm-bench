@@ -264,7 +264,8 @@
     "out_of_window_history_days": 730,
     "populations_sf100": {
       "accounts": 48649326,
-      "households": 18415149,
+      "tenants": 18415149,
+      "households": 5230243,
       "owner_accounts": 99,
       "customers": 1616373,
       "live_customers": 1610431,
@@ -291,9 +292,17 @@
       "price_catalog": 1444,
       "meters": 29
     },
+    "shared_households": {
+      "description": "Accounts per customer ID in the August 2026 profile: ID -1 holds 10,493,487 and ID 0 1,722,729 of 18,832,802 accounts; 5,752,000 accounts have no household name. December measured only the number of customer IDs (5,230,243).",
+      "unmanaged_account_share": 0.5572,
+      "zero_account_share": 0.0915,
+      "unmanaged_named_share": 0.5689,
+      "zero_named_share": 0.287
+    },
     "benchmark_minimums": {
       "accounts": 24,
-      "households": 10,
+      "tenants": 10,
+      "households": 6,
       "owner_accounts": 4,
       "customers": 40,
       "containers": 3,

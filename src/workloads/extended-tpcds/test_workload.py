@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date
 from pathlib import Path
 
@@ -365,6 +366,19 @@ class WorkloadTests(unittest.TestCase):
                     connection.execute("INSERT INTO ext_engagement_observation_events VALUES (?,TIMESTAMP '2002-12-31 23:59:59',?,?,?,'r00','200212',TIMESTAMP '2002-12-31 23:59:59')", [str(units), path, parent, str(units)])
                 pipeline.build(connection, ["int_engagement_observation_latest"])
                 self.assertEqual(connection.execute("SELECT engagement_reported_units FROM int_engagement_observation_latest WHERE engagement_path=?", [path]).fetchone()[0], 9)
+
+    def test_most_accounts_share_the_unmanaged_household(self):
+        targets = json.loads((Path(__file__).parent / "profiles.json").read_text())["generation"]
+        minimums = {**targets["benchmark_minimums"], "accounts": 20000, "tenants": 7570, "households": 2150}
+        with fixture() as connection, unittest.mock.patch.object(generate, "targets", return_value={**targets, "benchmark_minimums": minimums}):
+            configuration = generate.prepare(connection, "base", report_date=date(2002, 12, 31))
+            total, unmanaged, zero, tenants, households = connection.execute("""SELECT count(*), count(*) FILTER (WHERE household_id = -1),
+                count(*) FILTER (WHERE household_id = 0), count(DISTINCT _tenant), count(DISTINCT household_id) FROM xt_accounts""").fetchone()
+            shared = targets["shared_households"]
+            self.assertAlmostEqual(unmanaged / total, shared["unmanaged_account_share"], delta=0.02)
+            self.assertAlmostEqual(zero / total, shared["zero_account_share"], delta=0.02)
+            self.assertEqual((tenants, households), (configuration["tenants"], configuration["households"] + 2))
+            self.assertEqual(connection.execute("SELECT count(*) FROM (SELECT _tenant FROM xt_accounts GROUP BY 1 HAVING count(DISTINCT household_id) > 1)").fetchone()[0], 0)
 
     def test_hot_cold_cohorts_split_households_and_build_valid_models(self):
         with fixture() as connection:

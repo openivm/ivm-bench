@@ -279,8 +279,16 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     connection.executemany(f"INSERT INTO xt_population VALUES ({', '.join('?' for _ in columns)})",
                            [[region[name] for name in columns] for region in regions])
     accounts = max(settings["benchmark_minimums"]["accounts"], round(reference["accounts"] * scale))
-    households = min(accounts, max(settings["benchmark_minimums"]["households"], round(reference["households"] * scale)))
+    tenants = min(accounts, max(settings["benchmark_minimums"]["tenants"], round(reference["tenants"] * scale)))
     owners = regions[0]["owner_accounts"]
+    # A tenant's accounts belong to one household. Most tenants are unmanaged and share
+    # household -1, some have household 0, and the rest are spread evenly over the numbered
+    # households. The tenants of the engagement owners come first and have a household each.
+    owner_tenants = 1 + ((owners - 1) * tenants) // accounts
+    shared = settings["shared_households"]
+    managed = max(1, round((tenants - owner_tenants) * (1 - shared["unmanaged_account_share"] - shared["zero_account_share"])))
+    numbered = f"(t - {owner_tenants}) * {managed}::HUGEINT // {max(1, tenants - owner_tenants)}"
+    households = min(owner_tenants + managed, max(settings["benchmark_minimums"]["households"], round(reference["households"] * scale)))
     # Skew changes only how customers draw owners. Containers, the orphan
     # account and every other population are the same in both modes.
     orphan = owners
@@ -306,11 +314,15 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
 
     # Accounts are global; each region's owners are a subset of them -------
     execute(f"""CREATE TABLE xt_accounts AS
+        WITH a AS (SELECT a, 1 + ((a - 1) * {tenants}) // {accounts} AS t FROM range(1, {accounts} + 1) r(a)),
+        h AS (SELECT a, t, CASE WHEN t <= {owner_tenants} THEN t
+                WHEN {numbered} > {numbered.replace("(t - ", "(t - 1 - ")} THEN 1 + ({owner_tenants} + {numbered} - 1) % {households}
+                WHEN {u("t", "unmanaged")} < {shared["unmanaged_account_share"] / (shared["unmanaged_account_share"] + shared["zero_account_share"])} THEN -1
+                ELSE 0 END::BIGINT AS household_id FROM a)
         SELECT a AS _account_number,
                'account:' || lower(v.customer_id) || ':' || ((a - 1) // {vocab_customers})::VARCHAR AS account_id,
-               1 + ((a - 1) * {households}) // {accounts} AS household_id,
-               CASE WHEN (1 + ((a - 1) * {households}) // {accounts}) % 2 = 0 THEN 'hot' ELSE 'cold' END AS household_cohort
-        FROM range(1, {accounts} + 1) t(a) JOIN xt_vocab_customer v ON v.n = (a - 1) % {vocab_customers} + 1""")
+               t AS _tenant, household_id, CASE WHEN household_id % 2 = 0 THEN 'hot' ELSE 'cold' END AS household_cohort
+        FROM h JOIN xt_vocab_customer v ON v.n = (a - 1) % {vocab_customers} + 1""")
     execute(f"""CREATE TABLE xt_owners AS
         SELECT p.region_number, k AS owner_rank,
                CASE WHEN p.region_number = 0 THEN k ELSE (p.region_number * 7919 + k * 104729) % {accounts} + 1 END AS _account_number
@@ -503,11 +515,14 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
     for value, weight in OFFERS:
         running += weight / offer_total
         offer_bounds.append((running, quote(value)))
-    managed = f"{attribute('managed')} >= 0.5591"
-    named = lambda prefix, count: f"CASE WHEN {managed} THEN {quote(prefix)} || (1 + floor({attribute(prefix)} * {count}))::INT ELSE 'Unmanaged' END"
+    # Unmanaged accounts have one household name or only a tenant-level cloud name.
+    unnamed = (f"CASE WHEN h.household_id = -1 THEN {attribute('named')} >= {shared['unmanaged_named_share']} "
+               f"WHEN h.household_id = 0 THEN {attribute('named')} >= {shared['zero_named_share']} ELSE FALSE END")
+    household_name = f"CASE WHEN h.household_id = -1 THEN 'Unmanaged Household' ELSE 'Household ' || h.household_id END"
+    named = lambda prefix, count: f"CASE WHEN h.household_id <> -1 THEN {quote(prefix)} || (1 + floor({attribute(prefix)} * {count}))::INT ELSE 'Unmanaged' END"
     source("ext_account_profile", f"""
         SELECT {row_identity(5, 'h._account_number', 'h._version')} AS _row_identity, 'a' AS row_key, h.account_id,
-               'household:' || h.household_id AS loyalty_household_id, h.household_id,
+               'household:' || h._tenant AS loyalty_household_id, h.household_id,
                h.effective_start, h.effective_start AS ingestion_time,
                {choose(attribute('offer'), offer_bounds)} AS offer_type,
                CASE WHEN h._account_number % greatest(1, {accounts} // {max(1, round(6 * scale))}) = 7 THEN 'Modern'
@@ -517,16 +532,16 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
                {named('Area', 6)} AS region_group, {named('Sales', 22)} AS sales_area, {named('Country', 189)} AS country_name,
                {named('Category', 16)} AS household_category, {named('Segment', 25)} AS household_segment,
                {named('Subcategory', 234)} AS household_subcategory, {named('Vertical', 46)} AS household_vertical,
-               CASE WHEN {attribute('enrolled')} < 0.6029 THEN 'E' || h.household_id END AS membership_number,
-               CASE WHEN {attribute('enrolled')} < 0.6029 THEN 'Enrollment ' || h.household_id END AS membership_name,
+               CASE WHEN {attribute('enrolled')} < 0.6029 THEN 'E' || (h._tenant + 2) // 3 END AS membership_number,
+               CASE WHEN {attribute('enrolled')} < 0.6029 THEN 'Enrollment ' || h._tenant END AS membership_name,
                {attribute('priority')} < 0.03585 AS is_priority,
-               CASE WHEN {attribute('named')} < 0.6946 THEN 'Household ' || h.household_id END AS household_name_translated,
-               CASE WHEN {attribute('named')} < 0.6946 THEN 'Household ' || h.household_id END AS household_name_raw,
-               CASE WHEN {attribute('named')} < 0.6906 THEN 'Cloud ' || h.household_id END AS household_name_secondary,
-               'Household ' || h.household_id AS household_name, h.is_current, h.load_time
+               CASE WHEN NOT ({unnamed}) THEN {household_name} END AS household_name_translated,
+               CASE WHEN NOT ({unnamed}) THEN {household_name} END AS household_name_raw,
+               CASE WHEN {attribute('cloud')} < 0.6906 THEN 'Cloud ' || h._tenant END AS household_name_secondary,
+               CASE WHEN h.household_id > 0 THEN 'Household ' || h.household_id ELSE 'Account Group ' || (h._tenant % {max(1, tenants // 20)}) END AS household_name, h.is_current, h.load_time
         FROM ({history(account_entities, '_account_number', 'account', 'accounts')}) h""")
     source("ext_account_household", f"""SELECT {row_identity(5, '_account_number')} AS _row_identity, 'a' AS row_key, account_id,
-        'household:' || household_id AS loyalty_household_id FROM xt_accounts WHERE _account_number <> {orphan}""")
+        'household:' || _tenant AS loyalty_household_id FROM xt_accounts WHERE _account_number <> {orphan}""")
 
     source("ext_calendar", f"""SELECT {row_identity(1, "d_date_sk")} AS _row_identity, d_date_sk::VARCHAR AS row_key, strftime(d_date,'%Y%m%d') AS dim_date_id,
         d_date AS date, year(d_date) AS year, month(d_date) AS month, day(d_date) AS day,
@@ -731,7 +746,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
                                                   "namespaces": {name: number for number, name in enumerate(schema, 1)}},
                      "base_signature": base_signature,
                      "seed": seed, "report_date": str(report_date), "history_months": history_months,
-                     "accounts": accounts, "households": households,
+                     "accounts": accounts, "tenants": tenants, "households": households,
                      "orphan_account_rank": orphan,
                      "populations": [{key: region[key] for key in ("region", "owner_accounts", "customers", "containers",
                                                                    "engagements", "live_engagements", "rel_purchase", "billed")}

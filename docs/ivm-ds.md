@@ -175,6 +175,23 @@ relationships and 12,966 are billed at SF100. Production marks only a few thousa
 of these engagements as live, so the benchmark uses the latest-known keys. All draws
 are MD5-seeded, so the dataset is identical across DuckDB versions and input order.
 
+**Households.** Several tenants (`loyalty_household_id`) belong to one household
+(`household_id`), and most accounts share one of two IDs, as in production:
+
+| Accounts at SF100 | Target | Source |
+| --- | ---: | --- |
+| household -1, unmanaged | 55.72% | August 2026 profile |
+| household 0 | 9.15% | August 2026 profile |
+| other households | 5,230,243 IDs | December 2026; an upper bound, because production's customer list also reads other sources |
+| tenants | 18,415,149 IDs | December 2026 |
+
+The numbered households have about equal sizes; their distribution was not measured.
+Every accepted account change to an unmanaged account therefore touches the window
+partition that holds more than half of the account table. Each account that owns
+engagements keeps a numbered household; the share of unmanaged owners was not measured.
+Earlier generator versions gave every tenant its own household (18.4 million) and never
+produced -1. Name and membership null rates and distinct counts follow the same profile.
+
 **Billing.** A billed engagement has 80 usage events on average, very unevenly
 distributed: the calibration curve has a median of 6, a 99th percentile of 2,906
 and a maximum of 8,620. Each usage event has 1.30 receipts.
@@ -743,6 +760,12 @@ that a cutoff closes, so a small batch may not advance it.
 **Wide union.** `int_customer_universe` collects customer paths from 14 models and a
 constant sentinel in a 15-way `UNION ALL` under `DISTINCT`, the shape of production's
 customer list. It is an added output that no other model reads.
+
+**Other deviations from the production SQL.** Nine staging models rank the versions of a
+key, because sources are append-only and several versions can be marked current.
+`int_hist_report_window_dates` uses an equality join with the result of production's cross
+join. `fact_engagement_status_evaluated_daily_hist_12m` adds a running aggregate. All
+other models have the operator counts of the reference revision.
 
 ## Retail entities and ownership
 
