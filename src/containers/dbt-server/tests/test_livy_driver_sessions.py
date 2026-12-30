@@ -2,7 +2,6 @@
 import base64
 import json
 import os
-import re
 import sys
 import threading
 import unittest
@@ -46,9 +45,9 @@ class FakeLivy:
     def request(self, method, url, headers, timeout, json=None):
         assert headers == self.get_headers()
         if method == 'POST':
-            assert url == 'http://livy/sessions/42/statements' and json['kind'] == 'spark'
+            assert url == 'http://livy/sessions/42/statements' and json['kind'] in ('spark', 'sql')
             self.codes.append(json['code'])
-            self.outputs.append(self.statement(json['code']))
+            self.outputs.append(self.statement(json['kind'], json['code']))
             answer = response(200, {'id': len(self.outputs)-1, 'state': 'waiting'})
         else:
             answer = response(200, {'state': 'available', 'output': self.outputs[int(url.rsplit('/', 1)[1])]})
@@ -67,25 +66,25 @@ class FakeLivy:
             self.done.setdefault(request, {'id': request, 'seconds': 0.5, **result})
             self.changed.notify_all()
 
-    def statement(self, code):
-        last = code.splitlines()[-1]
-        if '.dispatch(' in last:
-            message = json.loads(base64.b64decode(''.join(re.findall('"([^"]*)"', last))))
-            with self.changed:
-                for request in message['ack']:
-                    self.done.pop(request, None)
-            for request, worker, statement in message['submit']:
-                if request not in self.seen:
-                    self.seen.add(request)
-                    threading.Thread(target=self.finish, args=(request, worker, statement), daemon=True).start()
-            with self.changed:
-                for request in message['cancel']:
-                    self.cancelled.append(request)
-                    self.done.setdefault(request, {'id': request, 'seconds': 0, 'error': 'cancelled'})
-                self.changed.wait_for(lambda: self.done, 0.02)
+    def statement(self, kind, code):
+        if kind == 'spark':
+            return {'status': 'ok', 'data': {'text/plain': 'defined object x\n'}}
+        message = json.loads(base64.b64decode(code.split("'")[1]))
         with self.changed:
-            text = base64.b64encode(json.dumps(list(self.done.values())).encode()).decode()
-        return {'status': 'ok', 'data': {'text/plain': f'defined object x\n__IVM_DS__{text}__\n'}}
+            for request in message['ack']:
+                self.done.pop(request, None)
+        for request, worker, statement in message['submit']:
+            if request not in self.seen:
+                self.seen.add(request)
+                threading.Thread(target=self.finish, args=(request, worker, statement), daemon=True).start()
+        with self.changed:
+            for request in message['cancel']:
+                self.cancelled.append(request)
+                self.done.setdefault(request, {'id': request, 'seconds': 0, 'error': 'cancelled'})
+            self.stopped = message['stop']
+            self.changed.wait_for(lambda: self.done, 0.02)
+            reply = json.dumps(list(self.done.values()))
+        return {'status': 'ok', 'data': {'application/json': {'data': [[reply]]}}}
 
 
 class DriverSessionsTest(unittest.TestCase):
@@ -181,17 +180,20 @@ class DriverSessionsTest(unittest.TestCase):
         self.assertFalse([s for s in build if 'standIns' in s])
 
     def test_lost_statements_are_sent_again_but_sql_runs_once(self):
+        crash = response(200, {'state': 'available', 'output': {
+            'status': 'error', 'ename': 'Error', 'evalue': 'Internal Error: assertion failed'}})
         faults = {'refused': lambda method, n: response(503) if method == 'POST' and n % 2 else None,
                   'throttled': lambda method, n: response(429) if n % 2 else None,
                   'answer lost': lambda method, n: requests.ConnectionError('reset') if n % 2 else None,
-                  'result lost': lambda method, n: response(404) if method == 'GET' and n % 7 else None}
+                  'result lost': lambda method, n: response(404) if method == 'GET' and n % 7 else None,
+                  'compiler crash': lambda method, n: crash if method == 'GET' and n % 2 else None}
         for name, fault in faults.items():
             with self.subTest(name):
                 ran = []
                 livy, driver = self.open(lambda worker, statement: ran.append(statement) or [[len(statement)]])
                 livy.faults = fault
                 worker = driver.worker()
-                with self.assertLogs(level='WARNING') if name == 'result lost' else patch.object(sessions.logging, 'debug'):
+                with self.assertLogs(level='WARNING') if name in ('result lost', 'compiler crash') else patch.object(sessions.logging, 'debug'):
                     for statement in ('INSERT 1', 'INSERT 22'):
                         worker.execute(statement)
                         self.assertEqual(worker.fetchall(), [[len(statement)]])
@@ -203,7 +205,7 @@ class DriverSessionsTest(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         livy, driver = self.open(lambda worker, statement: release.wait(5) and [])
-        livy.faults = lambda method, n: response(400, {'message': 'session is dead'}) if n > 2 else None
+        livy.faults = lambda method, n: response(400, {'message': 'session is dead'}) if n > 4 else None
         for _ in range(2):
             with self.assertLogs(level='ERROR') if not driver.failure else patch.object(sessions.logging, 'debug'), \
                     self.assertRaisesRegex(RuntimeError, 'session is dead'):
@@ -219,16 +221,44 @@ class DriverSessionsTest(unittest.TestCase):
             driver.worker().execute('REFRESH')
         self.assertEqual(livy.cancelled, list(livy.seen))
         driver.close()
-        self.assertTrue(livy.codes[-1].endswith('.shutdown()'))
+        self.assertTrue(livy.stopped)
 
-    def test_large_sql_is_split_below_the_jvm_constant_limit(self):
+    def test_repeated_control_failure_reports_a_short_message(self):
+        livy, driver = self.open(lambda worker, statement: [])
+        livy.faults = lambda method, n: response(200, {'state': 'available', 'output': {
+            'status': 'error', 'ename': 'Error', 'evalue': 'Internal Error:\n  ' + 'scala.Name '*500}}) if method == 'GET' else None
+        with self.assertLogs(level='WARNING'), self.assertRaisesRegex(RuntimeError, 'failed twice: Error: Internal') as caught:
+            driver.worker().execute('INSERT 1')
+        self.assertLess(len(str(caught.exception)), 500)
+        with self.assertLogs(level='ERROR'):
+            driver.close()
+
+    def test_only_the_program_is_scala_and_waits_fit_the_idle_workers(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        for threads, expected in ((8, [250, 1000, 4000, 4000]), (1, [4000]*4)):
+            with self.subTest(threads=threads):
+                release.clear()
+                livy, driver = self.open(lambda worker, statement: release.wait(5) and [], threads)
+                model = threading.Thread(target=driver.worker().execute, args=('INSERT 1',))
+                model.start()
+                while len(livy.codes) < 7:
+                    release.wait(0.01)
+                release.set()
+                model.join()
+                driver.close()
+                self.assertFalse(livy.codes[0].startswith('SELECT'))
+                for code in livy.codes[1:]:
+                    self.assertRegex(code, "^SELECT ivm_ds_[0-9a-f]+[(]'[A-Za-z0-9+/=]+', [0-9]+L[)] AS reply FROM VALUES [(]1[)]$")
+                self.assertEqual([int(code.rsplit(', ', 1)[1].split('L')[0]) for code in livy.codes[2:6]], expected)
+
+    def test_large_sql_arrives_unchanged(self):
         statement = "SELECT 'é" + 'x'*150000 + "'"
         ran = []
         livy, driver = self.open(lambda worker, received: ran.append(received) or [])
         driver.worker().execute(statement)
         driver.close()
         self.assertEqual(ran, [statement])
-        self.assertLess(max(len(text) for code in livy.codes for text in re.findall('"([^"]*)"', code)), 65535)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,10 @@ small Scala program in the driver owns the threads and one ``spark.newSession()`
 per worker. One Python thread sends new SQL to it and collects finished results
 in short Livy statements.
 
+The program is compiled once and registers a temporary SQL function. Control
+statements call that function in SQL: every further Scala statement would add
+a line to the interpreter, whose compiler fails after a few hundred of them.
+
 Livy can lose a statement or its result. The program runs an identifier once and
 keeps a result until it is acknowledged, so a control statement can always be
 sent again without running any SQL twice.
@@ -14,7 +18,6 @@ sent again without running any SQL twice.
 import base64
 import json
 import logging
-import re
 import threading
 import time
 from concurrent.futures import Future
@@ -23,24 +26,28 @@ from uuid import uuid4
 
 import requests
 
-# Longest time one control statement waits in the driver for a result. SQL
-# queued meanwhile goes out with the next one.
-WAIT_MS = 1000
+# Seconds between HTTP calls, at most 200 a minute.
+CALL_INTERVAL_S = 0.3
 # Workers queue their next SQL just after they receive a result.
 QUEUE_PAUSE_S = 0.1
+# Time one control statement waits in the driver for a result. SQL queued
+# meanwhile goes out with the next one. Only an idle worker can queue SQL, and
+# does so shortly after a result: the wait is long while all are busy and grows
+# otherwise. A result that finishes between two statements is noticed late, and
+# each takes one of the about 1000 SQL executions that Spark's history keeps.
+MIN_WAIT_MS, MAX_WAIT_MS = 250, 4000
 OUTAGE_S = 600
 # Polls that may miss a statement before it is sent again.
 MISSING_POLLS = 6
-# A JVM string constant holds at most 65535 bytes.
-LITERAL_CHUNK = 60000
-REPLY = re.compile('__IVM_DS__([A-Za-z0-9+/=]*)__')
 
 # Scala 2.12 and 2.13. Livy feeds a statement to the interpreter line by line,
 # so only the last line of the object may complete it.
 PROGRAM = r'''object __NAME__ {
   import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-  import java.util.concurrent.{ConcurrentHashMap, Executors, Future, ThreadFactory}
+  import java.util.concurrent.{ConcurrentHashMap, Executors, Future, ThreadFactory, ThreadPoolExecutor}
   import org.apache.spark.sql.SparkSession
+  import org.apache.spark.sql.api.java.UDF2
+  import org.apache.spark.sql.types.StringType
 
   private val root: SparkSession = spark
   private val json = new ObjectMapper()
@@ -102,12 +109,7 @@ PROGRAM = r'''object __NAME__ {
     finish(id, "error", "cancelled", 0)
   }
 
-  private def reply(): Unit = done.synchronized {
-    val text = "[" + String.join(",", done.values) + "]"
-    println("__IVM_DS__" + java.util.Base64.getEncoder.encodeToString(text.getBytes("UTF-8")) + "__")
-  }
-
-  def dispatch(encoded: String, waitMs: Long): Unit = {
+  private def dispatch(encoded: String, waitMs: Long): String = {
     val message = json.readTree(java.util.Base64.getDecoder.decode(encoded))
     message.get("ack").forEach((id: JsonNode) => done.synchronized { done.remove(id.asText); () })
     message.get("submit").forEach { (item: JsonNode) =>
@@ -117,15 +119,29 @@ PROGRAM = r'''object __NAME__ {
       ()
     }
     message.get("cancel").forEach((id: JsonNode) => cancel(id.asText))
-    done.synchronized { if (done.isEmpty) done.wait(waitMs) }
-    reply()
+    if (message.get("stop").asBoolean) {
+      tasks.forEach((id: String, task: Future[_]) => if (!task.isDone) cancel(id))
+      pool.shutdownNow()
+      sessions.clear()
+    }
+    done.synchronized {
+      if (done.isEmpty) done.wait(waitMs)
+      "[" + String.join(",", done.values) + "]"
+    }
   }
 
-  def shutdown(): Unit = {
-    tasks.forEach((id: String, task: Future[_]) => if (!task.isDone) cancel(id))
-    pool.shutdownNow()
-    sessions.clear()
-    reply()
+  // Over a literal one-row table, Spark's optimizer evaluates a deterministic
+  // function on the driver (ConvertToLocalRelation). Without that table it
+  // would run as a job on an executor.
+  def start(): Unit = {
+    // Threads inherit the class loader and Spark properties of this statement.
+    pool.asInstanceOf[ThreadPoolExecutor].prestartAllCoreThreads()
+    root.udf.register("__NAME__", new UDF2[String, java.lang.Long, String] {
+      override def call(encoded: String, waitMs: java.lang.Long): String = {
+        require(org.apache.spark.TaskContext.get() == null, "control statement left the driver")
+        dispatch(encoded, waitMs)
+      }
+    }, StringType)
   }
 }'''
 
@@ -165,7 +181,7 @@ class Worker:
 class DriverSessions:
     def __init__(self, livy, threads, timeout_s):
         """``livy`` is the adapter's open connection, which keeps owning the session."""
-        self.livy, self.timeout_s = livy, timeout_s
+        self.livy, self.threads, self.timeout_s = livy, threads, timeout_s
         self.url = f'{livy.get_connect_url()}/sessions/{livy.get_session_id()}/statements'
         self.http = requests.Session()
         self.token = 'ivm-ds-' + uuid4().hex[:12]
@@ -173,8 +189,11 @@ class DriverSessions:
         self.changed = threading.Condition()
         self.count, self.waiting, self.outgoing, self.received = 0, {}, [], []
         self.closing, self.failure = False, None
-        self._call(PROGRAM.replace('__NAME__', self.name).replace('__THREADS__', str(threads))
-                   + '\n' + self._dispatch([], [], [], 1))
+        self.next_call = 0.0
+        self._statement('spark', PROGRAM.replace('__NAME__', self.name).replace('__THREADS__', str(threads))
+                        + f'\n{self.name}.start()')
+        # Fails here, before any model runs, if SQL cannot see the function.
+        self._dispatch([], [], [], 1)
         self.thread = threading.Thread(target=self._run, name='livy-driver-sessions', daemon=True)
         self.thread.start()
 
@@ -198,7 +217,7 @@ class DriverSessions:
             return result['rows'], result['seconds']
         if request.cancelled:
             raise TimeoutError(f'Statement cancelled after its {self.timeout_s}s timeout')
-        raise RuntimeError('Error while executing query: ' + result['error'])
+        raise RuntimeError('Error while executing query: ' + result['error'][:2000])
 
     def close(self):
         with self.changed:
@@ -206,14 +225,16 @@ class DriverSessions:
             self.changed.notify_all()
         self.thread.join()
         try:
-            self._call(self.name + '.shutdown()', outage_s=60)
+            self._dispatch([], [], [], 1, stop=True, outage_s=60)
         except Exception:
             # Never replaces the outcome of the batch.
             logging.exception('Could not stop the Spark driver sessions')
 
     def _run(self):
+        wait_ms = MIN_WAIT_MS
         try:
             while True:
+                self._pace()
                 with self.changed:
                     while not self.waiting and not self.closing:
                         self.changed.wait()
@@ -222,9 +243,14 @@ class DriverSessions:
                     expired = [r for r in self.waiting.values() if not r.cancelled and time.monotonic() > r.deadline]
                     for request in expired:
                         request.cancelled = True
-                    code = self._dispatch(self.outgoing, expired, self.received, WAIT_MS)
+                    outgoing, received = self.outgoing, self.received
                     self.outgoing, self.received = [], []
-                results = self._call(code)
+                    if len(self.waiting) >= self.threads:
+                        wait_ms = MAX_WAIT_MS
+                    elif outgoing:
+                        wait_ms = MIN_WAIT_MS
+                results = self._dispatch(outgoing, expired, received, wait_ms)
+                wait_ms = MIN_WAIT_MS if results else min(wait_ms * 4, MAX_WAIT_MS)
                 with self.changed:
                     for result in results:
                         self.received.append(result['id'])
@@ -241,33 +267,36 @@ class DriverSessions:
                     request.future.set_result({'error': f'outcome unknown, lost the Spark driver sessions: {error}'})
                 self.waiting.clear()
 
-    def _dispatch(self, submit, cancel, ack, wait_ms):
-        message = {'submit': [[r.id, r.worker, r.sql] for r in submit], 'cancel': [r.id for r in cancel], 'ack': ack}
+    def _dispatch(self, submit, cancel, ack, wait_ms, stop=False, outage_s=OUTAGE_S):
+        """Exchange one message with the driver program; return its unacknowledged results."""
+        message = {'submit': [[r.id, r.worker, r.sql] for r in submit], 'cancel': [r.id for r in cancel],
+                   'ack': ack, 'stop': stop}
         text = base64.b64encode(json.dumps(message).encode()).decode()
-        chunks = ', '.join(f'"{text[i:i+LITERAL_CHUNK]}"' for i in range(0, len(text), LITERAL_CHUNK))
-        return f'{self.name}.dispatch(Seq({chunks}).mkString, {wait_ms}L)'
+        data = self._statement('sql', f"SELECT {self.name}('{text}', {wait_ms}L) AS reply FROM VALUES (1)", outage_s)
+        return json.loads(data['application/json']['data'][0][0])
 
-    def _call(self, code, outage_s=OUTAGE_S):
-        """Run one repeatable control statement and return the results it printed."""
+    def _statement(self, kind, code, outage_s=OUTAGE_S):
+        """Run one repeatable control statement and return its output data."""
         deadline = time.monotonic() + outage_s
+        failed = False
         while True:
-            statement = self._request('POST', self.url, deadline, json={'code': code, 'kind': 'spark'})
-            url, interval = f'{self.url}/{statement["id"]}', 0.3
+            statement = self._request('POST', self.url, deadline, json={'code': code, 'kind': kind})
+            url, problem = f'{self.url}/{statement["id"]}', 'lost by Livy'
             while (body := self._request('GET', url, deadline)) is not None:
                 state, output = body.get('state'), body.get('output') or {}
                 if state in ('error', 'cancelled', 'cancelling') or output.get('status') == 'error':
-                    raise RuntimeError(f'Spark driver sessions statement {state}: {output.get("ename")}: '
-                                       f'{output.get("evalue")} {"".join(output.get("traceback") or [])[:2000]}')
+                    problem = ' '.join(f'{output.get("ename")}: {output.get("evalue")}'.split())
+                    if failed:
+                        raise RuntimeError('Spark driver control statement failed twice: ' + problem[:300])
+                    failed = True
+                    break
                 # A completed state can precede its output.
                 if state == 'available' and output:
-                    text = str((output.get('data') or {}).get('text/plain'))
-                    found = REPLY.search(text)
-                    if not found:
-                        raise RuntimeError('Spark driver sessions returned no reply: ' + text[-2000:])
-                    return json.loads(base64.b64decode(found[1]))
-                time.sleep(interval)
-                interval = min(interval * 1.5, 1.0)
-            logging.warning('Livy lost a control statement; sending it again')
+                    return output.get('data') or {}
+            logging.warning('Sending a Spark driver control statement again: %s', problem[:2000])
+
+    def _pace(self):
+        time.sleep(max(0.0, self.next_call - time.monotonic()))
 
     def _request(self, method, url, deadline, **options):
         """JSON of one HTTP call, or None when Livy does not know the statement."""
@@ -278,12 +307,14 @@ class DriverSessions:
             attempt += 1
             if time.monotonic() > deadline:
                 raise TimeoutError('Livy did not finish a control statement in time')
+            self._pace()
+            self.next_call = time.monotonic() + CALL_INTERVAL_S
             try:
                 # The adapter refreshes an expiring token here.
                 response = self.http.request(method, url, headers=self.livy.get_headers(), timeout=60, **options)
                 if response.status_code < 400:
                     return response.json()
-                problem = f'HTTP {response.status_code}: {response.text[:500]}'
+                problem = f'HTTP {response.status_code}: {response.text[:300]}'
                 missing = method == 'GET' and response.status_code == 404
                 if missing and attempt >= MISSING_POLLS:
                     return None
