@@ -80,6 +80,10 @@ class PostgresWorkloadTests(unittest.TestCase):
             self.assertEqual(len(queries),96)
             if engine == 'risingwave':
                 self.assertTrue(all('TRY_CAST(' not in sql for sql in queries.values()))
+                # RisingWave has no trim(bigint).
+                self.assertTrue(all('TRIM(FROM ROW_NUMBER(' not in sql and 'TRIM(ROW_NUMBER(' not in sql
+                                    for sql in queries.values()))
+                self.assertIn('TRIM(', queries['stg_price_catalog'])
             else:
                 self.assertIn('TRY_CAST(',queries['stg_calendar'])
             self.assertTrue(all('INTERVAL DAY' not in sql and 'INTERVAL MONTH' not in sql

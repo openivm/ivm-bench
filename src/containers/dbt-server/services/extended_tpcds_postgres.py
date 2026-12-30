@@ -56,7 +56,8 @@ class RisingWavePostgres(NativePostgres):
             if kind is exp.DataType.Type.BOOLEAN:
                 return f"({value} <> 0)"
             columns = {col.name for col in expression.this.find_all(exp.Column)}
-            is_text_number = (
+            # A rank is an integer even when its window orders by text columns.
+            is_text_number = not isinstance(expression.this, exp.Window) and (
                 bool(columns & self.TEXT_NUMERIC_COLUMNS)
                 or isinstance(expression.this, exp.JSONExtractScalar)
             )
