@@ -254,6 +254,10 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
         return (f"exp(ln({median}) + {sigma} * sqrt(-2 * ln(greatest({u(key, salt + 'a')}, 1e-12)))"
                 f" * cos(2 * pi() * {u(key, salt + 'b')}))")
 
+    # DuckDB may run the ASOF joins below as nested loops over every CDF row, whose
+    # cost grows with the square of the scale. The result is the same either way.
+    execute("SET asof_loop_join_threshold = 0")
+
     # Vocabulary and region budgets ---------------------------------------
     execute(f"""CREATE TABLE xt_vocab_customer AS SELECT row_number() OVER (ORDER BY c_customer_sk, customer_id) AS n, customer_id
         FROM (SELECT c_customer_sk, coalesce(c_customer_id, 'unknown-' || c_customer_sk) AS customer_id FROM {base_schema}.customer)""")
