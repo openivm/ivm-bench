@@ -23,7 +23,7 @@ FROM toolchain AS builder
 
 WORKDIR /src
 ARG OPENIVM_REPO=https://github.com/openivm/openivm.git
-ARG OPENIVM_COMMIT=25f0758369c9e7ead1a18e36fad6fa0aa358349f
+ARG OPENIVM_COMMIT=6a43e3e794e43f9569016e656298dfd9d6239d7a
 RUN git clone "${OPENIVM_REPO}" . && \
     git checkout "${OPENIVM_COMMIT}" && \
     git submodule update --init --recursive
@@ -35,15 +35,13 @@ ENV CC=gcc-13 \
     CXX=g++-13 \
     LDFLAGS="-static-libstdc++ -static-libgcc"
 COPY icu_extension_config.cmake /tmp/icu_extension_config.cmake
-# Build ICU as a loadable-only extension. Linking it statically through
-# CORE_EXTENSIONS changes generated loader symbols for every OpenIVM benchmark
-# helper, whose link lines intentionally contain only OpenIVM's normal static
-# dependencies.
+# Build the revision-matched ICU/JSON artifacts copied below. OpenIVM's pinned
+# config owns static registration, including its benchmark helper executables.
 RUN GEN=ninja EXTRA_EXTENSION_CONFIGS=/tmp/icu_extension_config.cmake make -j$(nproc)
 
 FROM debian:bookworm-slim
 
-ARG OPENIVM_COMMIT=25f0758369c9e7ead1a18e36fad6fa0aa358349f
+ARG OPENIVM_COMMIT=6a43e3e794e43f9569016e656298dfd9d6239d7a
 LABEL org.openivm.commit="${OPENIVM_COMMIT}"
 
 ARG DUCKDB_OPENIVM_DOCKERFILE_HASH=""
@@ -60,6 +58,7 @@ COPY --from=builder /src/build/release/duckdb /opt/duckdb-openivm/duckdb
 COPY --from=builder /src/build/release/extension/openivm/cost_model_benchmark \
      /opt/duckdb-openivm/cost_model_benchmark
 COPY --from=builder /src/build/release/extension/icu/icu.duckdb_extension /opt/duckdb-openivm/icu.duckdb_extension
+COPY --from=builder /src/build/release/extension/json/json.duckdb_extension /opt/duckdb-openivm/json.duckdb_extension
 
 # The compiler-bench query corpus travels with the binary so the queries are
 # always the ones OPENIVM_COMMIT ships — no submodule in this repo to drift out

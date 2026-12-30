@@ -133,6 +133,17 @@ BODY+="$REPORT"
 BODY+=$'\n\n📦 [View workflow run & artifacts]('
 BODY+="${RUN_URL})"
 
+# A manual report can reconcile older pipeline updates without including
+# warehouse warmup or the system-table query in this experiment's timings.
+if [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && -f "${BENCHMARK_EXPERIMENTS_FILE:-}" ]] &&
+   jq -e 'has("databricks_metrics_runs")' "$BENCHMARK_EXPERIMENTS_FILE" >/dev/null; then
+  if PYTHONPATH=src/containers .runtime/ci-tests/bin/python tools/scripts/github/databricks_refresh_metrics.py; then
+    BODY+=$'\n\nDatabricks refresh coverage and shuffle counters are in `ci-results/refresh-metrics.csv`.'
+  else
+    echo "::warning::Databricks refresh history lookup failed. Archived counters are unavailable."
+  fi
+fi
+
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   printf '%s\n' "$BODY" >> "$GITHUB_STEP_SUMMARY"
 fi

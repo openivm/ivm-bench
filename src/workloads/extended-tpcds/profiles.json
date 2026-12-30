@@ -1,0 +1,512 @@
+{
+  "schema_version": 1,
+  "status": "ivm_ds_production_calibrated",
+  "workload": "extended-tpcds",
+  "reference": {
+    "repository": "https://github.com/mdrakiburrahman/dbt-insights",
+    "commit": "54711257f95d561e00305be33272daba87988da1",
+    "production_profile_month": "2026-12",
+    "seed_report_date": "2025-11-03",
+    "production_intermediate_counts": "unknown",
+    "table_counts": [
+      {
+        "extension_source": "ext_entity_registry",
+        "reference_staging_model": "stg_arm_collection_dim",
+        "predicate_slice_rows": 2646473
+      },
+      {
+        "extension_source": "ext_price_catalog",
+        "reference_staging_model": "stg_billing_meter_dim",
+        "predicate_slice_rows": 1444
+      },
+      {
+        "extension_source": "ext_purchase_usage_events",
+        "reference_staging_model": "stg_billing_usage_summary_fact",
+        "predicate_slice_rows": 1036206
+      },
+      {
+        "extension_source": "ext_account_profile",
+        "reference_staging_model": "stg_customer_subscription_effective_mat_view",
+        "predicate_slice_rows": 48649326
+      },
+      {
+        "extension_source": "ext_calendar",
+        "reference_staging_model": "stg_date_dim",
+        "predicate_slice_rows": 10958
+      },
+      {
+        "extension_source": "ext_customer_policy_history",
+        "reference_staging_model": "stg_extension_configuration_dim",
+        "predicate_slice_rows": 275
+      },
+      {
+        "extension_source": "ext_engagement_service_history",
+        "reference_staging_model": "stg_instance_hadr_dim",
+        "predicate_slice_rows": 514728
+      },
+      {
+        "extension_source": "ext_engagement_activity_history",
+        "reference_staging_model": "stg_instance_health_dim",
+        "predicate_slice_rows": 514728
+      },
+      {
+        "extension_source": "ext_engagement_capacity_history",
+        "reference_staging_model": "stg_instance_infrastructure_dim",
+        "predicate_slice_rows": 514782
+      },
+      {
+        "extension_source": "ext_engagement_channel_history",
+        "reference_staging_model": "stg_instance_migration_dim",
+        "predicate_slice_rows": 514728
+      },
+      {
+        "extension_source": "ext_engagement_status_events",
+        "reference_staging_model": "stg_instance_status_fact",
+        "predicate_slice_rows": 766286
+      },
+      {
+        "extension_source": "ext_engagement_product_history",
+        "reference_staging_model": "stg_instance_version_dim",
+        "predicate_slice_rows": 514782
+      },
+      {
+        "extension_source": "ext_customer_profile_history",
+        "reference_staging_model": "stg_machine_infrastructure_dim",
+        "predicate_slice_rows": 1610431
+      },
+      {
+        "extension_source": "ext_customer_preference_history",
+        "reference_staging_model": "stg_machine_os_dim",
+        "predicate_slice_rows": 1610431
+      },
+      {
+        "extension_source": "ext_customer_status_events",
+        "reference_staging_model": "stg_machine_status_fact",
+        "predicate_slice_rows": 8316983
+      },
+      {
+        "extension_source": "ext_purchase_receipt_events",
+        "reference_staging_model": "stg_silver_billing_usage",
+        "predicate_slice_rows": 1342804
+      },
+      {
+        "extension_source": "ext_engagement_observation_events",
+        "reference_staging_model": "stg_silver_sqlserverinstance_global",
+        "predicate_slice_rows": 2502239
+      },
+      {
+        "extension_source": "ext_account_household",
+        "reference_staging_model": "stg_subscription_tenant_mat_view",
+        "predicate_slice_rows": 48649326
+      }
+    ]
+  },
+  "measured_reference_targets": [
+    {
+      "metric": "status_events_per_engagement_collection_key",
+      "value": 1.506157,
+      "population": "status predicate slice",
+      "role": "density reference; not an eligibility probability"
+    },
+    {
+      "metric": "customer_status_to_engagement_status_rows",
+      "value": 10.853628,
+      "population": "source predicate slices",
+      "role": "relative input volume"
+    },
+    {
+      "metric": "purchase_usage_to_engagement_status_rows",
+      "value": 1.352244,
+      "population": "source predicate slices",
+      "role": "relative input volume"
+    },
+    {
+      "metric": "receipt_to_purchase_usage_rows",
+      "value": 1.295885,
+      "population": "source predicate slices",
+      "role": "relative input volume"
+    },
+    {
+      "metric": "secondary_observation_to_status_rows",
+      "value": 3.265411,
+      "population": "source predicate slices",
+      "role": "relative input volume"
+    },
+    {
+      "metric": "purchase_relationship_metadata_fraction",
+      "value": 0.078907188,
+      "population": "current capacity predicate slice",
+      "role": "40,620 of 514,782 latest-known engagements"
+    },
+    {
+      "metric": "channel_assessment_nonnull_fraction",
+      "value": 0.0006,
+      "population": "current assessment predicate slice",
+      "role": "nullable store/catalog assessment frequency; conditional distribution unknown"
+    },
+    {
+      "metric": "third_channel_assessment_nonnull_fraction",
+      "value": 0.000659,
+      "population": "current assessment predicate slice",
+      "role": "nullable web assessment frequency; conditional distribution unknown"
+    },
+    {
+      "metric": "largest_account_share",
+      "value": 0.834013,
+      "population": "benchmark-region customers",
+      "role": "skewed ownership target, share of distinct customers; normal uses 0.25, close to 0.236 across all regions"
+    },
+    {
+      "metric": "raw_registry_fanout_p99",
+      "value": 1,
+      "population": "raw join references in predicate slices",
+      "role": "lookup-dominated distribution before deduplication"
+    },
+    {
+      "metric": "raw_registry_fanout_max",
+      "value": 1,
+      "population": "raw join references in predicate slices",
+      "role": "one registry version per key"
+    },
+    {
+      "metric": "parent_capacity_limit_pearson_r",
+      "value": 0.923376,
+      "population": "current parent metadata predicate slice",
+      "role": "joint numeric reference"
+    },
+    {
+      "metric": "engagement_reported_allocated_units_pearson_r",
+      "value": 0.958383,
+      "population": "current capacity predicate slice",
+      "role": "joint numeric reference"
+    },
+    {
+      "metric": "largest_container_share",
+      "value": 0.2427,
+      "population": "current capacity predicate slice",
+      "role": "kept from August 2026; December measured 0.29 with low confidence"
+    },
+    {
+      "metric": "capacity_fallback_fraction",
+      "value": 0.0,
+      "population": "live engagements without a capacity row",
+      "role": "no latest-known engagement lacks capacity; the generator keeps one so the fallback is exercised"
+    },
+    {
+      "metric": "policy_rows_per_container",
+      "value": 0.038014929,
+      "population": "policy predicate slice",
+      "role": "275 policy rows over 7,234 container customers"
+    },
+    {
+      "metric": "registry_rows_per_key",
+      "value": 1.0,
+      "population": "registry predicate slice",
+      "role": "registry versions per key"
+    }
+  ],
+  "required_generation_inputs": [
+    "tpcds_generator_version",
+    "base_scale_factor",
+    "extension_seed",
+    "skew",
+    "report_date",
+    "history_months",
+    "mutation_schedule",
+    "query_bindings"
+  ],
+  "invariants": [
+    "unique physical primary keys",
+    "stable source-line identity",
+    "customer reassignment consistent across complete orders and linked returns",
+    "item reassignment preserves sales/returns identity and item effectivity",
+    "separate raw TPC-DS namespace and transformed working namespace",
+    "fixed report date for DML experiments",
+    "explicit unknown members or counted quarantine",
+    "same transformations and ordered mutations for all engines"
+  ],
+  "achieved_statistics": [
+    "full_and_staging_rows",
+    "physical_and_business_key_counts",
+    "events_per_entity",
+    "raw_and_deduplicated_fanout",
+    "missing_reference_rates",
+    "metadata_versions_per_key",
+    "conditional_predicate_selectivity",
+    "candidate_and_selected_rows",
+    "joint_group_counts",
+    "hot_key_input_and_intermediate_shares",
+    "base_and_extension_bytes"
+  ],
+  "implementation": {
+    "engine": "DuckDB 2.0.1",
+    "execution": "full_recomputation",
+    "materialized_models": 98,
+    "extension_sources": 19,
+    "registration_incarnations_per_engagement": "1",
+    "primary_capacity_omission": "one live engagement (benchmark minimum)",
+    "base_reassignment": "not_implemented",
+    "maintenance_streams": "arrival-time slices of one generated timeline (insertion, mixed), plus in-place updates, month-retention deletes of the event feeds and repeated_insertions",
+    "required_generation_inputs": "future experiment requirements; current CLI records a subset",
+    "achieved_statistics": "generation counts/calibration/cohorts and pipeline model counts; complete fanout and byte accounting remain future work",
+    "maintenance_validation": "all selected models versus fresh replay/full recomputation after every batch; incremental adapters pending",
+    "engine_integration": "OAT DuckDB and DuckDB-OpenIVM dispatch, shared native-table source plans, compiler strategy and per-batch validation; tested OpenIVM mutation acceptance currently failing",
+    "scale": "f = sales lines / 503,995,326; SF100 staged rows equal the production predicate slice"
+  },
+  "generation": {
+    "description": "IVM-DS generator inputs, calibrated to production in December 2026 (docs/ivm-ds.md lists what was measured and what was chosen). Populations are benchmark-region counts at SF100; every count scales by f = L(SF)/L(100), L = TPC-DS store+catalog+web sales lines.",
+    "sales_lines_sf100": 503995326,
+    "regions": 40,
+    "benchmark_region": "r00",
+    "benchmark_share": 0.025,
+    "filler_decay": 0.93,
+    "registry_span_days": 1042,
+    "out_of_window_history_days": 730,
+    "populations_sf100": {
+      "accounts": 48649326,
+      "tenants": 18415149,
+      "households": 5230243,
+      "owner_accounts": 99,
+      "customers": 1616373,
+      "live_customers": 1610431,
+      "profile_customers": 1610431,
+      "status_customers": 1610429,
+      "containers": 7234,
+      "policy_containers": 275,
+      "engagements": 526514,
+      "live_engagements": 514782,
+      "relationships": {
+        "purchase": 40620,
+        "rental": 3247,
+        "return": 3319,
+        "gift": 505,
+        "subscription": 72
+      },
+      "capacity_omitted": 0,
+      "status_unkeyed": 5959,
+      "observation_unkeyed": 5959,
+      "billed": 12966,
+      "assessed": 339,
+      "order_lines": 503473,
+      "other_children": 113,
+      "price_catalog": 1444,
+      "meters": 29
+    },
+    "shared_households": {
+      "description": "Accounts per customer ID in the August 2026 profile: ID -1 holds 10,493,487 and ID 0 1,722,729 of 18,832,802 accounts; 5,752,000 accounts have no household name. December measured only the number of customer IDs (5,230,243).",
+      "unmanaged_account_share": 0.5572,
+      "zero_account_share": 0.0915,
+      "unmanaged_named_share": 0.5689,
+      "zero_named_share": 0.287
+    },
+    "benchmark_minimums": {
+      "accounts": 24,
+      "tenants": 10,
+      "households": 6,
+      "owner_accounts": 4,
+      "customers": 40,
+      "containers": 3,
+      "engagements": 30,
+      "purchase": 3,
+      "capacity_omitted": 1,
+      "billed": 1,
+      "assessed": 1,
+      "order_lines": 10,
+      "other_children": 2
+    },
+    "events_per_key": {
+      "ext_engagement_status_events": 1.506157,
+      "ext_customer_status_events": 5.164452,
+      "ext_engagement_observation_events": 4.565805,
+      "ext_purchase_usage_events": 79.917168
+    },
+    "in_window_fraction": {
+      "ext_engagement_status_events": 1.0,
+      "ext_customer_status_events": 1.0,
+      "ext_engagement_observation_events": 0.6724,
+      "ext_purchase_receipt_events": 0.4677
+    },
+    "receipts_per_usage": 1.295885,
+    "skew": {
+      "normal": {
+        "largest_owner_share": 0.25,
+        "container": "zipf",
+        "largest_container_share": 0.2427
+      },
+      "skewed": {
+        "largest_owner_share": 0.834,
+        "container": "same_as_normal"
+      }
+    },
+    "history": {
+      "description": "rows_per_day is new history rows per existing key and day; the change share of them are new versions of existing keys and the rest first versions of new keys. observed: rows_on_prior_keys / added over 6 retained refresh intervals (7.1 days, late December 2026) of the benchmark region; policy has 5 intervals (6.1 days) and a single row, accounts cover all regions and production replaces them in place. sensitivity is a chosen comparison point, not a measurement.",
+      "change_window_days": 28,
+      "rows_per_day": {
+        "engagements": 0.0094,
+        "customers": 0.00145,
+        "accounts": 0.00104
+      },
+      "value_change_probability": {
+        "activity": 0.0,
+        "service": 0.0,
+        "capacity": 0.977,
+        "product": 0.0,
+        "channel": 1.0,
+        "profile": 0.033,
+        "preference": 0.033,
+        "policy": 0.015,
+        "account": 0.015
+      },
+      "observed_attribute_versions": [
+        [
+          0.0,
+          1
+        ],
+        [
+          0.5,
+          1
+        ],
+        [
+          0.99,
+          11
+        ],
+        [
+          1.0,
+          315
+        ]
+      ],
+      "change_share": {
+        "observed": {
+          "activity": {
+            "rows_on_prior_keys": 56,
+            "added": 28386,
+            "share": 0.001973
+          },
+          "service": {
+            "rows_on_prior_keys": 56,
+            "added": 28386,
+            "share": 0.001973
+          },
+          "capacity": {
+            "rows_on_prior_keys": 2010,
+            "added": 31217,
+            "share": 0.064388
+          },
+          "product": {
+            "rows_on_prior_keys": 2010,
+            "added": 31217,
+            "share": 0.064388
+          },
+          "channel": {
+            "rows_on_prior_keys": 8,
+            "added": 28338,
+            "share": 0.000282
+          },
+          "profile": {
+            "rows_on_prior_keys": 92,
+            "added": 14076,
+            "share": 0.006536
+          },
+          "preference": {
+            "rows_on_prior_keys": 90,
+            "added": 14074,
+            "share": 0.006395
+          },
+          "policy": {
+            "rows_on_prior_keys": 0,
+            "added": 1,
+            "share": 0.0
+          },
+          "account": {
+            "rows_on_prior_keys": 193380,
+            "added": 359132,
+            "share": 0.538465
+          }
+        },
+        "sensitivity": 0.25
+      },
+      "birth_reference": {
+        "engagements": "activity",
+        "customers": "profile",
+        "accounts": "account"
+      }
+    },
+    "usage_weight_quantiles": [
+      [
+        0.0,
+        1
+      ],
+      [
+        0.5,
+        6
+      ],
+      [
+        0.95,
+        49
+      ],
+      [
+        0.99,
+        2906
+      ],
+      [
+        1.0,
+        8620
+      ]
+    ],
+    "units_correlation": 0.96,
+    "orphan_assessment_fraction": 0.004253,
+    "arrivals": {
+      "description": "Event-to-load lag per feed (lognormal) and, for bursty arrivals, when a day's rows load. The benchmark clock is UTC minus 10 hours for every timestamp, so the 10:00 UTC production refresh falls at midnight. Daily feeds load daily_load_hour after the refresh that opens the day (17:20 UTC). Every early_load_every_days-th load (production: 3 of 27) lands early_load_hours before that refresh instead (04:00 UTC), which then takes two days and leaves the next refresh without a load. The offset puts two such pairs inside the last 14 refreshes. Histories and the registry load snapshot_delay_hours after a row becomes effective under uniform arrivals: a daily load carries the previous UTC day.",
+      "lag_seconds": {
+        "ext_engagement_status_events": [
+          156077,
+          0.195
+        ],
+        "ext_customer_status_events": [
+          184465,
+          0.167
+        ],
+        "ext_purchase_usage_events": [
+          47056,
+          0.594
+        ],
+        "ext_purchase_receipt_events": [
+          14917,
+          0.43
+        ],
+        "ext_engagement_observation_events": [
+          9397,
+          0.479
+        ]
+      },
+      "daily_load_hour": 7.333,
+      "early_load_every_days": 9,
+      "early_load_offset_days": 3,
+      "early_load_hours": 6,
+      "receipt_loads": [
+        [
+          0.336,
+          3.233
+        ],
+        [
+          0.693,
+          11.233
+        ],
+        [
+          1.0,
+          19.25
+        ]
+      ],
+      "observation_load_every_hours": 2,
+      "snapshot_delay_hours": 34
+    },
+    "refresh_rates": {
+      "description": "update: percent of existing rows changed in place per day, measured on accounts only (193,380 of 48.6 million keys in 7.1 days); applying it to other sources is a stress test. delete: monthly expiration, the oldest month once per 30 refreshes.",
+      "update_pct": "0.056",
+      "update_measured_on": [
+        "ext_account_profile"
+      ],
+      "delete_pct": "monthly"
+    }
+  }
+}

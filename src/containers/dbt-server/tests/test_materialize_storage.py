@@ -53,6 +53,19 @@ class MaterializeStorageTests(unittest.TestCase):
             self.assertEqual(totals["helper_data_bytes"], 12)
             self.assertEqual(totals["metadata_bytes"], 6)
             self.assertEqual(totals["total_bytes"], 23)
+            cursor.fetchall.return_value = [
+                ("u1", "src", "table", "xt_plan_mz", "s-source"),
+                ("u2", "out", "materialized-view", "xt_plan_mz", "s-output"),
+            ]
+            with patch.dict(os.environ, {"MATERIALIZE_EMULATOR_RUN_ID": run_id}), \
+                 patch.dict(storage_metrics.PROCESSED_ROOTS, {"materialize-emulator": Path(directory)}), \
+                 patch("psycopg2.connect", return_value=connection):
+                _, sizes, issues = storage_metrics._materialize_storage(
+                    time.monotonic() + 30, source_schema="xt_plan_mz", expected={("xt_plan_mz", "out")}
+                )
+            self.assertEqual(issues, [])
+            self.assertEqual(sizes["source_bytes"], 2)
+            self.assertEqual(sizes["visible_output_bytes"], 3)
 
     def test_retries_disappearing_files_without_double_counting(self):
         for failures in (1, 3):

@@ -150,7 +150,8 @@ def _mutation_buckets(batch_num: int) -> dict[str, tuple[int, int, Decimal]]:
     return buckets
 
 
-def _mutation_sql(batch_num: int, engine: str) -> tuple[list[str], list[dict]]:
+def mutation_sql(batch_num: int, engine: str, table_ref: Callable[[str], str]) -> tuple[list[str], list[dict]]:
+    """Apply the same disjoint score buckets to each engine's private staging tables."""
     buckets = _mutation_buckets(batch_num)
     if not buckets or all(start == end for start, end, _ in buckets.values()):
         return [], []
@@ -158,7 +159,7 @@ def _mutation_sql(batch_num: int, engine: str) -> tuple[list[str], list[dict]]:
     stmts: list[str] = []
     summaries: list[dict] = []
     for spec in MUTATION_SPECS:
-        table_rel = relation("ducklake", "tpcdi", f"staging_{spec.table}")
+        table_rel = table_ref(f"staging_{spec.table}")
         update_start, update_end, update_pct = buckets["update"]
         delete_start, delete_end, delete_pct = buckets["delete"]
 
@@ -277,7 +278,9 @@ def append_sources(
         raise RuntimeError("No DuckLake state found. Run source init first.")
 
     stmts = []
-    mutation_stmts, mutations = _mutation_sql(batch_num, label)
+    mutation_stmts, mutations = mutation_sql(
+        batch_num, label, lambda name: relation("ducklake", "tpcdi", name)
+    )
     stmts.extend(mutation_stmts)
 
     appended = []

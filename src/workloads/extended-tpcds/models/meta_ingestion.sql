@@ -1,0 +1,2 @@
+SELECT
+  CAST('__REPORT_DATE__ 00:00:00' AS TIMESTAMPTZ) AS ingestion_utc_time

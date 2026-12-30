@@ -34,6 +34,7 @@ Outputs, under ``mount/compiler-bench/corpus/``:
     <dialect>/queries/<name>.sql  native or target-rendered query, one per file
     <dialect>/translation.csv     per-query status + error for the whole corpus
     <dialect>/schema.sql          base-table DDL in that dialect
+    feldera/reference_queries/    source SQL for independent validation
     <dialect>/deltas.sql          delta-pool DML in that dialect
 """
 
@@ -270,7 +271,7 @@ def tpcc_delta_pool(scale_factor: int, engine: str) -> List[str]:
         elif kind < 85:
             deltas.append(
                 _sql(
-                    engine, "tpcc_delta_insert_history", c=c, d=d,
+                    engine, "tpcc_delta_insert_history", c=c, d=d, w=w,
                     date="2026-01-01 00:00:00", amt=amt,
                 )
             )
@@ -345,7 +346,7 @@ def read_corpus(queries_dir: Path) -> List[CorpusQuery]:
 # ---------------------------------------------------------------------------
 
 _TRANSLATE_MARKER = "__lpts_q__"
-_CORPUS_FORMAT_VERSION = 4
+_CORPUS_FORMAT_VERSION = 6
 
 
 class Translator:
@@ -535,12 +536,13 @@ class CorpusPaths:
 
 
 def _cache_key(
-    dialects: Sequence[str], queries: Sequence[CorpusQuery], lpts_sha: str
+    dialects: Sequence[str], queries: Sequence[CorpusQuery], lpts_sha: str, scale_factor: int
 ) -> str:
     digest = hashlib.sha256()
     digest.update(str(_CORPUS_FORMAT_VERSION).encode())
     digest.update(b"\0".join(d.encode() for d in sorted(dialects)))
     digest.update(lpts_sha.encode())
+    digest.update(str(scale_factor).encode())
     for query in queries:
         digest.update(query.name.encode())
         digest.update(query.sql.encode())
@@ -572,6 +574,7 @@ def prepare(
     engines: Sequence[str],
     scale_factor: int = 3,
     limit: int = 0,
+    query_offset: int = 0,
     force: bool = False,
 ) -> dict:
     """Translate the TPC-C corpus for every dialect ``engines`` need.
@@ -603,13 +606,15 @@ def prepare(
         )
 
     queries = read_corpus(paths.corpus_src)
-    if limit:
-        queries = queries[:limit]
+    if limit < 0 or query_offset < 0:
+        raise ValueError("compiler-bench limit and query offset must be nonnegative")
+    stop = query_offset + limit if limit else None
+    queries = queries[query_offset:stop]
     if not queries:
         raise RuntimeError(f"no queries found in {paths.corpus_src}")
 
     lpts_sha = _lpts_sha(paths.lpts_extension) if needs_lpts else "not-used"
-    key = _cache_key(dialects, queries, lpts_sha)
+    key = _cache_key(dialects, queries, lpts_sha, scale_factor)
     meta_path = paths.root / "meta.json"
     if not force and meta_path.exists():
         try:
@@ -658,6 +663,9 @@ def prepare(
             for stale in queries_dir.glob("*.sql"):
                 stale.unlink()
         queries_dir.mkdir(parents=True, exist_ok=True)
+        if dialect == "feldera":
+            reference_dir = dialect_dir / "reference_queries"
+            reference_dir.mkdir(exist_ok=True)
 
         rows = []
         ok = 0
@@ -665,6 +673,8 @@ def prepare(
             success, payload = results.get(query.name, (False, "no result"))
             if success:
                 (queries_dir / f"{query.name}.sql").write_text(payload + "\n", encoding="utf-8")
+                if dialect == "feldera":
+                    (reference_dir / f"{query.name}.sql").write_text(query.sql + "\n", encoding="utf-8")
                 ok += 1
             rows.append(
                 {

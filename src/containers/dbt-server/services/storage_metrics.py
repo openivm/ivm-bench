@@ -409,11 +409,12 @@ def _collect_feldera_helper_data(
     return items, totals, []
 
 
-def _ducklake_category(engine: str, schema: str, table: str) -> str:
+def _ducklake_category(engine: str, schema: str, table: str, sources: Set[str] = frozenset()) -> str:
     schema_lower = schema.lower()
     table_lower = table.lower()
     if (
-        schema_lower == "tpcdi"
+        table in sources
+        or schema_lower == "tpcdi"
         or table_lower == "audit"
         or table_lower.startswith(("batch1_", "staging_"))
     ):
@@ -435,6 +436,7 @@ def _collect_ducklake_storage(
     root: Path,
     *,
     deadline: Optional[float] = None,
+    sources: Set[str] = frozenset(),
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[str]]:
     """Use the DuckLake catalog to attribute physical files to relations."""
     deadline = deadline if deadline is not None else time.monotonic() + 90
@@ -494,7 +496,7 @@ def _collect_ducklake_storage(
                 table_dir,
                 str(schema),
                 str(table),
-                _ducklake_category(engine, str(schema), str(table)),
+                _ducklake_category(engine, str(schema), str(table), sources),
             )
         )
     table_directories.sort(key=lambda entry: len(entry[0].parts), reverse=True)
@@ -509,7 +511,7 @@ def _collect_ducklake_storage(
         if bytes_ <= 0:
             errors.append(f"cannot measure DuckLake inline table: {schema}.{table}")
             continue
-        category = _ducklake_category(engine, schema, table)
+        category = _ducklake_category(engine, schema, table, sources)
         aggregate = relation_totals.setdefault((schema, table, category), [0, 0])
         aggregate[0] += bytes_
         inline_catalog_bytes += bytes_
@@ -548,13 +550,13 @@ def _collect_ducklake_storage(
             errors.append(f"cannot stat DuckLake file {physical}: {exc}")
             continue
         mapped.add(physical)
-        category = _ducklake_category(engine, str(schema), str(table))
+        category = _ducklake_category(engine, str(schema), str(table), sources)
         key = (str(schema), str(table), category)
         aggregate = relation_totals.setdefault(key, [0, 0])
         aggregate[0] += int(size)
         aggregate[1] += 1
 
-    known_metadata = {catalog.resolve()}
+    known_metadata = {catalog.resolve(), Path(f"{catalog}-wal").resolve(), Path(f"{catalog}-shm").resolve()}
     main_db = root / ("openivm.duckdb" if engine == "duckdb-openivm" else "duckdb.duckdb")
     if main_db.is_file():
         known_metadata.add(main_db.resolve())
@@ -735,7 +737,8 @@ def _databricks_physical_relations(
 
 
 def _databricks_relation_storage(
-    *, deadline: Optional[float] = None, engine: str = "databricks-enzyme"
+    *, deadline: Optional[float] = None, engine: str = "databricks-enzyme",
+    ivm_ds_schema=None, sources=(), outputs=(),
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[str]]:
     from services import databricks_enzyme_metrics as metrics
     from services import databricks_enzyme_sources as src
@@ -744,8 +747,17 @@ def _databricks_relation_storage(
     items: List[Dict[str, Any]] = []
     totals = _empty_totals()
     errors: List[str] = []
-    relations = metrics.list_relations(deadline=deadline)
+    if ivm_ds_schema:
+        relations = metrics.list_relations(deadline=deadline, schemas=[ivm_ds_schema])
+    else:
+        relations = metrics.list_relations(deadline=deadline)
     physical = _databricks_physical_relations(relations)
+    if ivm_ds_schema:
+        names = {rel["name"] for rel in physical}
+        names.update(m["view_name"] for n in list(names) if (m := DATABRICKS_BACKING_TABLE.match(n)))
+        missing = (sources | outputs) - names
+        if missing:
+            errors.append(f"Missing IVM-DS relations in {ivm_ds_schema}: {sorted(missing)}")
     configured_workers = _safe_int(os.environ.get("STORAGE_DATABRICKS_WORKERS", "8"))
     workers = max(1, min(configured_workers, len(physical) or 1))
     executor = ThreadPoolExecutor(
@@ -767,7 +779,13 @@ def _databricks_relation_storage(
                     frame = future.result()
                     values = _databricks_storage_values(frame)
                     relation = f"{schema}.{name}"
-                    category = _databricks_category(src, schema, name)
+                    if ivm_ds_schema:
+                        backing = DATABRICKS_BACKING_TABLE.match(name)
+                        logical = backing["view_name"] if backing else name
+                        category = ("source" if logical in sources else "visible_output" if logical in outputs
+                                    else "metadata" if name.startswith("event_log_") else "helper_data")
+                    else:
+                        category = _databricks_category(src, schema, name)
                     details = {
                         "table_type": table_type,
                         "storage_metric_source": (
@@ -876,7 +894,7 @@ def _classify_fabric_path(engine: str, rel: str) -> str:
 
 
 def _fabric_storage(
-    engine: str, *, deadline: float
+    engine: str, *, deadline: float, ivm_ds_schema=None, sources=(), outputs=()
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[str]]:
     from services import fabric
 
@@ -888,15 +906,27 @@ def _fabric_storage(
         paths = fabric.list_storage_paths(deadline=deadline)
     except Exception as exc:
         return items, totals, [f"Fabric storage listing failed: {exc}"]
+    seen = set()
     for record in paths:
         rel = str(record.get("path") or record.get("name") or "")
         if not rel:
             continue
-        category = _classify_fabric_path(engine, rel)
         kind = "delta_log" if "/_delta_log/" in f"/{rel.lower()}/" else "onelake_file"
+        if ivm_ds_schema:
+            parts = rel.strip("/").split("/")
+            if len(parts) < 4 or parts[:2] != ["Tables", ivm_ds_schema]:
+                continue
+            table = parts[2]
+            seen.add(table)
+            category = ("metadata" if kind == "delta_log" else "source" if table in sources
+                        else "visible_output" if table in outputs else "helper_data")
+        else:
+            category = _classify_fabric_path(engine, rel)
         aggregate = grouped.setdefault((category, kind), [0, 0])
         aggregate[0] += _safe_int(record.get("bytes", record.get("contentLength", 0)))
         aggregate[1] += 1
+    if ivm_ds_schema and (missing := (sources | outputs) - seen):
+        errors.append(f"Missing IVM-DS tables in OneLake: {sorted(missing)}")
     for (category, kind), (bytes_, file_count) in sorted(grouped.items()):
         _add_item(
             items,
@@ -1061,9 +1091,8 @@ def _collect_risingwave_current_ssts(
             pass
 
 
-def _materialize_storage(deadline: float):
+def _materialize_storage(deadline: float, *, source_schema="tpcdi", expected=None):
     import psycopg2
-    from services.materialize_fence import expected_models
 
     engine = "materialize-emulator"
     items, totals, errors = [], _empty_totals(), []
@@ -1101,12 +1130,14 @@ def _materialize_storage(deadline: float):
         elif kind == "materialized-view":
             category = "visible_output"
             output_relations.add((schema, name))
-        elif kind == "table" and schema == "tpcdi" and not name.startswith("_benchmark_"):
+        elif kind == "table" and schema == source_schema and not name.startswith("_benchmark_"):
             category = "source"
         else:
             category = "helper_data"
         shards[shard_id] = (category, f"{schema}.{name}" if schema else name)
-    expected = {(node["schema"], node["alias"]) for node in expected_models()}
+    if expected is None:
+        from services.materialize_fence import expected_models
+        expected = {(node["schema"], node["alias"]) for node in expected_models()}
     missing = expected - output_relations
     if missing:
         return items, totals, [f"Materialize catalog is missing output shards: {sorted(missing)}"]
@@ -1159,6 +1190,69 @@ def _materialize_storage(deadline: float):
     return items, totals, errors
 
 
+def _ivm_ds_storage(engine, batch_num, manifest, work_dir, deadline):
+    """Measure only the current IVM-DS namespace, excluding shared input and validation."""
+    batch = json.loads((work_dir / f"batch{batch_num}.json").read_text())
+    plan = manifest["plan_id"]
+    if (batch.get("engine"), batch.get("plan_id"), batch.get("batch_num"), batch.get("status")) != (
+        engine, plan, batch_num, "completed"
+    ):
+        raise ValueError("IVM-DS storage request does not match the completed batch")
+    sources, outputs = set(manifest["initial"]), set(batch["model_rows"])
+    items, totals, errors = [], _empty_totals(), []
+    scope = "Engine-owned source, output, auxiliary and metadata bytes. Shared input cache excluded."
+
+    def add(snapshot):
+        records, sizes, issues = snapshot
+        items.extend(records)
+        _merge_totals(totals, sizes)
+        errors.extend(issues)
+
+    if (work_dir / f"batch{batch_num + 1}.json").exists():
+        raise ValueError("IVM-DS storage request is for an earlier batch")
+    if engine in DUCKLAKE_ENGINES:
+        add(_collect_ducklake_storage(engine, work_dir / "lake", deadline=deadline,
+                                      sources=sources | {"xt_run", "xt_applied_batch"}))
+    elif engine == "feldera":
+        for directory, category, expected in (("sources", "source", sources), ("outputs", "visible_output", outputs)):
+            root = work_dir / directory
+            missing = {name for name in expected if not (root / name / "_delta_log").is_dir()}
+            if missing:
+                errors.append(f"Missing {directory} Delta tables: {sorted(missing)}")
+            add(_collect_local_root(engine, root, category, deadline=deadline))
+        add(_collect_feldera_helper_data(deadline=deadline))
+    elif engine in {"materialize-emulator", "spark", "fabric-jvm-35", "databricks-enzyme"}:
+        pg = engine == "materialize-emulator"
+        state = json.loads((work_dir / ("pg-checkpoint.json" if pg else "sql-checkpoint.json")).read_text())
+        if state["dirty"] or state["batch_num"] != batch_num or state["plan_id"] != plan:
+            raise ValueError("IVM-DS storage checkpoint is dirty or stale")
+        schema = state["schema"] if pg else state["namespace"].split(".")[-1]
+        if not re.fullmatch(r"xt_[a-zA-Z0-9_]+", schema) or not schema.startswith(f"xt_{plan}_"):
+            raise ValueError("Invalid IVM-DS storage schema")
+        if pg:
+            add(_materialize_storage(deadline, source_schema=schema, expected={(schema, n) for n in outputs}))
+            scope += " Approximate non-atomic live scan of persistent files and compute scratch."
+        elif engine == "spark":
+            root = PROCESSED_ROOTS[engine] / (schema + ".db")
+            for name in sorted(sources | outputs):
+                path = root / name
+                if not (path / "_delta_log").is_dir():
+                    errors.append(f"Missing Delta table: {name}")
+                    continue
+                add(_collect_local_root(engine, path, "source" if name in sources else "visible_output",
+                                        deadline=deadline))
+        else:
+            collect = _fabric_storage if engine in FABRIC_ENGINES else _databricks_relation_storage
+            add(collect(engine=engine, deadline=deadline, ivm_ds_schema=schema, sources=sources, outputs=outputs))
+    else:
+        return {"engine": engine, "batch_num": batch_num, "status": "unsupported"}
+    if not (totals["total_bytes"] and totals["source_bytes"] and totals["visible_output_bytes"]):
+        errors.append("IVM-DS storage snapshot is empty or incomplete")
+    return {"engine": engine, "workload": "ivm-ds", "plan_id": plan, "batch_num": batch_num,
+            "status": ("partial" if totals["total_bytes"] else "error") if errors else "ok",
+            "totals": totals, "items": items, "errors": errors, "measurement_semantics": scope}
+
+
 def collect_storage_metrics(engine: str, batch_num: Optional[int] = None) -> Dict[str, Any]:
     items: List[Dict[str, Any]] = []
     totals = _empty_totals()
@@ -1182,6 +1276,11 @@ def collect_storage_metrics(engine: str, batch_num: Optional[int] = None) -> Dic
         else default_timeout_s,
     )
     deadline = time.monotonic() + timeout_s
+    if os.environ.get("TPCDI_WORKLOAD") in {"ivm-ds", "extended-tpcds"}:
+        from services.extended_tpcds import _LOCK, context
+        with _LOCK:
+            _, manifest, work_dir, *_ = context(engine)
+            return _ivm_ds_storage(engine, batch_num, manifest, work_dir, deadline)
     if engine == "materialize-emulator":
         local_items, local_totals, local_errors = _materialize_storage(deadline)
     elif engine in DUCKLAKE_ENGINES:

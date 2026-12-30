@@ -60,6 +60,9 @@
     {% do run_query(sql) %}
   {% else %}
     {{ log("[fabric] load_fabric_sources: INSERT staging increment (batch " ~ batch ~ ", sf=" ~ sf ~ ")", info=True) }}
+    {% for sql in fromjson(env_var('FABRIC_STAGING_MUTATIONS')) %}
+      {% do run_query(sql) %}
+    {% endfor %}
     {% for t in incremental_staging_tables %}
       {% set sql %}INSERT INTO {{ db }}.staging_{{ t }} BY NAME SELECT * FROM delta.`{{ cache }}/staging_batch{{ batch }}/{{ t }}`{% endset %}
       {% do run_query(sql) %}

@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -7,10 +8,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
+from jinja2 import Environment
+
 
 DBT_SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DBT_SERVER))
 
+from sql_catalog import load_sql  # noqa: E402
 from services import (  # noqa: E402
     ducklake_sources,
     fabric,
@@ -56,6 +60,22 @@ class CloudSourceCacheTest(unittest.TestCase):
         self.assertNotEqual(first, fourth)
         self.assertNotEqual(fourth, extended)
         self.assertNotEqual(fourth, other)
+
+    def test_shared_rate_sweep_shares_only_the_initial_source_cache(self):
+        first, second = [], []
+        for rate in ("1", "5", "20"):
+            with patch.dict(os.environ, {"REPEATED_REFRESH": "1", "TPCDI_WORKLOAD": "databricks",
+                                         "REFRESH_RATES": "1,5,20", "REFRESH_COUNT": "20",
+                                         "REFRESH_PCT": rate}, clear=False):
+                first.append(source_cache.batch_cache_root("/tmp/cache", 100, 1))
+                second.append(source_cache.batch_cache_root("/tmp/cache", 100, 2))
+        self.assertEqual(len(set(first)), 1)
+        self.assertEqual(len(set(second)), 3)
+        with patch.dict(os.environ, {"REPEATED_REFRESH": "1", "TPCDI_WORKLOAD": "databricks",
+                                     "REFRESH_RATES": "1,5,20", "REFRESH_HORIZON": "53",
+                                     "REFRESH_COUNT": "20", "REFRESH_PCT": "1"}):
+            self.assertNotEqual(first[0], batch_cache_root("/tmp/cache", 100, 1))
+            self.assertNotEqual(second[0], batch_cache_root("/tmp/cache", 100, 2))
 
     def test_cache_identity_includes_augmented_window(self):
         with patch.dict(os.environ, {
@@ -187,6 +207,34 @@ class DatabricksAppendTest(unittest.TestCase):
         )
         self.assertIn("batch2_pct=25/staging_batch2/trade", execute.call_args.args[0])
 
+    def test_mixed_append_mutates_private_tables_even_on_cache_hit(self):
+        with (
+            patch.dict(os.environ, {"BATCH_2_INSERT_PCT": "1", "BATCH_2_UPDATE_PCT": "1",
+                                    "BATCH_2_DELETE_PCT": "0.01", "DATABRICKS_EXPERIMENT_ID": "1"}),
+            patch.object(self.sources, "generated_batch_dirs", return_value=(("trade", None),)),
+            patch.object(self.sources, "_workspace_client"),
+            patch.object(self.sources, "_ensure_cache_schema"),
+            patch.object(self.sources, "_seed_cache_batch", return_value=(0, True)),
+            patch.object(self.sources, "data_schema", return_value="exp_data"),
+            patch.object(self.sources, "_execute") as execute,
+        ):
+            result = self.sources.append_sources(2, 100)
+            statements = [call.args[0] for call in execute.call_args_list]
+            self.assertEqual(result["mutation_statements"], 16)
+            self.assertEqual([sql.split()[0] for sql in statements], ["UPDATE", "DELETE"] * 8 + ["INSERT"])
+            for sql in statements:
+                self.assertIn("`ivmbenchdbrx`.`exp_data`.`staging_", sql)
+            self.assertIn(">= 0", statements[0])
+            self.assertIn("< 10000", statements[0])
+            self.assertIn(">= 10000", statements[1])
+            self.assertIn("< 10100", statements[1])
+
+            execute.reset_mock()
+            execute.side_effect = RuntimeError("mutation failed")
+            with self.assertRaisesRegex(RuntimeError, "mutation failed"):
+                self.sources.append_sources(2, 100)
+            execute.assert_called_once()
+
     def test_append_rejects_empty_generated_batch(self):
         with tempfile.TemporaryDirectory() as raw, patch.dict(
             os.environ,
@@ -267,6 +315,27 @@ class NamedAppendTest(unittest.TestCase):
 
 
 class FabricBatchCacheTest(unittest.TestCase):
+    def test_mutations_precede_fabric_inserts(self):
+        for engine in ("fabric-jvm-35", "fabric-openivm-jvm-35"):
+            with self.subTest(engine=engine), patch.dict(
+                os.environ, {"BATCH_3_UPDATE_PCT": "1", "BATCH_3_DELETE_PCT": "0.01"}
+            ):
+                statements, _ = ducklake_sources.mutation_sql(3, engine, lambda name: f"`lake`.`{name}`")
+                env = {"FABRIC_BATCH_NUM": "3", "FABRIC_CACHE_ROOT": "root",
+                       "FABRIC_INCREMENTAL_STAGING_TABLES": "trade", "FABRIC_STAGING_MUTATIONS": json.dumps(statements)}
+                queries = []
+                macro = Environment(extensions=["jinja2.ext.do"]).from_string(
+                    load_sql(engine, "macros", "load_fabric_sources")
+                ).make_module(dict(target={"type": "fabricspark", "schema": "lake"},
+                                   run_query=queries.append, env_var=env.get,
+                                   fromjson=json.loads, log=Mock()))
+                macro.load_fabric_sources()
+                self.assertEqual(queries[:-1], statements)
+                self.assertEqual(len(statements), 16)
+                self.assertIn("datediff(dm_date, DATE '1970-01-01')", statements[2])
+                self.assertIn("23757", statements[2])
+                self.assertTrue(queries[-1].startswith("INSERT INTO lake.staging_trade "))
+
     def test_cache_seed_never_falls_back_to_cumulative_staging(self):
         with tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, {
             "BATCH_2_INSERT_PCT": "100",

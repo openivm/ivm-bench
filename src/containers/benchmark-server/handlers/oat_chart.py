@@ -45,6 +45,7 @@ except ModuleNotFoundError:
         def register(self, app: Flask) -> None:
             raise NotImplementedError
 
+from models.config import RETIRED_IVM_DS_OPTIONS
 from models.experiments import ExperimentInputs
 from services import oat_runner
 
@@ -148,6 +149,11 @@ def _input_model(exp: Dict[str, Any]) -> ExperimentInputs:
             "scale_factor": exp.get("scale_factor", 3),
             "engines": list((exp.get("engines") or {}).keys()) or ["spark", "spark-openivm"],
         }
+    # Results recorded before generator version 4 carry retired IVM-DS
+    # options; drop them so historical runs keep their other labels.
+    for key in ("ivm_ds", "extended_tpcds"):
+        if isinstance(data.get(key), dict):
+            data = {**data, key: {k: v for k, v in data[key].items() if k not in RETIRED_IVM_DS_OPTIONS}}
     try:
         return ExperimentInputs.from_dict(data)
     except Exception:

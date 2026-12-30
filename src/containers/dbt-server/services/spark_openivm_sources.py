@@ -317,7 +317,7 @@ class LivyClient:
                 )
             if deadline is not None and time.monotonic() >= deadline:
                 try:
-                    requests.delete(url, timeout=min(self.timeout_s, 10.0))
+                    requests.post(f"{url}/cancel", timeout=min(self.timeout_s, 10.0)).raise_for_status()
                 except requests.RequestException:
                     logger.warning(
                         "[spark-openivm] failed to cancel timed-out Livy statement %s",
