@@ -32,7 +32,8 @@
       "openivm_running_windows": true,
       "openivm_grouped_windows": true,
       "openivm_compile_cache": true,
-      "openivm_query_log": true
+      "openivm_query_log": true,
+      "extended_spark_profile": true
     },
     "spark_tunables": {
       "refresh_adaptive_broadcast": false,
