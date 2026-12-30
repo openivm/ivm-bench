@@ -1,6 +1,11 @@
 ARG JDK_MAJOR=21
 ARG JDK_IMAGE=eclipse-temurin:${JDK_MAJOR}-jdk-jammy@sha256:d8f38a1b0dd10ea48bfdd161614157d29ef6154ca86371446dcd54cadcda8faf
 ARG MAVEN_IMAGE=maven:3.9-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320
+ARG SPARK_IMAGE=apache/spark:4.1.0@sha256:370ada682945240b41cc2785aeb0b12c1b276b5bb46fc3930ba6732726ed6836
+
+# Apache's image contains the signed Spark 4.1.0 Hadoop 3 distribution.
+# Copy only Spark; retain our pinned JDK and Livy runtime.
+FROM ${SPARK_IMAGE} AS spark-distribution
 
 # Livy master is the first line with Spark 4 / Scala 2.13 support (LIVY-1041); no
 # release carries it yet, so build a pinned commit.
@@ -19,7 +24,8 @@ RUN set -eu; \
     test "$(git rev-parse HEAD)" = "${LIVY_COMMIT}"
 COPY --from=livy-patches /ivm-ds.patch /tmp/ivm-ds.patch
 RUN git apply /tmp/ivm-ds.patch
-RUN set -eu; \
+RUN --mount=type=cache,id=ivm-bench-livy-maven,target=/root/.m2,sharing=locked \
+    set -eu; \
     mvn -B -ntp -pl assembly -am package \
         -DskipTests -DskipITs -Dmaven.javadoc.skip=true \
         -Dcheckstyle.skip -Dscalastyle.skip \
@@ -33,7 +39,6 @@ ARG JDK_MAJOR
 ARG SPARK_VERSION=4.1.0
 ARG SCALA_VERSION=2.13.17
 ARG DELTA_VERSION=4.2.0
-ARG SPARK_SHA512=fff7f929d98779b096a2d2395b1b9db1ce277660f3852dd45e1457c373013f2669074315252181a3cea291d8f3a726c70f7f9b247e723edbf8080f40888edde1
 ARG YQ_VERSION=v4.55.1
 ARG YQ_SHA256=6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
 ARG LIVY_COMMIT=d59ebeccac1ef19942532b139b5f85d0d25a7518
@@ -55,13 +60,7 @@ RUN set -eu; \
     echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c -; \
     chmod +x /usr/local/bin/yq
 
-RUN set -eu; \
-    curl -fsSL --retry 5 -o /tmp/spark.tgz \
-        "https://archive.apache.org/dist/spark/spark-${SPARK_VERSION}/spark-${SPARK_VERSION}-bin-hadoop3.tgz"; \
-    echo "${SPARK_SHA512}  /tmp/spark.tgz" | sha512sum -c -; \
-    tar -xzf /tmp/spark.tgz -C /opt; \
-    mv "/opt/spark-${SPARK_VERSION}-bin-hadoop3" /opt/spark; \
-    rm /tmp/spark.tgz
+COPY --from=spark-distribution --chown=0:0 /opt/spark /opt/spark
 
 # The Spark distribution ships neither Delta nor a SQL Server driver. Delta's
 # Jackson, RoaringBitmap and log4j dependencies are deliberately not added:
@@ -83,6 +82,7 @@ COPY --from=livy-builder /opt/livy /opt/livy
 # Fail the build if the labelled toolchain versions are not the ones in the image.
 RUN set -eu; \
     java -version 2>&1 | head -n1 | grep -q "\"${JDK_MAJOR}\."; \
+    test -f "/opt/spark/jars/spark-core_2.13-${SPARK_VERSION}.jar"; \
     test -f "/opt/spark/jars/scala-library-${SCALA_VERSION}.jar"; \
     test -f "/opt/spark/jars/delta-storage-${DELTA_VERSION}.jar"
 

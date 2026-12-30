@@ -338,7 +338,7 @@ class EngineRunner:
 
     def build_images(self) -> List[str]:
         """Build the engine stack images ahead of the timed run and return their image IDs."""
-        self._engine_mgr.build()
+        self._engine_mgr.build(timeout=7200)
         self._engine_mgr.pull_prebuilt()
         return self._engine_mgr.runtime_images()
 

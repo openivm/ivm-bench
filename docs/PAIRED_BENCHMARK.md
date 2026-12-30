@@ -36,11 +36,15 @@ leg, so nothing is rebuilt inside a timed region.
 
 ## Runtime and per-commit build
 
-The Spark and Spark OpenIVM images are public and need no registry secret: Spark 4.1.0 from the Apache archive
-(checksum-verified), JDK 21, Scala 2.13.17, Delta 4.2.0 and Apache Livy at the commit pinned by `LIVY_COMMIT` in
+The Spark and Spark OpenIVM images are public and need no registry secret: Spark 4.1.0's Hadoop 3 distribution
+is copied from the digest-pinned `apache/spark:4.1.0` image, avoiding archive downloads on cold runners.
+They retain JDK 21, Scala 2.13.17, Delta 4.2.0 and Apache Livy at the commit pinned by `LIVY_COMMIT` in
 `src/containers/spark/Dockerfile`. The shared TPC-DI Delta writer and batch loader use the same Spark, Scala and
 Delta versions. The TPC-DI generator is pinned to a `shannon-barrow/databricks-tpc-di` commit; the generator writes
 its revision next to the data (`.ivmbench-generator-revision`) and it is recorded as `source_pins_json.tpcdi_generator`.
+
+Livy's Maven dependencies use a BuildKit cache mount; the pinned source is still compiled on a cold cache.
+Each paired runtime Compose build has a two-hour timeout, outside the timed benchmark legs.
 
 `docker/docker-compose.spark-openivm-build.yml` builds the openivm-spark extension and its native bundle for one
 commit. The paired harness passes it the pins and target of that commit's `spark-ext/dev/pins.env` and
