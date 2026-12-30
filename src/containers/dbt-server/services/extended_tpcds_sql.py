@@ -18,6 +18,7 @@ import sqlglot
 from sqlglot import exp
 from services.spark_compiler_dialect import CompilerSpark
 from services.spark_openivm_sources import LivyClient
+from services.livy_driver_sessions import DriverSessions, Worker
 
 from services.compiler_bench.engines import _verify_probe
 from services import source_input_rows
@@ -69,6 +70,7 @@ def translate(sql, relations=None):
 
 class Connection:
     validation_livy = None
+    driver = None
 
     def __init__(self, engine, directory, manifest, options, *, initialize=False, validation=False):
         self.engine = engine
@@ -115,6 +117,8 @@ class Connection:
                 # Bootstrap in the existing default schema before creating the
                 # isolated workload namespace on this schema-enabled lakehouse.
                 values['schema'] = 'dbo'
+                # Concurrent models share the cores, as on the local engines.
+                values['spark_config']['conf']['spark.scheduler.mode'] = 'FAIR'
             credentials = FabricSparkCredentials.from_dict(values)
             dbt_connection = DbtConnection(type='fabricspark', name='extended-tpcds', credentials=credentials)
             self.handle = FabricSparkConnectionManager.open(dbt_connection).handle
@@ -126,8 +130,11 @@ class Connection:
         self.execute("SET TIME ZONE 'UTC'")
         if initialize:
             self.execute('CREATE SCHEMA ' + identifier(self.namespace))
+        self._enter_namespace()
+
+    def _enter_namespace(self):
         self.use(self.namespace)
-        if engine == 'fabric-openivm-jvm-35':
+        if self.engine == 'fabric-openivm-jvm-35':
             # Fabric owns the catalog location under Tables/<schema>. The
             # unqualified MV commands must write that same managed Delta path.
             from services import fabric
@@ -149,6 +156,10 @@ class Connection:
             raise RuntimeError('The local Spark connection has no live Livy session ID')
         return client
 
+    def start_workers(self, threads):
+        """Give Fabric's ``worker()`` sessions threads in this session's Spark driver."""
+        self.driver = DriverSessions(self.handle.handle, threads, self.timeout)
+
     def worker(self):
         """Isolate model/phase and cursor state; share the statement log."""
         session = copy.copy(self)
@@ -157,11 +168,14 @@ class Connection:
             # JVM against the same RocksDB catalog.
             session.handle = self._borrow_livy()
             return session
-        from services import databricks_enzyme_sources as src
-        session.handle = src.open_connection(self.timeout)
+        if self.driver is not None:
+            session.handle, session.driver = self.driver.worker(), None
+        else:
+            from services import databricks_enzyme_sources as src
+            session.handle = src.open_connection(self.timeout)
         session.phase, session.model_id = 'setup', None
         session.execute("SET TIME ZONE 'UTC'")
-        session.use(self.namespace)
+        session._enter_namespace()
         session.phase = getattr(self, 'phase', 'setup')
         return session
 
@@ -182,6 +196,9 @@ class Connection:
                 cursor.execute(sql)
                 if self.engine.startswith('databricks-'):
                     record['query_id'] = cursor.query_id
+                elif isinstance(cursor, Worker):
+                    # Excludes the wait for Livy, unlike duration_s.
+                    record['driver_duration_s'] = cursor.seconds
                 rows = [list(r) for r in cursor.fetchall()] if cursor.description else []
             finally:
                 # The Livy adapter returns its connection wrapper as the cursor;
@@ -229,6 +246,8 @@ class Connection:
         return '(SELECT ' + ', '.join(columns) + ' FROM ' + relation + ')'
 
     def close(self):
+        if self.driver is not None:
+            self.driver.close()
         self.handle.close()
 
 
@@ -565,22 +584,21 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         if batch_num > 1 and state.get('compute') != connection.compute:
             raise ValueError('compute configuration changed during the run')
         state['compute'] = connection.compute
-        threads = 1
-        if engine in LOCAL_DELTA_ENGINES:
+        if engine.startswith('databricks-'):
+            from services.databricks_openivm import model_threads
+            threads = model_threads()
+        else:
             requested = int(os.environ.get('SPARK_DBT_THREADS') or '8')
             if requested < 1:
                 raise ValueError('SPARK_DBT_THREADS must be a positive integer')
             threads = min(8, requested)
-        elif engine.startswith('databricks-'):
-            from services.databricks_openivm import model_threads
-            threads = model_threads()
-        previous_threads = state.get('model_concurrency', 1 if engine in LOCAL_DELTA_ENGINES else threads)
+        previous_threads = state.get('model_concurrency', threads if engine.startswith('databricks-') else 1)
         if batch_num > 1 and previous_threads != threads:
             raise ValueError('model concurrency changed during the run')
         state['model_concurrency'] = threads
         model_queries = queries(manifest, options, connection.namespace)
         graph = None
-        if engine in LOCAL_DELTA_ENGINES:
+        if not engine.startswith('databricks-'):
             from services.extended_tpcds import pipeline
             graph = model_graph(model_queries, connection.namespace, pipeline.mapping())
         from services.extended_tpcds_profile import BatchProfile
@@ -589,6 +607,8 @@ def run_batch(engine, batch_num, manifest_path, work_dir, options):
         if batch_num>1 and state.get('sql_identity') != sql_identity:
             raise ValueError('model definitions changed after initialization')
         state['sql_identity'] = sql_identity
+        if engine.startswith('fabric-'):
+            connection.start_workers(threads)
         state['dirty'] = True
         checkpoint.write_text(json.dumps(state))
         connection.phase = 'observer'
