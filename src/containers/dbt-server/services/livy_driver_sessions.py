@@ -206,6 +206,11 @@ PROGRAM = r'''object __OBJECT__ {
 FUNCTION = 'ivm_ds_driver_' + hashlib.sha256(PROGRAM.encode()).hexdigest()[:12]
 
 
+def _call(message, wait_ms):
+    # sql-catalog: exempt calls the driver program's own function, not workload SQL.
+    return f"SELECT {FUNCTION}('{message}', {wait_ms}L) AS reply FROM VALUES (1)"
+
+
 class StatementFailed(RuntimeError):
     """Livy ran a control statement and it failed."""
 
@@ -256,7 +261,7 @@ class DriverSessions:
 
     def _install(self):
         """Compile the program unless this Livy session has it, whoever put it there."""
-        probe = f"SELECT {FUNCTION}('', 1L) AS reply FROM VALUES (1)"
+        probe = _call('', 1)
         try:
             self._statement('sql', probe, attempts=1)
             return
@@ -356,10 +361,11 @@ class DriverSessions:
 
     def _dispatch(self, submit, cancel, ack, wait_ms, stop=False, outage_s=OUTAGE_S):
         """Exchange one message with the driver program; return its unacknowledged results."""
-        message = {'batch': self.token, 'threads': self.threads, 'submit': [[r.id, r.worker, r.sql] for r in submit], 'cancel': [r.id for r in cancel],
-                   'ack': ack, 'stop': stop}
+        message = {'batch': self.token, 'threads': self.threads,
+                   'submit': [[r.id, r.worker, r.sql] for r in submit],
+                   'cancel': [r.id for r in cancel], 'ack': ack, 'stop': stop}
         text = base64.b64encode(json.dumps(message).encode()).decode()
-        data = self._statement('sql', f"SELECT {FUNCTION}('{text}', {wait_ms}L) AS reply FROM VALUES (1)", outage_s)
+        data = self._statement('sql', _call(text, wait_ms), outage_s)
         return json.loads(data['application/json']['data'][0][0])
 
     def _statement(self, kind, code, outage_s=OUTAGE_S, attempts=2):
