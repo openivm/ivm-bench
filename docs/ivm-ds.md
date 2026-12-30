@@ -657,8 +657,19 @@ checkpoint stays dirty. Strict eligibility checks run on the same pool, all of
 them before the first model is built: a check that shared the workers with the
 builds would delay them, and that wait could not be taken out of the
 maintenance time afterwards. `eligibility_preflight_s` is the wall time of that
-pass, not the sum of the individual checks. Fabric stays serial
-(`model_concurrency: 1`).
+pass, not the sum of the individual checks.
+
+**Fabric and Fabric OpenIVM** follow the same rules with the same setting and
+default of eight. Fabric's Livy cannot be patched and runs one statement at a
+time, so a small Scala program in the driver runs the model SQL on its own
+threads, each worker with a new Spark session. Python sends SQL and collects
+results in short Livy statements. A run stays one Livy session and one Spark
+application, because OpenIVM accepts one writer. The program runs each statement
+once even when Livy loses a reply. `duration_s` of a statement includes the
+wait for Livy; `driver_duration_s` in the SQL log does not. Both engines use
+`spark.scheduler.mode=FAIR`. Earlier Fabric results ran models one by one
+(`model_concurrency: 1`) and are not comparable; `dbt_threads: 1` gives a serial
+run of the new path.
 
 **Databricks.** Both Databricks engines release a model once the models it reads
 have committed and run ready models on `databricks_dbt_threads` workers (8

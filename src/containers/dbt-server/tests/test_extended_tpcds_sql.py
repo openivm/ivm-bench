@@ -726,7 +726,7 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
 
         for engine, setting, expected in (('databricks-enzyme', '', 3), ('spark', '', 8),
                                           ('spark-openivm', '30', 8), ('spark-openivm', '1', 1),
-                                          ('fabric-jvm-35', '8', 1)):
+                                          ('fabric-jvm-35', '', 8), ('fabric-openivm-jvm-35', '1', 1)):
             with self.subTest(engine=engine), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder); manifest = root/'manifest.json'
                 manifest.write_text(json.dumps({'plan_id':'p', 'source_configuration':{}}))
@@ -743,14 +743,15 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                     # The fixture has no sources; collection reports, never fails the batch.
                     self.assertTrue(result['source_input_rows']['status'].startswith('error:KeyError'))
                     self.assertEqual(build.call_args.kwargs['threads'], expected)
+                    if engine.startswith('fabric-'):
+                        connection.start_workers.assert_called_once_with(expected)
+                    else:
+                        connection.start_workers.assert_not_called()
                     replay.reset_mock()
                     with patch.dict(os.environ, {'DATABRICKS_DBT_THREADS':'4','SPARK_DBT_THREADS':'4'}):
-                        if engine == 'databricks-enzyme' or engine in module.LOCAL_DELTA_ENGINES:
-                            with self.assertRaisesRegex(ValueError, 'model concurrency changed'):
-                                module.run_batch(engine, 2, manifest, root, {})
-                            replay.assert_not_called()
-                        else:
-                            self.assertEqual(module.run_batch(engine, 2, manifest, root, {})['model_concurrency'], expected)
+                        with self.assertRaisesRegex(ValueError, 'model concurrency changed'):
+                            module.run_batch(engine, 2, manifest, root, {})
+                        replay.assert_not_called()
 
     def test_source_input_rows_use_history_remotely_and_the_delta_log_locally(self):
         c = Mock(engine='databricks-enzyme', namespace='cat.ns')

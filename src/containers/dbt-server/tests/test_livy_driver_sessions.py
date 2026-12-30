@@ -1,0 +1,235 @@
+"""Concurrent Fabric models over one serial Livy session, against a fake driver."""
+import base64
+import json
+import os
+import re
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+os.environ['EXTENDED_TPCDS_WORKLOAD_DIR'] = str(Path(__file__).parents[3]/'workloads/extended-tpcds')
+
+import requests
+
+from services import extended_tpcds_sql as sql
+from services import livy_driver_sessions as sessions
+
+
+def response(status, body=None):
+    answer = requests.Response()
+    answer.status_code = status
+    answer._content = json.dumps(body or {'message': 'Statement not found'}).encode()
+    return answer
+
+
+class FakeLivy:
+    """Runs control statements one by one, as the Scala program would."""
+
+    def __init__(self, run):
+        self.run, self.changed = run, threading.Condition()
+        self.seen, self.done, self.cancelled, self.codes, self.outputs = set(), {}, [], [], []
+        self.faults = lambda method, count: None
+        self.calls = {'POST': 0, 'GET': 0}
+
+    def get_connect_url(self):
+        return 'http://livy'
+
+    def get_session_id(self):
+        return '42'
+
+    def get_headers(self):
+        return {'Authorization': 'Bearer t'}
+
+    def request(self, method, url, headers, timeout, json=None):
+        assert headers == self.get_headers()
+        if method == 'POST':
+            assert url == 'http://livy/sessions/42/statements' and json['kind'] == 'spark'
+            self.codes.append(json['code'])
+            self.outputs.append(self.statement(json['code']))
+            answer = response(200, {'id': len(self.outputs)-1, 'state': 'waiting'})
+        else:
+            answer = response(200, {'state': 'available', 'output': self.outputs[int(url.rsplit('/', 1)[1])]})
+        self.calls[method] += 1
+        fault = self.faults(method, self.calls[method])
+        if isinstance(fault, Exception):
+            raise fault
+        return answer if fault is None else fault
+
+    def finish(self, request, worker, statement):
+        try:
+            result = {'rows': self.run(worker, statement)}
+        except Exception as error:
+            result = {'error': str(error)}
+        with self.changed:
+            self.done.setdefault(request, {'id': request, 'seconds': 0.5, **result})
+            self.changed.notify_all()
+
+    def statement(self, code):
+        last = code.splitlines()[-1]
+        if '.dispatch(' in last:
+            message = json.loads(base64.b64decode(''.join(re.findall('"([^"]*)"', last))))
+            with self.changed:
+                for request in message['ack']:
+                    self.done.pop(request, None)
+            for request, worker, statement in message['submit']:
+                if request not in self.seen:
+                    self.seen.add(request)
+                    threading.Thread(target=self.finish, args=(request, worker, statement), daemon=True).start()
+            with self.changed:
+                for request in message['cancel']:
+                    self.cancelled.append(request)
+                    self.done.setdefault(request, {'id': request, 'seconds': 0, 'error': 'cancelled'})
+                self.changed.wait_for(lambda: self.done, 0.02)
+        with self.changed:
+            text = base64.b64encode(json.dumps(list(self.done.values())).encode()).decode()
+        return {'status': 'ok', 'data': {'text/plain': f'defined object x\n__IVM_DS__{text}__\n'}}
+
+
+class DriverSessionsTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sessions.time, 'sleep'))
+
+    def open(self, run, threads=8, timeout=60):
+        livy = FakeLivy(run)
+        self.enterContext(patch.object(sessions.requests, 'Session', return_value=livy))
+        driver = sessions.DriverSessions(livy, threads, timeout)
+        return livy, driver
+
+    def connection(self, run, engine='fabric-openivm-jvm-35', threads=8):
+        livy = FakeLivy(run)
+        self.enterContext(patch.object(sessions.requests, 'Session', return_value=livy))
+        self.enterContext(patch('services.fabric.onelake_abfss', side_effect=lambda path: 'abfss://x/'+path))
+        connection = sql.Connection.__new__(sql.Connection)
+        connection.engine, connection.schema, connection.catalog = engine, 'xt', 'lake'
+        connection.timeout, connection.statements, connection.phase = 60, [], 'maintenance'
+        connection.handle = Mock(handle=livy)
+        connection.start_workers(threads)
+        self.addCleanup(connection.close)
+        return livy, connection
+
+    def test_ready_models_overlap_and_children_wait_for_their_parents(self):
+        queries = {'child':'SELECT * FROM lake.xt.a', 'a':'SELECT 1 AS id', 'b':'SELECT 2 AS id'}
+        for engine, command in (('fabric-openivm-jvm-35', 'REFRESH MATERIALIZED VIEW `a`'),
+                                ('fabric-jvm-35', 'INSERT OVERWRITE `a` SELECT 1 AS id')):
+            with self.subTest(engine=engine):
+                roots, child, state, ran, settings = threading.Barrier(2, timeout=5), threading.Event(), {}, [], {}
+
+                def run(worker, statement):
+                    if statement.startswith(('SET', 'USE')):
+                        settings.setdefault(worker, []).append(statement)
+                        return []
+                    ran.append(statement)
+                    if '`child`' in statement:
+                        self.assertIn('a', state['materializations'])
+                        child.set()
+                    else:
+                        roots.wait()
+                        if '`b`' in statement:
+                            self.assertTrue(child.wait(5))
+                    return []
+                livy, connection = self.connection(run, engine)
+                self.assertEqual(list(sql.build(connection, queries, state, threads=8)), list(queries))
+                self.assertIn(command, ran)
+                self.assertEqual(len(ran), 3)
+                expected = ["SET TIME ZONE 'UTC'", 'USE `lake`.`xt`']
+                if 'openivm' in engine:
+                    expected += ['SET spark.openivm.managedTablesRoot=abfss://x/Tables/xt',
+                                 'SET spark.openivm.catalogPreservesColumnCase=true']
+                self.assertGreaterEqual(len(settings), 2)
+                self.assertEqual(list(settings.values()), [expected]*len(settings))
+                maintenance = [s for s in connection.statements if s['phase'] == 'maintenance']
+                self.assertCountEqual([s['model_id'] for s in maintenance], queries)
+                self.assertEqual({s['driver_duration_s'] for s in maintenance}, {0.5})
+                connection.handle.cursor.assert_not_called()
+
+    def test_failed_model_stops_dependants_and_keeps_the_spark_message(self):
+        both, ran = threading.Barrier(2, timeout=5), []
+
+        def run(worker, statement):
+            if statement.startswith('REFRESH'):
+                ran.append(statement.split('`')[1])
+                both.wait()
+                if '`a`' in statement:
+                    raise RuntimeError('AnalysisException: [COLUMN_NOT_FOUND] real message')
+            return []
+        _, connection = self.connection(run)
+        state = {}
+        with self.assertLogs(level='ERROR'), self.assertRaisesRegex(RuntimeError, 'COLUMN_NOT_FOUND. real message'):
+            sql.build(connection, {'a':'SELECT 1', 'b':'SELECT 2', 'child':'SELECT * FROM lake.xt.a'}, state, threads=8)
+        self.assertCountEqual(ran, ['a', 'b'])
+        # The active worker drained before the error left.
+        self.assertEqual({s['model_id']: s['status'] for s in connection.statements if s['phase'] == 'maintenance'},
+                         {'a': 'failed', 'b': 'completed'})
+
+    def test_preflight_setting_reaches_only_the_checking_sessions(self):
+        verdict = json.dumps({'eligible':True, 'source_tables':['s'], 'refresh_type_name':'X',
+                              'compile_refresh_type_name':'X', 'reason':''})
+        by_worker = {}
+
+        def run(worker, statement):
+            by_worker.setdefault(worker, []).append(statement)
+            return [[verdict]] if statement.startswith('EXPLAIN') else []
+        _, connection = self.connection(run)
+        connection.handle.cursor.return_value.description = None
+        sql.build(connection, {'m':'SELECT 1'}, {}, initial=True, fallback_policy='strict', threads=8)
+        check, build = by_worker.values()
+        self.assertEqual(check[-2:], ['SET spark.openivm.explain.standIns=true', 'EXPLAIN CREATE MATERIALIZED VIEW `m` AS SELECT 1'])
+        self.assertEqual(build[-1], 'CREATE MATERIALIZED VIEW `m` AS SELECT 1')
+        self.assertFalse([s for s in build if 'standIns' in s])
+
+    def test_lost_statements_are_sent_again_but_sql_runs_once(self):
+        faults = {'refused': lambda method, n: response(503) if method == 'POST' and n % 2 else None,
+                  'throttled': lambda method, n: response(429) if n % 2 else None,
+                  'answer lost': lambda method, n: requests.ConnectionError('reset') if n % 2 else None,
+                  'result lost': lambda method, n: response(404) if method == 'GET' and n % 7 else None}
+        for name, fault in faults.items():
+            with self.subTest(name):
+                ran = []
+                livy, driver = self.open(lambda worker, statement: ran.append(statement) or [[len(statement)]])
+                livy.faults = fault
+                worker = driver.worker()
+                with self.assertLogs(level='WARNING') if name == 'result lost' else patch.object(sessions.logging, 'debug'):
+                    for statement in ('INSERT 1', 'INSERT 22'):
+                        worker.execute(statement)
+                        self.assertEqual(worker.fetchall(), [[len(statement)]])
+                driver.close()
+                self.assertEqual(ran, ['INSERT 1', 'INSERT 22'])
+                self.assertGreater(len(livy.codes), len(set(livy.codes)))
+
+    def test_rejected_control_statement_fails_waiting_and_later_sql(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        livy, driver = self.open(lambda worker, statement: release.wait(5) and [])
+        livy.faults = lambda method, n: response(400, {'message': 'session is dead'}) if n > 2 else None
+        for _ in range(2):
+            with self.assertLogs(level='ERROR') if not driver.failure else patch.object(sessions.logging, 'debug'), \
+                    self.assertRaisesRegex(RuntimeError, 'session is dead'):
+                driver.worker().execute('INSERT 1')
+        with self.assertLogs(level='ERROR'):
+            driver.close()
+
+    def test_timeout_cancels_the_statement_once(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        livy, driver = self.open(lambda worker, statement: release.wait(5) and [], timeout=0.05)
+        with self.assertRaisesRegex(TimeoutError, '0.05s timeout'):
+            driver.worker().execute('REFRESH')
+        self.assertEqual(livy.cancelled, list(livy.seen))
+        driver.close()
+        self.assertTrue(livy.codes[-1].endswith('.shutdown()'))
+
+    def test_large_sql_is_split_below_the_jvm_constant_limit(self):
+        statement = "SELECT 'é" + 'x'*150000 + "'"
+        ran = []
+        livy, driver = self.open(lambda worker, received: ran.append(received) or [])
+        driver.worker().execute(statement)
+        driver.close()
+        self.assertEqual(ran, [statement])
+        self.assertLess(max(len(text) for code in livy.codes for text in re.findall('"([^"]*)"', code)), 65535)
+
+
+if __name__ == '__main__':
+    unittest.main()
