@@ -416,7 +416,7 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
             if initial:
                 if connection.engine == 'databricks-enzyme':
                     clause = ' REFRESH POLICY '+policy
-                elif connection.engine == 'spark-openivm' and previous.get('classification') == 'incremental':
+                elif previous.get('classification') == 'incremental':
                     # Strict runs must stay incremental: the engine rejects any
                     # runtime full refresh instead of silently running one.
                     clause = ' REFRESH POLICY INCREMENTAL STRICT'

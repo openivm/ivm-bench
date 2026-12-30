@@ -157,8 +157,7 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                         self.assertEqual(sql[2],'SET spark.openivm.explain.standIns=false')
                         self.assertTrue(sql[3].startswith('DROP TABLE IF EXISTS'))
                         self.assertTrue(sql[4].startswith('CREATE MATERIALIZED VIEW'))
-                        strict_policy = engine == 'spark-openivm' and eligible
-                        self.assertEqual('REFRESH POLICY INCREMENTAL STRICT' in sql[4], strict_policy)
+                        self.assertEqual('REFRESH POLICY INCREMENTAL STRICT' in sql[4], eligible)
                         expected='incremental' if eligible else 'static'
                         self.assertEqual(state['materializations']['m']['classification'],expected)
                         module.build(c,{'m':'SELECT 1'},state,fallback_policy='strict')
