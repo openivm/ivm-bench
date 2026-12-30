@@ -19,7 +19,7 @@
       "mode": "insertion",
       "report_date": "2002-12-31",
       "batches": 2,
-      "statement_timeout_s": 3600,
+      "statement_timeout_s": 7200,
       "fallback_policy": "strict",
       "validation_timeout_s": 14400
     },
@@ -32,7 +32,8 @@
       "openivm_running_windows": true,
       "openivm_grouped_windows": true,
       "openivm_compile_cache": true,
-      "openivm_query_log": true
+      "openivm_query_log": true,
+      "extended_spark_profile": true
     },
     "spark_tunables": {
       "refresh_adaptive_broadcast": false,
@@ -41,7 +42,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF100 v6, insertion, one daily refresh, fabric pair on openivm-spark PR 680, serial, validation OFF, profiling ON"
+      "label": "IVM-DS SF100 v6, insertion, one daily refresh, fabric pair, openivm-spark PR 686, eight concurrent models, validation OFF, profiling ON"
     }
   ]
 }
