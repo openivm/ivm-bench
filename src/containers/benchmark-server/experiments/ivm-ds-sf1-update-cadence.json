@@ -12,7 +12,6 @@
       "fabric-jvm-35",
       "fabric-openivm-jvm-35",
       "feldera",
-      "dbspnet",
       "materialize-emulator"
     ],
     "schedule": "serial",

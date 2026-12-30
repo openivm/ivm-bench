@@ -33,7 +33,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF1 materialize-emulator, native maintained 96-model DAG, one daily refresh, validation ON"
+      "label": "IVM-DS SF1 materialize-emulator, native maintained 96-model DAG, two daily refreshes, validation ON"
     }
   ]
 }

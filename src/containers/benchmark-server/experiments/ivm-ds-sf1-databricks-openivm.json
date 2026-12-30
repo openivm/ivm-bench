@@ -34,7 +34,7 @@
   },
   "experiments": [
     {
-      "label": "IVM-DS SF1 databricks-openivm, one daily refresh, serverless verified, validation ON"
+      "label": "IVM-DS SF1 databricks-openivm, two daily refreshes, serverless verified, validation ON"
     }
   ]
 }
