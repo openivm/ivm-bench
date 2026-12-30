@@ -197,7 +197,7 @@ class DriverSessionsTest(unittest.TestCase):
         sql.build(connection, {'m':'SELECT 1'}, {}, initial=True, fallback_policy='strict', threads=8)
         check, build = by_worker.values()
         self.assertEqual(check[-2:], ['SET spark.openivm.explain.standIns=true', 'EXPLAIN CREATE MATERIALIZED VIEW `m` AS SELECT 1'])
-        self.assertEqual(build[-1], 'CREATE MATERIALIZED VIEW `m` AS SELECT 1')
+        self.assertEqual(build[-1], 'CREATE MATERIALIZED VIEW `m` REFRESH POLICY INCREMENTAL STRICT AS SELECT 1')
         self.assertFalse([s for s in build if 'standIns' in s])
 
     def test_lost_statements_are_sent_again_but_sql_runs_once(self):
