@@ -663,8 +663,9 @@ pass, not the sum of the individual checks.
 default of eight. Fabric's Livy cannot be patched and runs one statement at a
 time, so a small Scala program in the driver runs the model SQL on its own
 threads, each worker with a new Spark session. Python sends SQL and collects
-results through a temporary SQL function, so only the program itself is compiled.
-These statements also appear in Spark's SQL history. A run stays one Livy session and one Spark
+results through a temporary SQL function, so the program is compiled once per
+Livy session and every batch reuses it with new threads. These statements also
+appear in Spark's SQL history. A run stays one Livy session and one Spark
 application, because OpenIVM accepts one writer. The program runs each statement
 once even when Livy loses a reply. `duration_s` of a statement includes the
 wait for Livy; `driver_duration_s` in the SQL log does not. Both engines use

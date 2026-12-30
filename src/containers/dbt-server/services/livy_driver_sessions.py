@@ -7,15 +7,19 @@ small Scala program in the driver owns the threads and one ``spark.newSession()`
 per worker. One Python thread sends new SQL to it and collects finished results
 in short Livy statements.
 
-The program is compiled once and registers a temporary SQL function. Control
-statements call that function in SQL: every further Scala statement would add
-a line to the interpreter, whose compiler fails after a few hundred of them.
+The program is compiled once per Livy session and registers a temporary SQL
+function, which control statements call. Compiling Scala is the fragile part on
+Fabric: every statement adds a line to the interpreter, whose compiler fails
+after a few hundred of them and sometimes on a second copy of the program.
+Later batches therefore find the function and start with their own threads,
+sessions and results.
 
 Livy can lose a statement or its result. The program runs an identifier once and
 keeps a result until it is acknowledged, so a control statement can always be
 sent again without running any SQL twice.
 """
 import base64
+import hashlib
 import json
 import logging
 import threading
@@ -41,109 +45,169 @@ OUTAGE_S = 600
 MISSING_POLLS = 6
 
 # Scala 2.12 and 2.13. Livy feeds a statement to the interpreter line by line,
-# so only the last line of the object may complete it.
-PROGRAM = r'''object __NAME__ {
+# so only the last line of the object may complete it. No function literals: on
+# Fabric their types are what a later compile in a session failed on.
+PROGRAM = r'''object __OBJECT__ {
   import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-  import java.util.concurrent.{ConcurrentHashMap, Executors, Future, ThreadFactory, ThreadPoolExecutor}
-  import org.apache.spark.sql.SparkSession
+  import java.util.concurrent.{Callable, ConcurrentHashMap, Executors, Future, LinkedBlockingQueue, ThreadFactory, ThreadPoolExecutor, TimeUnit}
+  import org.apache.spark.sql.{Row, SparkSession}
   import org.apache.spark.sql.api.java.UDF2
   import org.apache.spark.sql.types.StringType
 
   private val root: SparkSession = spark
   private val json = new ObjectMapper()
-  private val sessions = new ConcurrentHashMap[String, SparkSession]()
-  private val tasks = new ConcurrentHashMap[String, Future[_]]()
-  private val done = new java.util.LinkedHashMap[String, String]()
-  private val pool = Executors.newFixedThreadPool(__THREADS__, new ThreadFactory {
+  private val daemons = new ThreadFactory {
     override def newThread(task: Runnable): Thread = {
       val thread = new Thread(task, "ivm-ds-model")
       thread.setDaemon(true)
       thread
     }
-  })
+  }
+  // Threads inherit the class loader and Spark properties of their creator. This
+  // one is the child of the Scala statement and creates every batch's threads; a
+  // control statement would pass on its own SQL execution.
+  private val launcher = Executors.newSingleThreadExecutor(daemons)
+  private val batches = new java.util.HashSet[String]()
+  private var batch: Batch = null
 
   // newSession() drops what was SET on the Livy session. Settings that Spark
   // refuses to change at run time are the application's and already shared.
   private def open(): SparkSession = {
     val created = root.newSession()
-    root.conf.getAll.foreach { case (key, value) =>
-      if (!created.conf.getOption(key).contains(value)) scala.util.Try(created.conf.set(key, value))
+    val settings = root.conf.getAll.iterator
+    while (settings.hasNext) {
+      val (key, value) = settings.next()
+      if (created.conf.getOption(key) != Some(value))
+        try created.conf.set(key, value) catch { case _: Exception => }
     }
     created
   }
 
   // JSON values as Livy's SQL interpreter returns them; other types as text.
-  private def cell(value: Any): Any = value match {
-    case null | _: String | _: Boolean | _: java.lang.Number => value
-    case other => other.toString
-  }
-
-  private def finish(id: String, key: String, value: Any, seconds: Double): Unit = {
-    val result = new java.util.LinkedHashMap[String, Any]()
-    result.put("id", id)
-    result.put(key, value)
-    result.put("seconds", seconds)
-    val text = json.writeValueAsString(result)
-    done.synchronized { done.putIfAbsent(id, text); done.notifyAll() }
-  }
-
-  private def execute(id: String, worker: String, sql: String): Unit = {
-    val started = System.nanoTime()
-    def seconds = (System.nanoTime() - started) / 1e9
-    try Console.withOut(System.err) {
-      root.sparkContext.setJobGroup(id, sql.take(200), true)
-      // Without an allocation file, each pool gets a fair share of the cores.
-      root.sparkContext.setLocalProperty("spark.scheduler.pool", worker)
-      val session = sessions.computeIfAbsent(worker, (_: String) => open())
-      finish(id, "rows", session.sql(sql).collect().map(_.toSeq.map(cell).toArray[Any]), seconds)
-    } catch {
-      case error: Throwable =>
-        finish(id, "error", Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8)
-          .map(_.toString).mkString("\nCaused by: "), seconds)
+  private def cells(rows: Array[Row]): Array[Array[Any]] = {
+    val result = new Array[Array[Any]](rows.length)
+    var r = 0
+    while (r < rows.length) {
+      result(r) = new Array[Any](rows(r).length)
+      var c = 0
+      while (c < rows(r).length) {
+        result(r)(c) = rows(r).get(c) match {
+          case value @ (null | _: String | _: Boolean | _: java.lang.Number) => value
+          case other => other.toString
+        }
+        c += 1
+      }
+      r += 1
     }
+    result
   }
 
-  private def cancel(id: String): Unit = {
-    tasks.get(id).cancel(true)
-    root.sparkContext.cancelJobGroup(id)
-    finish(id, "error", "cancelled", 0)
-  }
-
-  private def dispatch(encoded: String, waitMs: Long): String = {
-    val message = json.readTree(java.util.Base64.getDecoder.decode(encoded))
-    message.get("ack").forEach((id: JsonNode) => done.synchronized { done.remove(id.asText); () })
-    message.get("submit").forEach { (item: JsonNode) =>
-      val id = item.get(0).asText
-      val task: Runnable = () => execute(id, item.get(1).asText, item.get(2).asText)
-      if (!tasks.containsKey(id)) tasks.put(id, pool.submit(task))
-      ()
+  private def describe(error: Throwable): String = {
+    var text = error.toString
+    var cause = error.getCause
+    while (cause != null && text.length < 4000) {
+      text += "\nCaused by: " + cause
+      cause = cause.getCause
     }
-    message.get("cancel").forEach((id: JsonNode) => cancel(id.asText))
-    if (message.get("stop").asBoolean) {
-      tasks.forEach((id: String, task: Future[_]) => if (!task.isDone) cancel(id))
+    text
+  }
+
+  private class Batch(val id: String, threads: Int) {
+    private val sessions = new ConcurrentHashMap[String, SparkSession]()
+    private val tasks = new ConcurrentHashMap[String, Future[_]]()
+    private val done = new java.util.LinkedHashMap[String, String]()
+    private val pool = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue[Runnable](), daemons)
+    pool.prestartAllCoreThreads()
+
+    private def finish(task: String, key: String, value: Any, started: Long): Unit = {
+      val result = new java.util.LinkedHashMap[String, Any]()
+      result.put("id", task)
+      result.put(key, value)
+      result.put("seconds", (System.nanoTime() - started) / 1e9)
+      val text = json.writeValueAsString(result)
+      done.synchronized { done.putIfAbsent(task, text); done.notifyAll() }
+    }
+
+    private def execute(task: String, worker: String, sql: String): Unit = {
+      val started = System.nanoTime()
+      try {
+        root.sparkContext.setJobGroup(task, sql.substring(0, Math.min(sql.length, 200)), true)
+        // Without an allocation file, each pool gets a fair share of the cores.
+        root.sparkContext.setLocalProperty("spark.scheduler.pool", worker)
+        if (!sessions.containsKey(worker)) sessions.put(worker, open())
+        finish(task, "rows", cells(sessions.get(worker).sql(sql).collect()), started)
+      } catch { case error: Throwable => finish(task, "error", describe(error), started) }
+    }
+
+    def submit(task: String, worker: String, sql: String): Unit =
+      if (!tasks.containsKey(task)) tasks.put(task, pool.submit(new Runnable { override def run(): Unit = execute(task, worker, sql) }))
+
+    def cancel(task: String): Unit = {
+      tasks.get(task).cancel(true)
+      root.sparkContext.cancelJobGroup(task)
+      finish(task, "error", "cancelled", System.nanoTime())
+    }
+
+    def acknowledge(task: String): Unit = done.synchronized { done.remove(task) }
+
+    def stop(): Unit = {
+      val all = tasks.keySet.iterator
+      while (all.hasNext) {
+        val task = all.next()
+        if (!tasks.get(task).isDone) cancel(task)
+      }
       pool.shutdownNow()
       sessions.clear()
     }
-    done.synchronized {
+
+    def results(waitMs: Long): String = done.synchronized {
       if (done.isEmpty) done.wait(waitMs)
       "[" + String.join(",", done.values) + "]"
     }
   }
 
+  private def dispatch(encoded: String, waitMs: Long): String = {
+    val message = json.readTree(java.util.Base64.getDecoder.decode(encoded))
+    val id = message.get("batch").asText
+    // A batch starts with its first message and ends the one before it. Results
+    // that arrive later stay with that one; its repeated messages fail here.
+    if (batches.add(id)) {
+      if (batch != null) batch.stop()
+      batch = launcher.submit(new Callable[Batch] { override def call(): Batch = new Batch(id, message.get("threads").asInt) }).get()
+    }
+    require(batch.id == id, "a later batch replaced this one")
+    val ack = message.get("ack").elements
+    while (ack.hasNext) batch.acknowledge(ack.next().asText)
+    val submit = message.get("submit").elements
+    while (submit.hasNext) {
+      val item: JsonNode = submit.next()
+      batch.submit(item.get(0).asText, item.get(1).asText, item.get(2).asText)
+    }
+    val cancel = message.get("cancel").elements
+    while (cancel.hasNext) batch.cancel(cancel.next().asText)
+    if (message.get("stop").asBoolean) batch.stop()
+    batch.results(waitMs)
+  }
+
   // Over a literal one-row table, Spark's optimizer evaluates a deterministic
   // function on the driver (ConvertToLocalRelation). Without that table it
   // would run as a job on an executor.
-  def start(): Unit = {
-    // Threads inherit the class loader and Spark properties of this statement.
-    pool.asInstanceOf[ThreadPoolExecutor].prestartAllCoreThreads()
-    root.udf.register("__NAME__", new UDF2[String, java.lang.Long, String] {
+  def register(name: String): Unit = {
+    launcher.submit(new Runnable { override def run(): Unit = () }).get()
+    root.udf.register(name, new UDF2[String, java.lang.Long, String] {
       override def call(encoded: String, waitMs: java.lang.Long): String = {
         require(org.apache.spark.TaskContext.get() == null, "control statement left the driver")
-        dispatch(encoded, waitMs)
+        if (encoded.isEmpty) "[]" else dispatch(encoded, waitMs)
       }
     }, StringType)
   }
 }'''
+# A changed program never meets the function of an older one.
+FUNCTION = 'ivm_ds_driver_' + hashlib.sha256(PROGRAM.encode()).hexdigest()[:12]
+
+
+class StatementFailed(RuntimeError):
+    """Livy ran a control statement and it failed."""
 
 
 @dataclass
@@ -179,20 +243,41 @@ class Worker:
 
 
 class DriverSessions:
-    def __init__(self, livy, threads, timeout_s):
+    def __init__(self, livy, timeout_s):
         """``livy`` is the adapter's open connection, which keeps owning the session."""
-        self.livy, self.threads, self.timeout_s = livy, threads, timeout_s
+        self.livy, self.timeout_s = livy, timeout_s
         self.url = f'{livy.get_connect_url()}/sessions/{livy.get_session_id()}/statements'
         self.http = requests.Session()
-        self.token = 'ivm-ds-' + uuid4().hex[:12]
-        self.name = self.token.replace('-', '_')
+        self.next_call = 0.0
         self.changed = threading.Condition()
         self.count, self.waiting, self.outgoing, self.received = 0, {}, [], []
-        self.closing, self.failure = False, None
-        self.next_call = 0.0
-        self._statement('spark', PROGRAM.replace('__NAME__', self.name).replace('__THREADS__', str(threads))
-                        + f'\n{self.name}.start()')
+        self.closing, self.failure, self.thread = False, None, None
+        self._install()
+
+    def _install(self):
+        """Compile the program unless this Livy session has it, whoever put it there."""
+        probe = f"SELECT {FUNCTION}('', 1L) AS reply FROM VALUES (1)"
+        try:
+            self._statement('sql', probe, attempts=1)
+            return
+        except StatementFailed as error:
+            logging.info('Compiling the Spark driver program: %s', error)
+        for last in (False, True):
+            # A name that failed to compile stays broken in the interpreter.
+            name = 'ivm_ds_' + uuid4().hex[:12]
+            try:
+                self._statement('spark', PROGRAM.replace('__OBJECT__', name) + f'\n{name}.register("{FUNCTION}")', attempts=1)
+                break
+            except StatementFailed:
+                if last:
+                    raise
+                logging.exception('Compiling the Spark driver program again under another name')
         # Fails here, before any model runs, if SQL cannot see the function.
+        self._statement('sql', probe)
+
+    def start(self, threads):
+        """Begin a batch with ``threads`` new driver threads, replacing the one before."""
+        self.threads, self.token = threads, 'ivm-ds-' + uuid4().hex[:12]
         self._dispatch([], [], [], 1)
         self.thread = threading.Thread(target=self._run, name='livy-driver-sessions', daemon=True)
         self.thread.start()
@@ -223,6 +308,8 @@ class DriverSessions:
         with self.changed:
             self.closing = True
             self.changed.notify_all()
+        if self.thread is None:
+            return
         self.thread.join()
         try:
             self._dispatch([], [], [], 1, stop=True, outage_s=60)
@@ -269,16 +356,15 @@ class DriverSessions:
 
     def _dispatch(self, submit, cancel, ack, wait_ms, stop=False, outage_s=OUTAGE_S):
         """Exchange one message with the driver program; return its unacknowledged results."""
-        message = {'submit': [[r.id, r.worker, r.sql] for r in submit], 'cancel': [r.id for r in cancel],
+        message = {'batch': self.token, 'threads': self.threads, 'submit': [[r.id, r.worker, r.sql] for r in submit], 'cancel': [r.id for r in cancel],
                    'ack': ack, 'stop': stop}
         text = base64.b64encode(json.dumps(message).encode()).decode()
-        data = self._statement('sql', f"SELECT {self.name}('{text}', {wait_ms}L) AS reply FROM VALUES (1)", outage_s)
+        data = self._statement('sql', f"SELECT {FUNCTION}('{text}', {wait_ms}L) AS reply FROM VALUES (1)", outage_s)
         return json.loads(data['application/json']['data'][0][0])
 
-    def _statement(self, kind, code, outage_s=OUTAGE_S):
+    def _statement(self, kind, code, outage_s=OUTAGE_S, attempts=2):
         """Run one repeatable control statement and return its output data."""
         deadline = time.monotonic() + outage_s
-        failed = False
         while True:
             statement = self._request('POST', self.url, deadline, json={'code': code, 'kind': kind})
             url, problem = f'{self.url}/{statement["id"]}', 'lost by Livy'
@@ -286,9 +372,9 @@ class DriverSessions:
                 state, output = body.get('state'), body.get('output') or {}
                 if state in ('error', 'cancelled', 'cancelling') or output.get('status') == 'error':
                     problem = ' '.join(f'{output.get("ename")}: {output.get("evalue")}'.split())
-                    if failed:
-                        raise RuntimeError('Spark driver control statement failed twice: ' + problem[:300])
-                    failed = True
+                    attempts -= 1
+                    if not attempts:
+                        raise StatementFailed('Spark driver control statement failed: ' + problem[:300])
                     break
                 # A completed state can precede its output.
                 if state == 'available' and output:

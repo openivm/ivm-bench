@@ -126,6 +126,8 @@ class Connection:
                 self.livy_url = credentials.livy_url
                 if validation:
                     self.validation_livy = self._borrow_livy()
+            elif not validation:
+                self.driver = DriverSessions(self.handle.handle, self.timeout)
             self.catalog = values['lakehouse'] if engine.startswith('fabric-') else None
         self.execute("SET TIME ZONE 'UTC'")
         if initialize:
@@ -158,7 +160,7 @@ class Connection:
 
     def start_workers(self, threads):
         """Give Fabric's ``worker()`` sessions threads in this session's Spark driver."""
-        self.driver = DriverSessions(self.handle.handle, threads, self.timeout)
+        self.driver.start(threads)
 
     def worker(self):
         """Isolate model/phase and cursor state; share the statement log."""
