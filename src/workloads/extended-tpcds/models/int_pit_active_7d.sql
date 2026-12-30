@@ -37,7 +37,7 @@ FROM (
       csr.report_as_of_date,
       ROW_NUMBER() OVER (
         PARTITION BY csr.engagement_registry_key
-        ORDER BY COALESCE(csr.observation_time, csr.ingestion_time) DESC, csr.assessment_key DESC
+        ORDER BY COALESCE(csr.observation_time, csr.ingestion_time) DESC, csr.assessment_key DESC, csr.report_as_of_date DESC
       ) AS rn
     FROM (
       SELECT

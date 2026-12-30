@@ -750,6 +750,8 @@ flowchart LR
 `ext_report_date` gets one row when a day closes, and `stg_report_date` keeps the
 latest, so each daily refresh advances the date by one day. The calendar spine, the raw
 status history and the three point-in-time models join it with a date-range predicate.
+The point-in-time models also rank by the date last. It is the same on every row, but
+strict incremental engines require an ordering that no two different rows can tie on.
 Rows therefore leave a window without any change to their own source, and every row of
 the nine point-in-time facts changes because it carries the date. Three things keep the
 date after the last refresh as a literal: the month-grained retention filters in
