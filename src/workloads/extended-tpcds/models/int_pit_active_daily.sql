@@ -1,4 +1,5 @@
 SELECT
+  lis.report_as_of_date,
   lis.engagement_registry_key,
   lis.assessment_key,
   COALESCE(dc.household_key, 1) AS household_key,
@@ -27,11 +28,13 @@ SELECT
 FROM (
   SELECT
     x.engagement_registry_key,
-    x.assessment_key
+    x.assessment_key,
+    x.report_as_of_date
   FROM (
     SELECT
       csr.engagement_registry_key,
       csr.assessment_key,
+      csr.report_as_of_date,
       ROW_NUMBER() OVER (
         PARTITION BY csr.engagement_registry_key
         ORDER BY COALESCE(csr.observation_time, csr.ingestion_time) DESC, csr.assessment_key DESC
@@ -41,27 +44,29 @@ FROM (
         isf.engagement_registry_key,
         isf.observation_time,
         isf.ingestion_time,
-        isf.assessment_key
+        isf.assessment_key,
+        r.report_date AS report_as_of_date
       FROM stg_engagement_status_events AS isf
       INNER JOIN int_engagement_eligible_active AS ei
         ON isf.engagement_registry_key = ei.engagement_registry_key
+      INNER JOIN stg_report_date AS r
+        ON isf.event_date BETWEEN r.report_date + INTERVAL (-0) DAY AND r.report_date
       WHERE
         ei.activity_mode = 'observed'
-        AND isf.event_date >= TRY_CAST('__REPORT_DATE__' AS DATE) + INTERVAL (-0) DAY
-        AND isf.event_date <= TRY_CAST('__REPORT_DATE__' AS DATE)
       UNION ALL
       SELECT
         isf.engagement_registry_key,
         isf.observation_time,
         isf.ingestion_time,
-        isf.assessment_key
+        isf.assessment_key,
+        r.report_date AS report_as_of_date
       FROM stg_engagement_status_events AS isf
       INNER JOIN int_engagement_eligible_active AS ei
         ON isf.engagement_registry_key = ei.engagement_registry_key
+      INNER JOIN stg_report_date AS r
+        ON CAST(isf.observation_time AS DATE) BETWEEN r.report_date + INTERVAL (-0) DAY AND r.report_date
       WHERE
         ei.activity_mode = 'reported'
-        AND CAST(isf.observation_time AS DATE) >= TRY_CAST('__REPORT_DATE__' AS DATE) + INTERVAL (-0) DAY
-        AND CAST(isf.observation_time AS DATE) <= TRY_CAST('__REPORT_DATE__' AS DATE)
     ) AS csr
   ) AS x
   WHERE

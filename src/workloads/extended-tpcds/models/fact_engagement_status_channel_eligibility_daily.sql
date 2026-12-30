@@ -18,7 +18,7 @@ SELECT
   TRY_CAST(COALESCE(m.parent_limit_sum, 0) AS INT) AS parent_limit_sum
 FROM (
   SELECT
-    TRY_CAST('__REPORT_DATE__' AS DATE) AS report_as_of_date,
+    report_as_of_date,
     household_key,
     product_version_key,
     product_tier_key,
@@ -32,6 +32,7 @@ FROM (
     SUM(allocated_units) AS allocated_unit_count
   FROM int_pit_unpivoted_daily
   GROUP BY
+    report_as_of_date,
     household_key,
     product_version_key,
     product_tier_key,

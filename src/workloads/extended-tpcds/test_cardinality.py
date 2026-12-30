@@ -72,13 +72,13 @@ class CardinalityTests(unittest.TestCase):
     def test_mapping_is_complete_and_acyclic(self):
         with (HERE / "model-mapping.csv").open(newline="") as handle:
             models = list(csv.DictReader(handle))
-        self.assertEqual(len(models), 96)
+        self.assertEqual(len(models), 98)
         targets = {row["target_model"] for row in models}
-        self.assertEqual(len(targets), 96)
-        self.assertEqual(len({row["source_model"] for row in models}), 96)
+        self.assertEqual(len(targets), 98)
+        self.assertEqual(len({row["source_model"] for row in models}), 98)
         layers = {layer: sum(row["layer"] == layer for row in models)
                   for layer in ["staging", "dimensions", "intermediate", "facts", "metadata"]}
-        self.assertEqual(layers, {"staging": 18, "dimensions": 11, "intermediate": 43,
+        self.assertEqual(layers, {"staging": 19, "dimensions": 11, "intermediate": 44,
                                   "facts": 23, "metadata": 1})
         graph = {row["target_model"]: row["parent_models"].split(";")
                  if row["parent_models"] else [] for row in models}

@@ -159,7 +159,7 @@ def connect(engine, timeout):
             if materialize:
                 cursor.execute('SET TRANSACTION ISOLATION LEVEL STRICT SERIALIZABLE')
             else:
-                # The 96 maintained views run on one benchmark node; RisingWave's
+                # The 98 maintained views run on one benchmark node; RisingWave's
                 # actor-count guardrail sizes production clusters, not this DAG.
                 cursor.execute('SET bypass_cluster_limits = true')
         yield connection

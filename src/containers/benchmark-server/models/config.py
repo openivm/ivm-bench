@@ -283,7 +283,7 @@ def workload_cache_key(config):
         options.pop('change_target')
     # The preparation version (prepare_experiment.py) keeps preserved raw caches
     # from serving plans built with older batch semantics.
-    payload = {"workload": config.workload, "preparation_version": 14, "scale_factor": config.scale_factor,
+    payload = {"workload": config.workload, "preparation_version": 15, "scale_factor": config.scale_factor,
                "options": options, "initial_pct": config.batch_1_pct,
                "steps": config.extended_tpcds.steps(config)}
     if config.extended_tpcds.mode == "updates":

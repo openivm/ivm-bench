@@ -219,5 +219,9 @@
   "ext_account_household": {
     "account_id": "VARCHAR",
     "loyalty_household_id": "VARCHAR"
+  },
+  "ext_report_date": {
+    "report_date": "TIMESTAMP",
+    "load_time": "TIMESTAMP"
   }
 }

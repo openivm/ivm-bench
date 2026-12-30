@@ -341,8 +341,8 @@ class ExtendedTPCDSStreamingTest(unittest.TestCase):
     def test_all_models_are_outputs_and_compile_failure_cannot_drop_models(self):
         manifest={'schemas':{'events':{'_source_row_id':'VARCHAR'}},'source_configuration':{'report_date':'2002-12-31','history_months':12},'_query_cohort':'all'}
         spec=module.program(manifest,Path('/data/processed/dbspnet/extended-tpcds'),'dbspnet')
-        self.assertEqual(len(spec['outputs']),96)
-        self.assertEqual(len(spec['program']),98)
+        self.assertEqual(len(spec['outputs']),98)
+        self.assertEqual(len(spec['program']),100)
         self.assertTrue(all(o['mode']=='truncate' for o in spec['outputs']))
         # TRY_CAST remains explicit: unsupported syntax must fail at compile,
         # not acquire throwing-cast semantics from a dialect conversion.

@@ -242,10 +242,10 @@ the same model outputs then. The planner rejects a number of bursty refreshes th
 would break this (4, 13, 22, ...). `bursty` needs `daily` insertion batches. Preparation
 records the achieved lags and the rows of the last 14 refreshes per feed (`arrivals`).
 
-**Empty models.** Status events load about two days after they happen, so none is dated
-on the report date. The five models `int_pit_active_daily`, `int_pit_unpivoted_daily`,
+**Empty models.** Status events load about two days after they happen, so none that has arrived is
+dated on the current report date. The five models `int_pit_active_daily`, `int_pit_unpivoted_daily`,
 `fact_engagement_status_active_daily`, `fact_engagement_status_evaluated_daily` and
-`fact_engagement_status_channel_eligibility_daily` are therefore always empty, 5 of 96;
+`fact_engagement_status_channel_eligibility_daily` are therefore always empty, 5 of 98;
 `fact_engagement_status_evaluated_7d_rolling` can be empty at SF1. This follows from the
 measured lag. It cannot be compared with production, whose current pipeline no longer
 has these models. Report them separately: they cost an engine almost nothing.
@@ -293,7 +293,7 @@ per registry key (target 3.74), 20.1 customer-status rows per engagement-status
 row (20.3), 1.06% purchase relationships (1.06%), a 24.1% largest container
 (24.3%) and 1.004 registry rows per key (1.004).
 
-Replaying the plan and recomputing all 96 models after each batch, batch 2
+Replaying the plan and recomputing all 98 models after each batch, batch 2
 changed 63 models and batch 3 changed 25 (row-level `EXCEPT ALL` both ways). The
 daily point-in-time models are empty after batch 1 and gain their first row in
 batch 2. `skewed` produced the same staged source rows and the same 63/25 changed
@@ -379,7 +379,8 @@ eligibility fact and monthly quantity fact. Add `--cohort hot` or `--cohort cold
 for paired bindings. The binding filters `int_target_engagements` and its consumers;
 monthly purchase quantity remains an all-purchases control. Each run replaces
 materialized model tables, so save artifacts for each binding and run sequentially
-on a given database. The pipeline uses the report date frozen in `xt_run`.
+on a given database. The point-in-time and historical windows end at
+`stg_report_date`, the last loaded day. `xt_run.report_date` is the date after the last refresh.
 
 The tests require no downloads and exercise small TPC-DS-shaped inputs:
 
@@ -393,10 +394,10 @@ The tests require no downloads and exercise small TPC-DS-shaped inputs:
 Generate an immutable plan once and replay it for each engine and query binding.
 Planning reads the generated database without modifying it. Initial loading and
 each batch use typed Parquet row images, checksums and a JSON manifest. The source
-pool is prepared outside measured model execution. The report date stays fixed
-in every mode.
+pool is prepared outside measured model execution. The report date advances
+with the arrival-time batches of the insertion and mixed modes and stays fixed in the others.
 
-OAT preparation represents the 18 wide sources as typed views over shared
+OAT preparation represents the 19 wide sources as typed views over shared
 entity/event tables. Insert-only planning streams initial images from those
 views. Full initial images then provide immutable refresh pools; partial
 loads retain complete original pools. Update/delete modes retain mutable working
@@ -422,7 +423,7 @@ Source size is set by the TPC-DS scale factor alone.
 | `repeated_insertions` | The same selected payloads are inserted each round with new physical IDs; business keys and timestamps repeat |
 | `mixed` | Retention of the oldest event months, then in-place updates, then the next arrival slice is inserted |
 
-Construct a three-batch mixed-DML run and check all 96 models after each batch:
+Construct a three-batch mixed-DML run and check all 98 models after each batch:
 
 ```bash
 /tmp/extended-tpcds-env/bin/python src/workloads/extended-tpcds/mutations.py \
@@ -542,7 +543,7 @@ images. Adapters must honor batch ordering and the order within a batch (retenti
 DuckDB uses actual SQL `UPDATE`, `DELETE` and `INSERT`. Integrity failures roll back
 the batch. Replaying a committed batch or using another plan is rejected.
 
-The standalone benchmark defaults to all 96 models; `--pilot` limits execution to
+The standalone benchmark defaults to all 98 models; `--pilot` limits execution to
 the two pilot facts and their ancestry. Validation compares every selected model
 against a fresh source replay and full recomputation using `EXCEPT ALL`, preserving
 duplicates, nulls and surrogate keys. The reference reverses physical input order
@@ -554,7 +555,7 @@ SQL durations and `duration_s` exclude source replay, row counts and reference
 validation. These are diagnostic
 full-recomputation runs, rather than incremental-engine timings.
 
-Small-input tests cover all 96 models for every mode after every batch, exact
+Small-input tests cover all 98 models for every mode after every batch, exact
 final-state replay of arrival plans, plus atomicity and cohort isolation.
 
 ## OAT integration
@@ -582,7 +583,7 @@ Experiments set `"workload": "ivm-ds"` with options under `ivm_ds`:
 | `arrivals` | `uniform` | `uniform`, or `bursty` for whole-day loads; needs `daily` insertion batches |
 | `mode` | `mixed` | `insertion`, `updates`, `deletes`, `repeated_insertions` or `mixed` |
 | `seed` | 17 | Generation and mutation seed |
-| `report_date` | `2002-12-31` | Fixed report date |
+| `report_date` | `2002-12-31` | Report date after the last refresh; it is one day earlier for each daily refresh before that |
 | `history_months` | 12 | History window |
 | `batches` | 2 | Snapshots including initial construction; later batches repeat the `batch_3_*` percentages |
 | `query_cohort`, `mutation_cohort` | `all` | `all`, `hot` or `cold` |
@@ -621,7 +622,7 @@ become an explicitly labeled table fallback under `fallback_policy: "table"`;
 than being converted into fallback passes.
 
 **Validation.** Validation uses a fresh source replay and a full recomputed DAG
-in another catalog, compares all 96 models with `EXCEPT ALL`, retains
+in another catalog, compares all 98 models with `EXCEPT ALL`, retains
 keys/nulls/duplicate multiplicity, and rounds FLOAT/DOUBLE to ten decimal places
 using the existing engine verifier. It runs after the batch timer. Result JSON
 and CSV include the workload, plan ID, skew/mode/bindings and model
@@ -646,7 +647,7 @@ pass, not the sum of the individual checks. Fabric stays serial
 have committed and run ready models on `databricks_dbt_threads` workers (8
 unless the experiment overrides it), each with its own SQL session; the batch
 records that count as `model_concurrency` and rejects a change between batches.
-Sessions use UTC, matching the source timestamps and frozen report clock.
+Sessions use UTC, matching the source timestamps and report dates.
 Databricks OpenIVM uses the compiler bridge; it does not create Enzyme
 materialized views. Enzyme honors `databricks_refresh_policy` (the presets use
 AUTO, or FULL in `-enzyme-full`). Batch artifacts record warehouse size,
@@ -678,7 +679,7 @@ followed by output reads. Native per-model refresh-step timings are unavailable
 and reported as unsupported.
 
 **Feldera and DBSP.NET** share typed Delta row-image replay, retain their
-deployed circuit across batches and write all 96 observable outputs.
+deployed circuit across batches and write all 98 observable outputs.
 Unsupported target SQL is a compile failure, never a silently removed model or a
 recomputation fallback. Per-model SQL timings are unavailable for these
 whole-program engines. Validation and source guards read outputs through
@@ -692,8 +693,8 @@ then use `python -m unittest discover -s DIRECTORY -v` for
 
 ## Workload structure
 
-Retain the 96 materialized model roles: 18 staging models, 43 intermediates,
-11 dimensions, 23 facts and one metadata model. Preserve the dependency graph,
+Retain the 96 materialized model roles and add two: 19 staging models, 44
+intermediates, 11 dimensions, 23 facts and one metadata model in total. Preserve the dependency graph,
 shared intermediates and roughly ten model levels, counting staging as level one.
 The checked-in SQL dependency graph matches the model mapping; the metadata
 model retains its four logical ordering dependencies even though its SQL is constant.
@@ -714,7 +715,7 @@ is retained as a standalone output even though no original model consumes it.
 ```mermaid
 flowchart LR
     B[TPC-DS tables] --> E[Generated metadata and observations]
-    E --> S[18 staging models]
+    E --> S[19 staging models]
     S --> L[Account and customer lookups]
     S --> R[Raw engagement observations]
     L --> A[Eligible observations]
@@ -727,6 +728,21 @@ flowchart LR
     K --> U[Three channel assessment rows]
     U --> Q[Channel eligibility facts]
 ```
+
+**Moving report date.** Production's windows end at the current date. Here
+`ext_report_date` gets one row when a day closes, and `stg_report_date` keeps the
+latest, so each daily refresh advances the date by one day. The calendar spine, the raw
+status history and the three point-in-time models join it with a date-range predicate.
+Rows therefore leave a window without any change to their own source, and every row of
+the nine point-in-time facts changes because it carries the date. Three things keep the
+date after the last refresh as a literal: the month-grained retention filters in
+staging, the 365-day filters of the monthly models, which staging already bounds, and
+the constant metadata timestamps. With percentage batches the date is the last day
+that a cutoff closes, so a small batch may not advance it.
+
+**Wide union.** `int_customer_universe` collects customer paths from 14 models and a
+constant sentinel in a 15-way `UNION ALL` under `DISTINCT`, the shape of production's
+customer list. It is an added output that no other model reads.
 
 ## Retail entities and ownership
 
@@ -774,8 +790,8 @@ small warehouse dimension do not drive this engagement pipeline.
 
 ## Metadata extension sources
 
-The 18 staging roles read these source relations. Source preparation, including
-the TPC-DS projections, is outside the 96-model analytical DAG. The benchmark must
+The 19 staging roles read these source relations. Source preparation, including
+the TPC-DS projections, is outside the 98-model analytical DAG. The benchmark must
 report preparation separately from initial pipeline construction and maintenance.
 
 | Extension source | Purpose |
@@ -929,9 +945,8 @@ bag semantics. Do not merge apparently identical output rows. Global row-number
 surrogate keys are retained initially because a new ordered member can renumber
 existing outputs. A stable-key variant is a separate experiment.
 
-Use a fixed report date during DML experiments. Advancing time is a separate
-scenario with an explicit clock relation or declared rebuild behavior; changing
-a compiled date literal must not masquerade as ordinary IVM maintenance. Define
+The report date is data, not a compiled literal, so its advance is ordinary view
+maintenance. Define
 inclusive day boundaries explicitly, including events on the report date with
 non-midnight timestamps. Test the original point-in-time and historical branches
 for differences before selecting their translated semantics.

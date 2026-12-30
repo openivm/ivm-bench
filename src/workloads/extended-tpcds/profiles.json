@@ -241,8 +241,8 @@
   "implementation": {
     "engine": "DuckDB 2.0.1",
     "execution": "full_recomputation",
-    "materialized_models": 96,
-    "extension_sources": 18,
+    "materialized_models": 98,
+    "extension_sources": 19,
     "registration_incarnations_per_engagement": "1",
     "primary_capacity_omission": "one live engagement (benchmark minimum)",
     "base_reassignment": "not_implemented",

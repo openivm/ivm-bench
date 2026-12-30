@@ -15,6 +15,7 @@ import duckdb
 import benchmark
 import generate
 import mutations
+import pipeline
 from test_workload import fixture
 
 
@@ -156,7 +157,7 @@ class MutationTests(unittest.TestCase):
                     for number, later in enumerate(slices[1:], 1):
                         lower = datetime.fromisoformat(cutoffs[number - 1])
                         self.assertTrue(all(arrival[key] > lower for key in later), table)
-                        self.assertTrue(all(arrival[key] <= lower for key in slices[0]), table)
+                        self.assertTrue(all(arrival[key] is None or arrival[key] <= lower for key in slices[0]), table)
                 # Each batch is about 10/120 of the benchmark-region, in-window events.
                 window = mutations.event_window(config)
                 counts = [0, 0, 0]
@@ -169,6 +170,25 @@ class MutationTests(unittest.TestCase):
                             counts[number] += connection.execute(f"SELECT count(*) FROM read_parquet(?) WHERE {window[table]}", [str(root / image[0]["path"])]).fetchone()[0]
                 for later in counts[1:]:
                     self.assertAlmostEqual(later / counts[0], 10 / 120, delta=0.02)
+
+    def test_report_date_advances_one_day_per_daily_refresh(self):
+        for arrivals, batches in (("uniform", 4), ("bursty", 2)):
+            with self.subTest(arrivals=arrivals), tempfile.TemporaryDirectory() as folder, fixture() as planner, duckdb.connect() as replay:
+                generate.prepare(planner, "base", report_date=date(2002, 12, 31), arrivals=arrivals)
+                root = Path(folder) / "plan"
+                steps = [mutations.default_percentages("insertion") for _ in range(batches)]
+                manifest = mutations.plan(planner, root, mode="insertion", steps=steps)
+                mutations.load_initial(replay, manifest, root)
+                days = []
+                for batch in [None, *manifest["batches"]]:
+                    if batch:
+                        mutations.apply_batch(replay, manifest, root, batch)
+                    pipeline.build(replay)
+                    days.append(replay.execute("SELECT report_date FROM stg_report_date").fetchone()[0])
+                    self.assertEqual(replay.execute("SELECT max(report_as_of_date)::DATE, count(*) FROM int_hist_date_spine").fetchone()[0], days[-1])
+                    sentinel = replay.execute("SELECT count(*) FROM int_customer_universe WHERE customer_path = 'not applicable'").fetchone()[0]
+                    self.assertEqual(sentinel, 1)
+                self.assertEqual(days, [date(2002, 12, 31 - left) for left in range(batches, -1, -1)])
 
     def test_arrival_batches_only_insert_and_replay_the_final_current_versions(self):
         with tempfile.TemporaryDirectory() as folder, fixture() as planner, fixture() as final, duckdb.connect() as replay:
@@ -337,7 +357,7 @@ class MutationTests(unittest.TestCase):
                     results = benchmark.run(root / "plan/manifest.json", root / "run")
                 self.assertEqual(len(results["batches"]), 3)
                 for batch in results["batches"]:
-                    self.assertEqual(batch["reference_check"]["models_checked"], 96)
+                    self.assertEqual(batch["reference_check"]["models_checked"], 98)
                     self.assertEqual(len(batch["cardinality_checks"]), 10)
                     self.assertEqual(batch["configuration"]["report_date"], "2002-12-31")
                 self.assertEqual(results["batches"][-1]["source_rows"], manifest["batches"][-1]["source_rows"])

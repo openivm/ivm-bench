@@ -543,6 +543,11 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
         date_trunc('month',d_date)+INTERVAL 1 MONTH AS first_day_of_next_month,
         date_trunc('year',d_date)+INTERVAL 1 YEAR AS first_day_of_next_year
         FROM {base_schema}.date_dim WHERE d_date IS NOT NULL""")
+    # The report date: each day's row arrives when the day closes, so a refresh appends its own day.
+    # The day before the window has no arrival time: it is in every initial snapshot, so a date always exists.
+    source("ext_report_date", f"""SELECT {row_identity(1, "epoch(day)::BIGINT // 86400")} AS _row_identity, day::VARCHAR AS row_key,
+        day AS report_date, CASE WHEN day >= {W0} THEN day + INTERVAL 1 DAY - INTERVAL 1 SECOND END AS load_time
+        FROM range({W0} - INTERVAL 1 DAY, {T_END}, INTERVAL 1 DAY) t(day)""")
     # The price catalog is the production meter dimension (1,436 rows); the
     # most-used meters are the first catalog items in seeded order.
     catalog = {column: "'Retail'" for column in schema["ext_price_catalog"]}
@@ -716,7 +721,7 @@ def prepare(connection, base_schema, seed=17, report_date=None, history_months=1
         base_signature[table] = {"rows": rows, "row_checksum_xor": checksum}
     for table, _ in SALES_TABLES:
         base_signature[table] = {"rows": connection.execute(f"SELECT count(*) FROM {base_schema}.{table}").fetchone()[0]}
-    configuration = {"generator_version": 5, "workload_name": "IVM-DS", "duckdb_version": duckdb.__version__,
+    configuration = {"generator_version": 6, "workload_name": "IVM-DS", "duckdb_version": duckdb.__version__,
                      "skew": skew, "arrivals": arrivals, "history_changes": history_changes, "base_scale_factor": base_scale_factor, "base_generator": base_generator,
                      "sales_lines": lines, "scale": scale,
                      "benchmark_region": settings["benchmark_region"], "regions": settings["regions"],

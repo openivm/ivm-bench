@@ -57,6 +57,7 @@ ARRIVALS = {
     "ext_engagement_product_history": "load_time",
     "ext_customer_profile_history": "load_time",
     "ext_customer_preference_history": "load_time",
+    "ext_report_date": "load_time",
 }
 # Attribute histories are append-only: a new version is inserted current and
 # its predecessor is left unchanged. Staging keeps the latest current version
@@ -207,7 +208,7 @@ def default_percentages(mode):
 
 
 def cohort_predicate(table, cohort):
-    if cohort == "all":
+    if cohort == "all" or table == "ext_report_date":
         return "TRUE"
     if cohort not in ("hot", "cold"):
         raise ValueError("mutation cohort must be all, hot or cold")
@@ -402,7 +403,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
     if arrival and not daily and configuration["arrivals"] == "bursty":
         raise ValueError("bursty arrivals need daily batches: a small percentage can fall between two loads")
     settings = {"mode": mode, "initial_pct": str(initial_pct), "steps": steps,
-                "seed": seed, "mutation_cohort": mutation_cohort, "clock": "fixed_report_date",
+                "seed": seed, "mutation_cohort": mutation_cohort, "clock": "last_loaded_day",
                 "insert_semantics": ("arrival_time_slices_with_original_physical_ids" if arrival
                                      else "source_pool_copies_with_fresh_physical_ids"),
                 "physical_insert_identity": ("original_source_row_id" if arrival else
@@ -452,7 +453,7 @@ def plan(connection, directory, *, mode="insertion", initial_pct="100", steps=No
                                          "cumulative (initial_pct + inserted_pct) / (initial_pct + all inserted_pct) of in-window benchmark-region event arrivals",
                                "expressions": ARRIVALS, "version_keys": VERSION_KEYS,
                                "versions": "insert_only_latest_current_per_key", "version_order": VERSION_ORDER}
-    identity = {"mutation_version": 4, "source_configuration": configuration, "settings": settings,
+    identity = {"mutation_version": 5, "source_configuration": configuration, "settings": settings,
                 "update_assignments": UPDATES}
     manifest = {**identity, "workload": "extended-tpcds",
                 "plan_id": hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:16],

@@ -786,7 +786,7 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                 if '/*+ MERGE(m) */' in module.full_recompute_query(translated):
                     hinted.append(p.stem)
             count+=1
-        self.assertEqual(count,96)
+        self.assertEqual(count,98)
         expected = {'fact_engagement_status_'+kind+'_'+window+suffix
                     for kind in ('active','evaluated','channel_eligibility')
                     for window in ('daily','7d_rolling','28d_rolling')

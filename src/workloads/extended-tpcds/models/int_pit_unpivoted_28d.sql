@@ -1,4 +1,5 @@
 SELECT
+  d.report_as_of_date,
   d.household_key,
   d.product_version_key,
   d.product_tier_key,
@@ -22,6 +23,7 @@ SELECT
 FROM int_pit_active_28d AS d
 UNION ALL
 SELECT
+  d.report_as_of_date,
   d.household_key,
   d.product_version_key,
   d.product_tier_key,
@@ -45,6 +47,7 @@ SELECT
 FROM int_pit_active_28d AS d
 UNION ALL
 SELECT
+  d.report_as_of_date,
   d.household_key,
   d.product_version_key,
   d.product_tier_key,

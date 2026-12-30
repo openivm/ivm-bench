@@ -72,12 +72,12 @@ class PostgresWorkloadTests(unittest.TestCase):
                     self.assertIsInstance(join.args['on'], pg.exp.EQ)
                     self.assertCountEqual(db.execute(sql).fetchall(), expected)
 
-    def test_all_96_models_render_without_dropping_safe_casts_or_null_semantics(self):
+    def test_all_98_models_render_without_dropping_safe_casts_or_null_semantics(self):
         from services.extended_tpcds import pipeline
         for engine in pg.ENGINES:
             queries={n:pg.render(pipeline.render_model(n,{'report_date':'2002-12-31','history_months':12},'all'),engine)
                      for n in pipeline.selected_models()}
-            self.assertEqual(len(queries),96)
+            self.assertEqual(len(queries),98)
             if engine == 'risingwave':
                 self.assertTrue(all('TRY_CAST(' not in sql for sql in queries.values()))
                 # RisingWave has no trim(bigint).

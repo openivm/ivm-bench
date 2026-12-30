@@ -1,5 +1,5 @@
 SELECT
   c.date AS report_as_of_date
 FROM dim_calendar AS c
-WHERE
-  c.date BETWEEN CAST(TRY_CAST('__REPORT_DATE__' AS DATE) + INTERVAL (-__history_months__) MONTH AS DATE) AND TRY_CAST('__REPORT_DATE__' AS DATE)
+INNER JOIN stg_report_date AS r
+  ON c.date BETWEEN CAST(r.report_date + INTERVAL (-__history_months__) MONTH AS DATE) AND r.report_date

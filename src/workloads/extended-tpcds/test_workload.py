@@ -23,7 +23,7 @@ def fixture():
                'Retail' AS i_category, CAST(12.34 AS DECIMAL(7,2)) AS i_current_price,
                'Item ' || (n//2) AS i_item_desc FROM range(6) i(n)""")
     connection.execute("""CREATE TABLE base.date_dim AS
-        SELECT n+1 AS d_date_sk, DATE '2002-11-01'+n::INTEGER AS d_date FROM range(61) d(n)""")
+        SELECT CASE WHEN n<0 THEN 1000-n ELSE n+1 END AS d_date_sk, DATE '2002-11-01'+n::INTEGER AS d_date FROM range(-800, 61) d(n)""")
     connection.execute("CREATE TABLE base.time_dim AS SELECT 1 AS t_time_sk, 50400 AS t_time")
     for table, prefix, customer, order in [
         ("store_sales", "ss", "customer_sk", "ticket_number"),
@@ -138,7 +138,7 @@ class WorkloadTests(unittest.TestCase):
                     self.assertEqual(invalid,0,name)
                     self.assertEqual(views.execute(f'SELECT * FROM {name} ORDER BY _source_row_id').fetchall(),
                                      tables.execute(f'SELECT * FROM {name} ORDER BY _source_row_id').fetchall(), name)
-                self.assertEqual(views.execute("SELECT count(*) FROM information_schema.tables WHERE table_type='VIEW' AND table_name LIKE 'ext_%'").fetchone()[0], 18)
+                self.assertEqual(views.execute("SELECT count(*) FROM information_schema.tables WHERE table_type='VIEW' AND table_name LIKE 'ext_%'").fetchone()[0], 19)
 
     def test_sql_dependencies_match_mapping(self):
         configuration = {"report_date": "2002-12-31", "history_months": 12}
@@ -176,7 +176,7 @@ class WorkloadTests(unittest.TestCase):
         with fixture() as connection:
             generate.prepare(connection, "base", report_date=date(2002, 12, 31))
             result = pipeline.build(connection)
-            self.assertEqual(len(result["model_rows"]), 96)
+            self.assertEqual(len(result["model_rows"]), 98)
             checks = pipeline.validate(connection, result["model_rows"])
             self.assertEqual(len(checks), 10)
             self.assertGreater(checks["monthly_quantity"]["actual_rows"], 0)
