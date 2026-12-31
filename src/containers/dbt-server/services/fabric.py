@@ -961,6 +961,9 @@ def default_openivm_spark_properties() -> Dict[str, str]:
         "spark.openivm.refresh.groupedWindowState.enabled": os.environ.get("OPENIVM_GROUPED_WINDOWS", "false"),
         "spark.openivm.compile.classificationCache.enabled": os.environ.get("OPENIVM_COMPILE_CACHE", "false"),
         "spark.databricks.delta.schema.autoMerge.enabled": "true",
+        # As on self-hosted spark-openivm: a refresh's MERGE reads its source once.
+        "spark.databricks.delta.merge.materializeSource": "none",
+        "spark.databricks.delta.merge.failSourceCachedAfterMaterialization": "false",
         "spark.openivm.profile.refresh": _b("OPENIVM_PROFILE_REFRESH"),
         "spark.openivm.refresh.adaptiveBroadcast.enabled": _b('OPENIVM_REFRESH_ADAPTIVE_BROADCAST','1'),
         "spark.openivm.queryLog.enabled": _b("OPENIVM_QUERY_LOG"),
