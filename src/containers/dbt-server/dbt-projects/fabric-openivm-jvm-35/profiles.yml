@@ -26,9 +26,10 @@ tpcdi:
           # dbt's threads run their models at once (services/fabric_dbt_concurrent.py)
           # and share the cores.
           spark.scheduler.mode: FAIR
-          # Spark 4's default, which the self-hosted engines run with: adaptive execution
-          # may also merge the small shuffle partitions of a plan that is cached.
-          spark.sql.optimizer.canChangeCachedPlanOutputPartitioning: "true"
+          # As on the self-hosted Spark engines (spark-defaults.conf.tmpl).
+          spark.sql.shuffle.partitions: "16"
+          spark.sql.autoBroadcastJoinThreshold: "104857600"
+          spark.locality.wait: 0s
           # Cumulative OpenIVM profiles exceed Livy's default 1,000-row cap.
           livy.rsc.sql.num-rows: "100000"
           # Attach this run's freshly-provisioned openivm Fabric Environment
