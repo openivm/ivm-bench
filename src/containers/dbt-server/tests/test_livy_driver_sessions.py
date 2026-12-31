@@ -166,6 +166,15 @@ class DriverSessionsTest(unittest.TestCase):
                 self.assertEqual({s['driver_duration_s'] for s in maintenance}, {0.5})
                 connection.handle.cursor.assert_not_called()
 
+    def test_a_failed_statement_logs_where_spark_threw_it(self):
+        trace = 'java.lang.IllegalArgumentException: requirement failed\n  at scala.Predef$.require(Predef.scala:268)'
+        _, driver = self.open(lambda worker, statement: {'error': 'java.lang.IllegalArgumentException: requirement failed',
+                                                         'trace': trace})
+        self.addCleanup(driver.close)
+        with self.assertLogs(level='ERROR') as logs, self.assertRaisesRegex(RuntimeError, 'requirement failed$'):
+            driver.worker().execute('REFRESH MATERIALIZED VIEW `a`')
+        self.assertIn('at scala.Predef$.require(Predef.scala:268)', logs.output[0])
+
     def test_failed_model_stops_dependants_and_keeps_the_spark_message(self):
         both, ran = threading.Barrier(2, timeout=5), []
 

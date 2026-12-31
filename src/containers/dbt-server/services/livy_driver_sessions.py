@@ -128,6 +128,20 @@ PROGRAM = r'''object __OBJECT__ {
     text
   }
 
+  // Where the deepest cause was thrown: the message of a bare require names nothing.
+  private def trace(error: Throwable): String = {
+    var root = error
+    while (root.getCause != null && root.getCause != root) root = root.getCause
+    val frames = root.getStackTrace
+    val text = new java.lang.StringBuilder(root.toString)
+    var f = 0
+    while (f < frames.length && f < 30) {
+      text.append("\n  at ").append(frames(f).toString)
+      f += 1
+    }
+    text.toString
+  }
+
   private class Batch(val id: String, threads: Int) {
     private val sessions = new ConcurrentHashMap[String, SparkSession]()
     private val tasks = new ConcurrentHashMap[String, Future[_]]()
@@ -135,11 +149,12 @@ PROGRAM = r'''object __OBJECT__ {
     private val pool = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue[Runnable](), daemons)
     pool.prestartAllCoreThreads()
 
-    private def finish(task: String, key: String, value: Any, started: Long, columns: Any = null): Unit = {
+    private def finish(task: String, key: String, value: Any, started: Long, columns: Any = null, trace: String = null): Unit = {
       val result = new java.util.LinkedHashMap[String, Any]()
       result.put("id", task)
       result.put(key, value)
       if (columns != null) result.put("columns", columns)
+      if (trace != null) result.put("trace", trace)
       result.put("seconds", (System.nanoTime() - started) / 1e9)
       val text = json.writeValueAsString(result)
       done.synchronized { done.putIfAbsent(task, text); done.notifyAll() }
@@ -154,7 +169,7 @@ PROGRAM = r'''object __OBJECT__ {
         if (!sessions.containsKey(worker)) sessions.put(worker, open())
         val frame = sessions.get(worker).sql(sql)
         finish(task, "rows", cells(frame.collect()), started, columns(frame.schema))
-      } catch { case error: Throwable => finish(task, "error", describe(error), started) }
+      } catch { case error: Throwable => finish(task, "error", describe(error), started, null, trace(error)) }
     }
 
     def submit(task: String, worker: String, sql: String): Unit =
@@ -328,6 +343,8 @@ class DriverSessions:
         result = request.future.result()
         if 'error' not in result:
             return result['rows'], result['seconds'], result.get('columns', [])
+        if result.get('trace'):
+            logging.error('Spark failed a statement on %s: %s', worker, result['trace'])
         if request.cancelled:
             raise TimeoutError(f'Statement cancelled after its {self.timeout_s}s timeout')
         if result.get('lost'):
