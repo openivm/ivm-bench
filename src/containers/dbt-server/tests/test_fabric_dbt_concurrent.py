@@ -1,5 +1,6 @@
 """dbt's Fabric statements through the driver sessions, against a fake driver."""
 import json
+import os
 import sys
 import threading
 import unittest
@@ -160,6 +161,23 @@ class FabricDbtConcurrentTest(unittest.TestCase):
             close()
         self.assertEqual(len(livy.programs), 1)
         self.assertEqual(len(livy.batches), 2)
+
+    def test_a_profiled_run_ends_the_driver_sessions_before_its_timings_close(self):
+        order = []
+
+        def profiled(finish):
+            finish()
+            order.append('timings closed')
+            return 0
+        adapter = SimpleNamespace(connections=object(), livysession=object())
+        with patch.dict(sys.modules, {'dbt.adapters.fabricspark': adapter}), \
+                patch.dict(os.environ, {'FABRIC_DBT_TIMINGS_PATH': '/x/fabric-timings-batch2-r.jsonl'}), \
+                patch.object(fabric_dbt_concurrent.logging, 'basicConfig'), \
+                patch.object(fabric_dbt_concurrent, 'install', return_value=lambda: order.append('close')) as install, \
+                patch('services.fabric_dbt_profile.main', profiled):
+            self.assertEqual(fabric_dbt_concurrent.main(), 0)
+        self.assertEqual(install.call_args.args[3], '/x/fabric-driver-samples-batch2-r.json')
+        self.assertEqual(order[:2], ['close', 'timings closed'])
 
 
 if __name__ == '__main__':

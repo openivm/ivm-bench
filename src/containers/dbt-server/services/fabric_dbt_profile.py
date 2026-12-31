@@ -68,7 +68,8 @@ def instrument(owner, name, emit, *, sql_argument=False):
     setattr(owner, name, timed)
 
 
-def main():
+def main(finish=None):
+    """``finish`` runs after dbt, while the Livy calls it makes can still be recorded."""
     from dbt.adapters.fabricspark import connections, livysession
     from dbt.cli.main import dbtRunner
 
@@ -88,7 +89,11 @@ def main():
         instrument(livysession.LivyCursor, "execute", emit, sql_argument=True)
         instrument(connections, "get_lakehouse_properties", emit)
         instrument(livysession, "get_headers", emit)
-        result = dbtRunner().invoke(sys.argv[1:])
+        try:
+            result = dbtRunner().invoke(sys.argv[1:])
+        finally:
+            if finish:
+                finish()
         if result.exception:
             raise result.exception
         return 0 if result.success else 2

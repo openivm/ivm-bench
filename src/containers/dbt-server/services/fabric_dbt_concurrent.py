@@ -100,9 +100,10 @@ def main():
     close = install(livysession, connections, int(os.environ.get('SPARK_DBT_THREADS') or 8), samples)
     try:
         if os.environ.get('FABRIC_DBT_TIMINGS_PATH'):
-            # Times the statements as routed here.
+            # Times the statements as routed here. Ending the driver sessions calls Livy,
+            # and those calls are timed too: it must happen before the timings close.
             from services import fabric_dbt_profile
-            return fabric_dbt_profile.main()
+            return fabric_dbt_profile.main(close)
         from dbt.cli.main import dbtRunner
         result = dbtRunner().invoke(sys.argv[1:])
         if result.exception:
