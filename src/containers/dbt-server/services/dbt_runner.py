@@ -1,6 +1,7 @@
 """dbt runner — executes dbt build and parses results."""
 
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -145,6 +146,7 @@ def run_dbt(run_id: str, engine: str, scale_factor: int, full_refresh: bool, bat
         def _drain_stderr():
             for line in proc.stderr:
                 stderr_buf.append(line)
+                logging.getLogger(__name__).warning("dbt stderr: %s", line.rstrip())
         t_err = threading.Thread(target=_drain_stderr, daemon=True)
         t_err.start()
 

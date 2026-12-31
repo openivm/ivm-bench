@@ -10,6 +10,7 @@ A hook runs its statements one after another on dbt's main thread. It can join
 independent ones with ``TOGETHER`` into one statement, whose parts then run at
 once, each on a session of its own, and return no rows.
 """
+import logging
 import os
 import sys
 import threading
@@ -89,6 +90,8 @@ def install(livysession, connections, threads):
 def main():
     from dbt.adapters.fabricspark import connections, livysession
 
+    # Where Spark threw a failed statement goes to stderr, which the server logs.
+    logging.basicConfig(stream=sys.stderr, level=logging.ERROR, format='%(message)s', force=True)
     # The profiles give dbt as many threads.
     close = install(livysession, connections, int(os.environ.get('SPARK_DBT_THREADS') or 8))
     try:
