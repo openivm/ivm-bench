@@ -48,24 +48,31 @@
       {{ log("[fabric] load_fabric_sources: dropped " ~ dropped.n ~ " pre-existing relations in " ~ db, info=True) }}
     {% endif %}
     {{ log("[fabric] load_fabric_sources: CREATE sources (batch 1, sf=" ~ sf ~ ")", info=True) }}
+    {#-- The tables are independent: services/fabric_dbt_concurrent.py runs the
+         statements joined this way at once. --#}
+    {% set loads = [] %}
     {% for t in batch1_tables %}
       {% set sql %}CREATE OR REPLACE TABLE {{ db }}.batch1_{{ t }} USING DELTA {{ tblprops }} AS SELECT * FROM delta.`{{ cache }}/batch1/{{ t }}`{% endset %}
-      {% do run_query(sql) %}
+      {% do loads.append(sql) %}
     {% endfor %}
     {% for t in staging_tables %}
       {% set sql %}CREATE OR REPLACE TABLE {{ db }}.staging_{{ t }} USING DELTA {{ tblprops }} AS SELECT * FROM delta.`{{ cache }}/staging/{{ t }}`{% endset %}
-      {% do run_query(sql) %}
+      {% do loads.append(sql) %}
     {% endfor %}
     {% set sql %}CREATE OR REPLACE TABLE {{ db }}.audit USING DELTA {{ tblprops }} AS SELECT * FROM delta.`{{ cache }}/audit`{% endset %}
-    {% do run_query(sql) %}
+    {% do loads.append(sql) %}
+    {% do run_query(loads | join('\n/* together */\n')) %}
   {% else %}
     {{ log("[fabric] load_fabric_sources: INSERT staging increment (batch " ~ batch ~ ", sf=" ~ sf ~ ")", info=True) }}
     {% for sql in fromjson(env_var('FABRIC_STAGING_MUTATIONS')) %}
       {% do run_query(sql) %}
     {% endfor %}
+    {#-- One insert for each table, at once as the batch 1 loads are. --#}
+    {% set loads = [] %}
     {% for t in incremental_staging_tables %}
       {% set sql %}INSERT INTO {{ db }}.staging_{{ t }} BY NAME SELECT * FROM delta.`{{ cache }}/staging_batch{{ batch }}/{{ t }}`{% endset %}
-      {% do run_query(sql) %}
+      {% do loads.append(sql) %}
     {% endfor %}
+    {% if loads %}{% do run_query(loads | join('\n/* together */\n')) %}{% endif %}
   {% endif %}
 {% endmacro %}

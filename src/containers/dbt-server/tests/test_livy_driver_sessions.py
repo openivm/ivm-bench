@@ -62,7 +62,8 @@ class FakeLivy:
 
     def finish(self, request, worker, statement):
         try:
-            result = {'rows': self.run(worker, statement)}
+            result = self.run(worker, statement)
+            result = result if isinstance(result, dict) else {'rows': result}
         except Exception as error:
             result = {'error': str(error)}
         with self.changed:

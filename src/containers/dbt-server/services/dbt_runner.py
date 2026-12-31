@@ -125,8 +125,10 @@ def run_dbt(run_id: str, engine: str, scale_factor: int, full_refresh: bool, bat
             batch_num, engine, lambda name: f"`{env['FABRIC_LAKEHOUSE_NAME']}`.`{name}`"
         )
         env["FABRIC_STAGING_MUTATIONS"] = json.dumps(statements)
+    if engine.startswith("fabric-"):
+        # dbt's threads overlap in one Spark application; Livy alone runs them one by one.
+        cmd = ["python", "-m", "services.fabric_dbt_concurrent", *cmd[1:]]
     if engine.startswith("fabric-") and env.get("OPENIVM_PROFILE_REFRESH") == "1":
-        cmd = ["python", "-m", "services.fabric_dbt_profile", *cmd[1:]]
         stats_path = env.get("STATS_DIR", "/data/stats")
         os.makedirs(stats_path, exist_ok=True)
         env["FABRIC_DBT_TIMINGS_PATH"] = f"{stats_path}/fabric-timings-batch{batch_num}-{run_id}.jsonl"

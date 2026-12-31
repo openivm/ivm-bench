@@ -52,7 +52,7 @@ PROGRAM = r'''object __OBJECT__ {
   import java.util.concurrent.{Callable, ConcurrentHashMap, Executors, Future, LinkedBlockingQueue, ThreadFactory, ThreadPoolExecutor, TimeUnit}
   import org.apache.spark.sql.{Row, SparkSession}
   import org.apache.spark.sql.api.java.UDF2
-  import org.apache.spark.sql.types.StringType
+  import org.apache.spark.sql.types.{StringType, StructType}
 
   private val root: SparkSession = spark
   private val json = new ObjectMapper()
@@ -70,10 +70,15 @@ PROGRAM = r'''object __OBJECT__ {
   private val batches = new java.util.HashSet[String]()
   private var batch: Batch = null
 
-  // newSession() drops what was SET on the Livy session. Settings that Spark
-  // refuses to change at run time are the application's and already shared.
+  // newSession() drops what was SET on the Livy session, and its current catalog
+  // and database. Settings that Spark refuses to change at run time are the
+  // application's and already shared.
   private def open(): SparkSession = {
     val created = root.newSession()
+    try {
+      created.catalog.setCurrentCatalog(root.catalog.currentCatalog())
+      created.catalog.setCurrentDatabase(root.catalog.currentDatabase)
+    } catch { case _: Exception => }
     val settings = root.conf.getAll.iterator
     while (settings.hasNext) {
       val (key, value) = settings.next()
@@ -102,6 +107,17 @@ PROGRAM = r'''object __OBJECT__ {
     result
   }
 
+  // Name, type and nullability of each result column, as Livy's SQL interpreter gives them.
+  private def columns(schema: StructType): Array[Array[Any]] = {
+    val result = new Array[Array[Any]](schema.length)
+    var c = 0
+    while (c < schema.length) {
+      result(c) = Array[Any](schema(c).name, schema(c).dataType.typeName, schema(c).nullable)
+      c += 1
+    }
+    result
+  }
+
   private def describe(error: Throwable): String = {
     var text = error.toString
     var cause = error.getCause
@@ -119,10 +135,11 @@ PROGRAM = r'''object __OBJECT__ {
     private val pool = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue[Runnable](), daemons)
     pool.prestartAllCoreThreads()
 
-    private def finish(task: String, key: String, value: Any, started: Long): Unit = {
+    private def finish(task: String, key: String, value: Any, started: Long, columns: Any = null): Unit = {
       val result = new java.util.LinkedHashMap[String, Any]()
       result.put("id", task)
       result.put(key, value)
+      if (columns != null) result.put("columns", columns)
       result.put("seconds", (System.nanoTime() - started) / 1e9)
       val text = json.writeValueAsString(result)
       done.synchronized { done.putIfAbsent(task, text); done.notifyAll() }
@@ -135,7 +152,8 @@ PROGRAM = r'''object __OBJECT__ {
         // Without an allocation file, each pool gets a fair share of the cores.
         root.sparkContext.setLocalProperty("spark.scheduler.pool", worker)
         if (!sessions.containsKey(worker)) sessions.put(worker, open())
-        finish(task, "rows", cells(sessions.get(worker).sql(sql).collect()), started)
+        val frame = sessions.get(worker).sql(sql)
+        finish(task, "rows", cells(frame.collect()), started, columns(frame.schema))
       } catch { case error: Throwable => finish(task, "error", describe(error), started) }
     }
 
@@ -215,6 +233,10 @@ class StatementFailed(RuntimeError):
     """Livy ran a control statement and it failed."""
 
 
+class OutcomeUnknown(RuntimeError):
+    """SQL that did not run, or may have run: sending it again is the caller's risk."""
+
+
 @dataclass
 class Request:
     id: str
@@ -231,13 +253,14 @@ class Worker:
 
     def __init__(self, driver, name):
         self.driver, self.name = driver, name
-        self.rows, self.seconds = [], None
+        # Each column is its name, type and whether it can hold NULL.
+        self.rows, self.seconds, self.columns = [], None, []
 
     def cursor(self):
         return self
 
     def execute(self, sql):
-        self.rows, self.seconds = self.driver.execute(self.name, sql)
+        self.rows, self.seconds, self.columns = self.driver.execute(self.name, sql)
 
     def fetchall(self):
         return self.rows
@@ -293,10 +316,10 @@ class DriverSessions:
             return Worker(self, f'{self.token}-worker-{self.count}')
 
     def execute(self, worker, sql):
-        """Run ``sql`` on ``worker``'s session; return its rows and seconds in Spark."""
+        """Run ``sql`` on ``worker``'s session; return its rows, seconds in Spark and columns."""
         with self.changed:
             if self.failure or self.closing:
-                raise RuntimeError(f'Spark driver sessions are closed: {self.failure}')
+                raise OutcomeUnknown(f'Spark driver sessions are closed: {self.failure}')
             self.count += 1
             request = Request(f'{self.token}-{self.count}', worker, sql, time.monotonic() + self.timeout_s)
             self.waiting[request.id] = request
@@ -304,9 +327,11 @@ class DriverSessions:
             self.changed.notify_all()
         result = request.future.result()
         if 'error' not in result:
-            return result['rows'], result['seconds']
+            return result['rows'], result['seconds'], result.get('columns', [])
         if request.cancelled:
             raise TimeoutError(f'Statement cancelled after its {self.timeout_s}s timeout')
+        if result.get('lost'):
+            raise OutcomeUnknown(result['error'])
         raise RuntimeError('Error while executing query: ' + result['error'][:2000])
 
     def close(self):
@@ -356,7 +381,8 @@ class DriverSessions:
             with self.changed:
                 self.failure = error
                 for request in self.waiting.values():
-                    request.future.set_result({'error': f'outcome unknown, lost the Spark driver sessions: {error}'})
+                    request.future.set_result(
+                        {'lost': True, 'error': f'outcome unknown, lost the Spark driver sessions: {error}'})
                 self.waiting.clear()
 
     def _dispatch(self, submit, cancel, ack, wait_ms, stop=False, outage_s=OUTAGE_S):
