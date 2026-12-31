@@ -1,0 +1,37 @@
+{
+  "baseline": {
+    "scale_factor": 100,
+    "workload": "standard",
+    "batch_1_pct": "100",
+    "batch_2_pct": "1",
+    "batch_3_pct": "0.01",
+    "engines": [
+      "fabric-openivm-jvm-35",
+      "fabric-jvm-35"
+    ],
+    "schedule": "serial",
+    "spark_tunables": {
+      "dbt_threads": 4
+    },
+    "feature_flags": {
+      "allow_engine_failures": false,
+      "compiler_bench": false,
+      "cost_model_bench": false,
+      "openivm_validate": false,
+      "openivm_profile_refresh": true,
+      "openivm_query_log": true,
+      "storage_metrics": true,
+      "preserve_raw": true,
+      "spark_metrics_capture": true,
+      "openivm_running_windows": true,
+      "openivm_grouped_windows": true,
+      "openivm_compile_cache": true,
+      "extended_spark_profile": true
+    }
+  },
+  "experiments": [
+    {
+      "label": "TPC-DI SF100 100/1/0.01, fabric and fabric-openivm with openivm-spark PR 686, validation off, profiling on"
+    }
+  ]
+}
