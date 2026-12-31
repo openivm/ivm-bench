@@ -416,9 +416,11 @@ def build(connection, model_queries, state, *, initial=False, reference=False, f
             if initial:
                 if connection.engine == 'databricks-enzyme':
                     clause = ' REFRESH POLICY '+policy
-                elif previous.get('classification') == 'incremental':
+                elif previous.get('classification') == 'incremental' and not previous.get('preflight',{}).get('tie_dependent'):
                     # Strict runs must stay incremental: the engine rejects any
-                    # runtime full refresh instead of silently running one.
+                    # runtime full refresh instead of silently running one. It
+                    # also rejects a definition whose rows depend on how ties
+                    # order, which the check reports, so that one stays AUTO.
                     clause = ' REFRESH POLICY INCREMENTAL STRICT'
                 else:
                     clause = ''

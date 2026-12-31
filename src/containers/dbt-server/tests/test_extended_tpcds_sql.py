@@ -134,10 +134,10 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
 
     def test_strict_spark_creation_checks_incrementality_and_retains_verdict_across_refresh(self):
         for engine in ('spark-openivm','fabric-openivm-jvm-35'):
-            for eligible,sources in ((True,['source']),(False,[]),(False,['source'])):
-                with self.subTest(engine=engine,eligible=eligible,sources=sources):
+            for eligible,sources,tied in ((True,['source'],False),(True,['source'],True),(False,[],False),(False,['source'],False)):
+                with self.subTest(engine=engine,eligible=eligible,sources=sources,tied=tied):
                     c=Mock(engine=engine,namespace='cat.xt')
-                    verdict={'eligible':eligible,'source_tables':sources,'refresh_type_name':'GROUP_RECOMPUTE' if eligible else 'FULL_REFRESH',
+                    verdict={'eligible':eligible,'source_tables':sources,'tie_dependent':tied,'refresh_type_name':'GROUP_RECOMPUTE' if eligible else 'FULL_REFRESH',
                              'compile_refresh_type_name':'GROUP_RECOMPUTE' if eligible else 'SIMPLE_PROJECTION',
                              'reason':'kept' if eligible else 'no_real_delta'}
                     c.execute.return_value=[[json.dumps(verdict)]]
@@ -157,7 +157,7 @@ class ExtendedTPCDSSqlTest(unittest.TestCase):
                         self.assertEqual(sql[2],'SET spark.openivm.explain.standIns=false')
                         self.assertTrue(sql[3].startswith('DROP TABLE IF EXISTS'))
                         self.assertTrue(sql[4].startswith('CREATE MATERIALIZED VIEW'))
-                        self.assertEqual('REFRESH POLICY INCREMENTAL STRICT' in sql[4], eligible)
+                        self.assertEqual('REFRESH POLICY INCREMENTAL STRICT' in sql[4], eligible and not tied)
                         expected='incremental' if eligible else 'static'
                         self.assertEqual(state['materializations']['m']['classification'],expected)
                         module.build(c,{'m':'SELECT 1'},state,fallback_policy='strict')
