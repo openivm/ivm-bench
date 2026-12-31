@@ -128,15 +128,20 @@ PROGRAM = r'''object __OBJECT__ {
     text
   }
 
-  // Where the deepest cause was thrown: the message of a bare require names nothing.
+  // Where the deepest cause was thrown: the message of a bare require names nothing. The frames nearest the
+  // throw, then the OpenIVM ones that led there.
   private def trace(error: Throwable): String = {
     var root = error
     while (root.getCause != null && root.getCause != root) root = root.getCause
     val frames = root.getStackTrace
     val text = new java.lang.StringBuilder(root.toString)
     var f = 0
-    while (f < frames.length && f < 30) {
-      text.append("\n  at ").append(frames(f).toString)
+    var kept = 0
+    while (f < frames.length && kept < 60) {
+      if (f < 20 || frames(f).getClassName.startsWith("org.openivm")) {
+        text.append("\n  at ").append(frames(f).toString)
+        kept += 1
+      }
       f += 1
     }
     text.toString
