@@ -41,6 +41,8 @@ QUEUE_PAUSE_S = 0.1
 # each takes one of the about 1000 SQL executions that Spark's history keeps.
 MIN_WAIT_MS, MAX_WAIT_MS = 250, 4000
 OUTAGE_S = 600
+# Between two looks at where the statements' threads are.
+SAMPLE_MS = 100
 # Polls that may miss a statement before it is sent again.
 MISSING_POLLS = 6
 
@@ -147,12 +149,69 @@ PROGRAM = r'''object __OBJECT__ {
     text.toString
   }
 
-  private class Batch(val id: String, threads: Int) {
+  // Where a statement's thread is: its state or "job" while Spark runs one for it, the remote service it is
+  // calling if any, the package of its innermost frame outside the JDK and Scala, and its innermost OpenIVM frame.
+  private def place(thread: Thread): String = {
+    val frames = thread.getStackTrace
+    var leaf: String = null
+    var own: String = null
+    var service: String = null
+    var job = false
+    var f = 0
+    while (f < frames.length) {
+      val name = frames(f).getClassName
+      val method = frames(f).getMethodName
+      if (leaf == null && !name.startsWith("java.") && !name.startsWith("jdk.") && !name.startsWith("sun.") && !name.startsWith("scala.")) {
+        var dots = 0
+        var end = 0
+        while (end < name.length && dots < 5) { if (name.charAt(end) == '.') dots += 1; end += 1 }
+        leaf = if (dots == 5) name.substring(0, end - 1) else name
+      }
+      if (own == null && name.startsWith("org.openivm")) own = name.substring(name.lastIndexOf('.') + 1) + "." + method
+      if (service == null && name.toLowerCase.contains("metastore")) service = "metastore"
+      if (service == null && (name.contains(".azurebfs.") || name.toLowerCase.contains("onelake"))) service = "storage"
+      if (name == "org.apache.spark.scheduler.DAGScheduler" && method == "runJob") job = true
+      f += 1
+    }
+    (if (job) "job" else thread.getState.toString) + " | " + service + " | " + leaf + " | " + own
+  }
+
+  private class Batch(val id: String, threads: Int, sampleMs: Int) {
     private val sessions = new ConcurrentHashMap[String, SparkSession]()
     private val tasks = new ConcurrentHashMap[String, Future[_]]()
     private val done = new java.util.LinkedHashMap[String, String]()
     private val pool = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue[Runnable](), daemons)
     pool.prestartAllCoreThreads()
+    // Spark's history shows what runs as a job; the rest of a statement's time is only visible on its thread.
+    private val running = new ConcurrentHashMap[Thread, String]()
+    private val samples = new java.util.HashMap[String, java.lang.Integer]()
+    private val sampler = new Thread(new Runnable { override def run(): Unit = sample() }, "ivm-ds-sampler")
+    sampler.setDaemon(true)
+    if (sampleMs > 0) sampler.start()
+
+    private def sample(): Unit = {
+      try {
+        while (!pool.isShutdown) {
+          Thread.sleep(sampleMs.toLong)
+          val threads = running.keySet.iterator
+          while (threads.hasNext) {
+            val at = place(threads.next())
+            samples.synchronized {
+              val key = if (samples.containsKey(at) || samples.size < 2000) at else "other"
+              val seen = samples.get(key)
+              samples.put(key, java.lang.Integer.valueOf(if (seen == null) 1 else seen.intValue + 1))
+            }
+          }
+        }
+      } catch { case _: InterruptedException => }
+    }
+
+    def sampled(): String = samples.synchronized {
+      val reply = new java.util.LinkedHashMap[String, Any]()
+      reply.put("interval_ms", sampleMs)
+      reply.put("samples", new java.util.HashMap[String, java.lang.Integer](samples))
+      json.writeValueAsString(reply)
+    }
 
     private def finish(task: String, key: String, value: Any, started: Long, columns: Any = null, trace: String = null): Unit = {
       val result = new java.util.LinkedHashMap[String, Any]()
@@ -167,6 +226,7 @@ PROGRAM = r'''object __OBJECT__ {
 
     private def execute(task: String, worker: String, sql: String): Unit = {
       val started = System.nanoTime()
+      running.put(Thread.currentThread, task)
       try {
         root.sparkContext.setJobGroup(task, sql.substring(0, Math.min(sql.length, 200)), true)
         // Without an allocation file, each pool gets a fair share of the cores.
@@ -175,6 +235,7 @@ PROGRAM = r'''object __OBJECT__ {
         val frame = sessions.get(worker).sql(sql)
         finish(task, "rows", cells(frame.collect()), started, columns(frame.schema))
       } catch { case error: Throwable => finish(task, "error", describe(error), started, null, trace(error)) }
+      finally running.remove(Thread.currentThread)
     }
 
     def submit(task: String, worker: String, sql: String): Unit =
@@ -211,9 +272,11 @@ PROGRAM = r'''object __OBJECT__ {
     // that arrive later stay with that one; its repeated messages fail here.
     if (batches.add(id)) {
       if (batch != null) batch.stop()
-      batch = launcher.submit(new Callable[Batch] { override def call(): Batch = new Batch(id, message.get("threads").asInt) }).get()
+      val sampleMs = if (message.has("sample_ms")) message.get("sample_ms").asInt else 0
+      batch = launcher.submit(new Callable[Batch] { override def call(): Batch = new Batch(id, message.get("threads").asInt, sampleMs) }).get()
     }
     require(batch.id == id, "a later batch replaced this one")
+    if (message.has("sampled")) return batch.sampled()
     val ack = message.get("ack").elements
     while (ack.hasNext) batch.acknowledge(ack.next().asText)
     val submit = message.get("submit").elements
@@ -291,9 +354,13 @@ class Worker:
 
 
 class DriverSessions:
-    def __init__(self, livy, timeout_s):
-        """``livy`` is the adapter's open connection, which keeps owning the session."""
-        self.livy, self.timeout_s = livy, timeout_s
+    def __init__(self, livy, timeout_s, samples_path=None):
+        """``livy`` is the adapter's open connection, which keeps owning the session.
+
+        With ``samples_path``, the driver samples where its statements' threads
+        are and ``close`` writes the counts there.
+        """
+        self.livy, self.timeout_s, self.samples_path = livy, timeout_s, samples_path
         self.url = f'{livy.get_connect_url()}/sessions/{livy.get_session_id()}/statements'
         self.http = requests.Session()
         self.next_call = 0.0
@@ -364,6 +431,9 @@ class DriverSessions:
             return
         self.thread.join()
         try:
+            if self.samples_path:
+                with open(self.samples_path, 'w') as out:
+                    json.dump(self._dispatch([], [], [], 1, outage_s=60, sampled=True), out)
             self._dispatch([], [], [], 1, stop=True, outage_s=60)
         except Exception:
             # Never replaces the outcome of the batch.
@@ -407,11 +477,15 @@ class DriverSessions:
                         {'lost': True, 'error': f'outcome unknown, lost the Spark driver sessions: {error}'})
                 self.waiting.clear()
 
-    def _dispatch(self, submit, cancel, ack, wait_ms, stop=False, outage_s=OUTAGE_S):
-        """Exchange one message with the driver program; return its unacknowledged results."""
+    def _dispatch(self, submit, cancel, ack, wait_ms, stop=False, outage_s=OUTAGE_S, sampled=False):
+        """Exchange one message with the driver program; return its unacknowledged results, or its samples."""
         message = {'batch': self.token, 'threads': self.threads,
                    'submit': [[r.id, r.worker, r.sql] for r in submit],
                    'cancel': [r.id for r in cancel], 'ack': ack, 'stop': stop}
+        if self.samples_path:
+            message['sample_ms'] = SAMPLE_MS
+        if sampled:
+            message['sampled'] = True
         text = base64.b64encode(json.dumps(message).encode()).decode()
         data = self._statement('sql', _call(text, wait_ms), outage_s)
         return json.loads(data['application/json']['data'][0][0])

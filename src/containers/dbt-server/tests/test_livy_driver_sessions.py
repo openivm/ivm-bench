@@ -90,6 +90,9 @@ class FakeLivy:
             self.threads.append(message['threads'])
         if message['batch'] != self.batch:
             return {'status': 'error', 'ename': 'Error', 'evalue': 'a later batch replaced this one'}
+        if message.get('sampled'):
+            reply = json.dumps({'interval_ms': message['sample_ms'], 'samples': {'job | None | a.B.c | Own.d': 7}})
+            return {'status': 'ok', 'data': {'application/json': {'data': [[reply]]}}}
         with self.changed:
             for request in message['ack']:
                 self.done.pop(request, None)
@@ -111,10 +114,10 @@ class DriverSessionsTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(sessions.time, 'sleep'))
 
-    def open(self, run, threads=8, timeout=60):
+    def open(self, run, threads=8, timeout=60, samples_path=None):
         livy = FakeLivy(run)
         self.enterContext(patch.object(sessions.requests, 'Session', return_value=livy))
-        driver = sessions.DriverSessions(livy, timeout)
+        driver = sessions.DriverSessions(livy, timeout, samples_path)
         driver.start(threads)
         return livy, driver
 
@@ -174,6 +177,25 @@ class DriverSessionsTest(unittest.TestCase):
         with self.assertLogs(level='ERROR') as logs, self.assertRaisesRegex(RuntimeError, 'requirement failed$'):
             driver.worker().execute('REFRESH MATERIALIZED VIEW `a`')
         self.assertIn('at scala.Predef$.require(Predef.scala:268)', logs.output[0])
+
+    def test_a_profiled_batch_saves_where_the_driver_threads_were(self):
+        import tempfile
+        path = Path(tempfile.mkdtemp())/'samples.json'
+        livy, driver = self.open(lambda worker, statement: [[1]], samples_path=str(path))
+        driver.worker().execute('SELECT 1')
+        driver.close()
+        self.assertEqual(json.loads(path.read_text()),
+                         {'interval_ms': 100, 'samples': {'job | None | a.B.c | Own.d': 7}})
+        self.assertTrue(livy.stopped)
+
+    def test_an_unprofiled_batch_asks_for_no_samples(self):
+        livy, driver = self.open(lambda worker, statement: [[1]])
+        driver.worker().execute('SELECT 1')
+        driver.close()
+        calls = [code.split("'")[1] for code in livy.codes if code.startswith('SELECT ')]
+        messages = [json.loads(base64.b64decode(call)) for call in calls if call]
+        self.assertTrue(messages)
+        self.assertFalse(any('sample_ms' in message or 'sampled' in message for message in messages))
 
     def test_failed_model_stops_dependants_and_keeps_the_spark_message(self):
         both, ran = threading.Barrier(2, timeout=5), []

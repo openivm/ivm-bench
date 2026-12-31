@@ -21,7 +21,7 @@ from services.livy_driver_sessions import DriverSessions, OutcomeUnknown
 TOGETHER = '\n/* together */\n'
 
 
-def install(livysession, connections, threads):
+def install(livysession, connections, threads, samples_path=None):
     """Route ``LivyCursor.execute`` through driver sessions; return what closes them."""
     from dbt_common.exceptions import DbtDatabaseError
 
@@ -39,6 +39,7 @@ def install(livysession, connections, threads):
                 driver = DriverSessions(
                     livysession.LivyConnection(cursor.credential, cursor.livy_session),
                     cursor.credential.statement_timeout,
+                    samples_path,
                 )
                 driver.start(threads)
                 opened.append(driver)
@@ -93,7 +94,10 @@ def main():
     # Where Spark threw a failed statement goes to stderr, which the server logs.
     logging.basicConfig(stream=sys.stderr, level=logging.ERROR, format='%(message)s', force=True)
     # The profiles give dbt as many threads.
-    close = install(livysession, connections, int(os.environ.get('SPARK_DBT_THREADS') or 8))
+    # A profiled run also records where the driver spends its statements' time.
+    timings = os.environ.get('FABRIC_DBT_TIMINGS_PATH')
+    samples = timings.replace('fabric-timings-', 'fabric-driver-samples-').replace('.jsonl', '.json') if timings else None
+    close = install(livysession, connections, int(os.environ.get('SPARK_DBT_THREADS') or 8), samples)
     try:
         if os.environ.get('FABRIC_DBT_TIMINGS_PATH'):
             # Times the statements as routed here.
