@@ -502,10 +502,14 @@ class DriverSessions:
         name = 'ivm_diag_' + uuid4().hex[:12]
         try:
             data = self._statement('spark', DIAGNOSIS.replace('__OBJECT__', name) + f'\nprint({name}.run())', outage_s=1800, attempts=1)
-            for line in str(data.get('text/plain', data)).splitlines():
+            text = str(data.get('text/plain', data))
+            for line in text.splitlines():
                 logging.info('Key filter diagnosis: %s', line[:600])
         except Exception:
             logging.exception('Key filter diagnosis failed')
+            raise
+        # A failed run keeps this log; a successful one does not.
+        raise RuntimeError('Key filter diagnosis done: ' + text[:30000])
 
     def _install(self):
         """Compile the program unless this Livy session has it, whoever put it there."""
