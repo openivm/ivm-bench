@@ -1180,6 +1180,8 @@ class EngineRunner:
             if profile['status'] == 'failed' or (os.environ.get('OPENIVM_PROFILE_REFRESH','0') == '1'
                                                and profile['status'] in ('not_collected','disabled')):
                 raise RuntimeError(f"{name} profiling failed: {profile.get('error','no profiling result returned')}")
+            # The run's lakehouse is gone by the end-of-run export, and validation would displace the timed stages.
+            self._export_fabric_spark_history(batch_num)
             # Measure the live engine after the CPU/maintenance timers stop and
             # before validation can create reference tables or temporary files.
             if os.environ.get("STORAGE_METRICS", "0") == "0":
