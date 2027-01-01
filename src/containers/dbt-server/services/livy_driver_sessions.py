@@ -124,30 +124,22 @@ DIAGNOSIS = r"""object __OBJECT__ {
     created
   }
 
-  private val modes = Array("collect", "rdd", "execution", "subquery-collect", "subquery-rdd", "subquery-execution")
+  private val modes = Array("collect", "execution")
 
-  private def round(label: String, session: SparkSession): Unit = {
-    settings(label, session)
-    var i = 0
-    while (i < modes.length) {
-      attempt(label, session, 100000L, 200, 100000L, 800000L, modes(i))
-      attempt(label, session, 20000000L, 200, 20000000L, -1L, modes(i))
-      attempt(label, session, 20000000L, 200, 3000000L, 21897846L, modes(i))
-      i += 1
-    }
-  }
+  private val sizes = Array(21897846L, 21897848L, 21897856L, 21897984L, 21898240L, 2189785L, 2189824L, 1000L, 1024L)
 
   def run(): String = {
     out.append("DIAG version " + spark.version + "\n")
-    round("root", spark)
-    round("copy", copy())
-    val low = copy()
-    low.conf.set(prefix + "maxNumBits", "1048576")
-    round("low-bits", low)
-    val high = copy()
-    high.conf.set(prefix + "maxNumBits", "536870912")
-    high.conf.set(prefix + "maxNumItems", "40000000")
-    round("high-caps", high)
+    settings("root", spark)
+    var i = 0
+    while (i < modes.length) {
+      var j = 0
+      while (j < sizes.length) {
+        attempt("root", spark, 2000000L, 200, 300000L, sizes(j), modes(i))
+        j += 1
+      }
+      i += 1
+    }
     out.toString
   }
 }"""
