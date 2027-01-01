@@ -496,7 +496,7 @@ class DriverSessions:
     def _diagnose(self):
         """Bench only: log the key filter sizes this runtime produces, once a process."""
         global DIAGNOSED
-        if DIAGNOSED:
+        if DIAGNOSED or not self.url.startswith('https://'):
             return
         DIAGNOSED = True
         name = 'ivm_diag_' + uuid4().hex[:12]
