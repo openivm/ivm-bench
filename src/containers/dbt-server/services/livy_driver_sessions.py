@@ -46,6 +46,112 @@ SAMPLE_MS = 100
 # Polls that may miss a statement before it is sent again.
 MISSING_POLLS = 6
 
+# Bench only: what sizes a key filter gets on this runtime, by how its query is run.
+DIAGNOSED = False
+DIAGNOSIS = r"""object __OBJECT__ {
+  import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+  import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, Literal, ScalarSubquery, XxHash64}
+  import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+  import org.apache.spark.sql.execution.SQLExecution
+
+  private val out = new StringBuilder
+  private val prefix = "spark.sql.optimizer.runtime.bloomFilter."
+  private val keys = Array(prefix + "maxNumItems", prefix + "maxNumBits", prefix + "expectedNumItems", prefix + "numBits",
+    prefix + "enabled", prefix + "applicationSideScanSizeThreshold", prefix + "creationSideThreshold",
+    "spark.sql.adaptive.enabled", "spark.sql.shuffle.partitions", "spark.native.enabled")
+
+  private def settings(label: String, session: SparkSession): Unit = {
+    var i = 0
+    while (i < keys.length) {
+      out.append("DIAG conf " + label + " " + keys(i) + " session=" + session.conf.getOption(keys(i)) +
+        " app=" + session.sparkContext.getConf.getOption(keys(i)) + "\n")
+      i += 1
+    }
+    val all = session.conf.getAll.iterator
+    while (all.hasNext) {
+      val (key, value) = all.next()
+      if (key.toLowerCase.contains("bloom")) out.append("DIAG conf " + label + " set " + key + "=" + value + "\n")
+    }
+  }
+
+  private def deepest(error: Throwable): String = {
+    var at = error
+    while (at.getCause != null && at.getCause != at) at = at.getCause
+    (at.getClass.getName + ": " + String.valueOf(at.getMessage)).replace("\n", " ").take(240)
+  }
+
+  private def filter(session: SparkSession, rows: Long, parts: Int, items: Long, bits: Long): DataFrame = {
+    val frame = session.range(0L, rows, 1L, parts)
+    val hash = new XxHash64(Seq(frame.col("id").expr))
+    val built =
+      if (bits < 0L) new BloomFilterAggregate(hash, Literal(items))
+      else new BloomFilterAggregate(hash, Literal(items), Literal(bits))
+    frame.agg(new Column(built.toAggregateExpression()))
+  }
+
+  private def attempt(label: String, session: SparkSession, rows: Long, parts: Int, items: Long, bits: Long, mode: String): Unit = {
+    val started = System.nanoTime()
+    val result = try {
+      val built = filter(session, rows, parts, items, bits)
+      if (mode == "collect") built.collect()(0).getAs[Array[Byte]](0).length + " bytes"
+      else if (mode == "rdd") built.queryExecution.toRdd.collect()(0).getBinary(0).length + " bytes"
+      else if (mode == "execution") {
+        val execution = built.queryExecution
+        SQLExecution.withNewExecutionId(execution, Some("diag")) { execution.toRdd.collect()(0).getBinary(0).length + " bytes" }
+      } else {
+        val probe = session.range(0L, rows, 1L, parts)
+        val kept = probe.where(new Column(BloomFilterMightContain(
+          ScalarSubquery(built.queryExecution.logical), new XxHash64(Seq(probe.col("id").expr)))))
+        if (mode == "subquery-collect") kept.count() + " rows"
+        else if (mode == "subquery-rdd") kept.queryExecution.toRdd.count() + " rows"
+        else {
+          val execution = kept.queryExecution
+          SQLExecution.withNewExecutionId(execution, Some("diag")) { execution.toRdd.count() + " rows" }
+        }
+      }
+    } catch { case error: Throwable => "FAILED " + deepest(error) }
+    out.append("DIAG " + label + " rows=" + rows + " parts=" + parts + " items=" + items + " bits=" + bits + " mode=" + mode +
+      " -> " + result + " in " + (System.nanoTime() - started) / 1000000L + " ms\n")
+  }
+
+  private def copy(): SparkSession = {
+    val created = spark.newSession()
+    val all = spark.conf.getAll.iterator
+    while (all.hasNext) {
+      val (key, value) = all.next()
+      if (created.conf.getOption(key) != Some(value)) try created.conf.set(key, value) catch { case _: Exception => }
+    }
+    created
+  }
+
+  private val modes = Array("collect", "rdd", "execution", "subquery-collect", "subquery-rdd", "subquery-execution")
+
+  private def round(label: String, session: SparkSession): Unit = {
+    settings(label, session)
+    var i = 0
+    while (i < modes.length) {
+      attempt(label, session, 100000L, 200, 100000L, 800000L, modes(i))
+      attempt(label, session, 20000000L, 200, 20000000L, -1L, modes(i))
+      attempt(label, session, 20000000L, 200, 3000000L, 21897846L, modes(i))
+      i += 1
+    }
+  }
+
+  def run(): String = {
+    out.append("DIAG version " + spark.version + "\n")
+    round("root", spark)
+    round("copy", copy())
+    val low = copy()
+    low.conf.set(prefix + "maxNumBits", "1048576")
+    round("low-bits", low)
+    val high = copy()
+    high.conf.set(prefix + "maxNumBits", "536870912")
+    high.conf.set(prefix + "maxNumItems", "40000000")
+    round("high-caps", high)
+    out.toString
+  }
+}"""
+
 # Scala 2.12 and 2.13. Livy feeds a statement to the interpreter line by line,
 # so only the last line of the object may complete it. No function literals: on
 # Fabric their types are what a later compile in a session failed on.
@@ -385,6 +491,21 @@ class DriverSessions:
         self.count, self.waiting, self.outgoing, self.received = 0, {}, [], []
         self.closing, self.failure, self.thread = False, None, None
         self._install()
+        self._diagnose()
+
+    def _diagnose(self):
+        """Bench only: log the key filter sizes this runtime produces, once a process."""
+        global DIAGNOSED
+        if DIAGNOSED:
+            return
+        DIAGNOSED = True
+        name = 'ivm_diag_' + uuid4().hex[:12]
+        try:
+            data = self._statement('spark', DIAGNOSIS.replace('__OBJECT__', name) + f'\nprint({name}.run())', outage_s=1800, attempts=1)
+            for line in str(data.get('text/plain', data)).splitlines():
+                logging.info('Key filter diagnosis: %s', line[:600])
+        except Exception:
+            logging.exception('Key filter diagnosis failed')
 
     def _install(self):
         """Compile the program unless this Livy session has it, whoever put it there."""
