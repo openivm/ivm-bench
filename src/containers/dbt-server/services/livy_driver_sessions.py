@@ -146,6 +146,23 @@ PROGRAM = r'''object __OBJECT__ {
       }
       f += 1
     }
+    // A task's failure is thrown on an executor, so its frames name no engine code. The exceptions that wrap it
+    // were thrown on the driver: their OpenIVM frames are the path that started the job.
+    var outer = error
+    while (outer != null && outer != root && kept < 120) {
+      val seen = outer.getStackTrace
+      var o = 0
+      var named = false
+      while (o < seen.length && kept < 120) {
+        if (seen(o).getClassName.startsWith("org.openivm")) {
+          if (!named) { text.append("\n  wrapped by ").append(outer.getClass.getName); named = true }
+          text.append("\n  at ").append(seen(o).toString)
+          kept += 1
+        }
+        o += 1
+      }
+      outer = if (outer.getCause == outer) null else outer.getCause
+    }
     text.toString
   }
 
